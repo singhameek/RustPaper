@@ -1,0 +1,28 @@
+[package]
+name = "fe-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rustpaper-ui"
+path = "src/main.rs"
+
+[[bin]]
+name = "rustpaper-snapshot"
+path = "src/bin/rustpaper-snapshot.rs"
+
+[dependencies]
+fe-core = { path = "../fe-core" }
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fe-host = { path = "../fe-host" }
+windows = { workspace = true, features = ["Win32_Foundation"] }

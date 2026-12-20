@@ -1,0 +1,27 @@
+[package]
+name = "fe-video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fe-core = { path = "../fe-core" }
+image.workspace = true
+log.workspace = true
+wgpu.workspace = true
+raw-window-handle.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

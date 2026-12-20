@@ -1,0 +1,26 @@
+[package]
+name = "fe-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rustpaper"
+path = "src/main.rs"
+
+[dependencies]
+fe-core = { path = "../fe-core" }
+fe-pkg = { path = "../fe-pkg" }
+clap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fe-host = { path = "../fe-host" }
+
+[dev-dependencies]
+tempfile.workspace = true

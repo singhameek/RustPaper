@@ -1,0 +1,583 @@
+//! Windows-only video and image wallpaper runners.
+//!
+//! Image: `image` decodes the file, wgpu presents it once and then idles.
+//! Video: Media Foundation's `IMFSourceReader` decodes to RGB32, frames are
+//! converted to RGBA and presented through the same wgpu [`Presenter`].
+
+use std::ffi::c_void;
+use std::num::NonZeroIsize;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use fe_core::PlaybackControl;
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
+};
+use windows::core::{GUID, HSTRING};
+use windows::Win32::Foundation::{BOOL, HWND, RECT};
+use windows::Win32::Media::MediaFoundation::{
+    IMFAttributes, IMFMediaType, IMFSourceReader, MFCreateMediaType, MFCreateSourceReaderFromURL,
+    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_LITE, MF_VERSION,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+use crate::presenter::Presenter;
+use crate::{FramePacer, ImageOptions, VideoError, VideoOptions};
+
+const VIDEO_STREAM_INDEX: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const END_OF_STREAM_FLAG: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+const TYPE_CHANGED_FLAG: u32 = MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32;
+/// Fallback frame duration (30 fps, in 100 ns units) for sources whose
+/// timestamps are all zero or not monotonic.
+const FALLBACK_FRAME_STEP_100NS: i64 = 333_333;
+
+fn decode_err(context: &str, err: impl std::fmt::Display) -> VideoError {
+    VideoError::Decode(format!("{context}: {err}"))
+}
+
+fn api_err(context: &str, err: windows::core::Error) -> VideoError {
+    VideoError::Decode(format!("{context}: {err}"))
+}
+
+/// RAII guard for per-thread COM initialisation.
+struct ComGuard;
+
+impl ComGuard {
+    fn new() -> Result<Self, VideoError> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|err| VideoError::Gpu(format!("COM initialisation failed: {err}")))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// RAII guard for Media Foundation.
+struct MfGuard;
+
+impl MfGuard {
+    fn new() -> Result<Self, VideoError> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
+            .map_err(|err| api_err("Media Foundation start failed", err))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
+
+fn query_client_size(hwnd: isize, fallback: (u32, u32)) -> (u32, u32) {
+    if hwnd == 0 {
+        return fallback;
+    }
+    let mut rect = RECT::default();
+    let ok = unsafe { GetClientRect(HWND(hwnd as *mut c_void), &mut rect).is_ok() };
+    if ok {
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if width > 0 && height > 0 {
+            return (width, height);
+        }
+    }
+    fallback
+}
+
+fn create_presenter(hwnd: isize, fallback_size: (u32, u32)) -> Result<Presenter, VideoError> {
+    let nonzero = NonZeroIsize::new(hwnd)
+        .ok_or_else(|| VideoError::Surface("invalid host window handle".to_string()))?;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..Default::default()
+    });
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+            raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(nonzero)),
+        })
+    }
+    .map_err(|err| VideoError::Surface(err.to_string()))?;
+
+    let size = query_client_size(hwnd, fallback_size);
+    let options = |power: wgpu::PowerPreference, fallback: bool| wgpu::RequestAdapterOptions {
+        power_preference: power,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: fallback,
+    };
+    let adapter = pollster::block_on(
+        instance.request_adapter(&options(wgpu::PowerPreference::HighPerformance, false)),
+    )
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&options(wgpu::PowerPreference::LowPower, false)))
+    })
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&options(wgpu::PowerPreference::LowPower, true)))
+    })
+    .ok_or_else(|| {
+        VideoError::Gpu("no DX12 adapter can present to the desktop host window".to_string())
+    })?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("rustpaper-video-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        },
+        None,
+    ))
+    .map_err(|err| VideoError::Gpu(format!("GPU device request failed: {err}")))?;
+
+    Presenter::new(surface, &adapter, device, queue, size.0, size.1)
+}
+
+/// Render one frame. Reconfigures and retries after a lost/outdated surface.
+fn render_with_recovery(presenter: &mut Presenter, hwnd: isize) -> Result<(), VideoError> {
+    for _ in 0..4 {
+        match presenter.render([0.0, 0.0, 0.0, 1.0]) {
+            Ok(()) => return Ok(()),
+            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                let size = query_client_size(hwnd, presenter.size());
+                presenter.reconfigure(size.0, size.1);
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                return Err(VideoError::Gpu(
+                    "presentation surface ran out of memory".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Show a still image on the host window until `control` stops the thread.
+pub(crate) fn run_image(
+    hwnd: isize,
+    file: &Path,
+    control: PlaybackControl,
+    _options: ImageOptions,
+) -> Result<(), VideoError> {
+    let decoded = image::open(file)
+        .map_err(|err| decode_err(&format!("image decode failed for {}", file.display()), err))?
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return Err(VideoError::Decode("image has zero size".to_string()));
+    }
+
+    let mut presenter = create_presenter(hwnd, (width, height))?;
+    presenter.set_texture(width, height, decoded.as_raw())?;
+
+    let mut needs_redraw = true;
+    let mut was_paused = false;
+    loop {
+        if control.is_stopped() {
+            break;
+        }
+        if control.is_paused() {
+            if !was_paused {
+                log::debug!("fe-video: image wallpaper paused");
+                was_paused = true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        if was_paused {
+            was_paused = false;
+            needs_redraw = true;
+        }
+
+        let current = query_client_size(hwnd, presenter.size());
+        if current != presenter.size() {
+            presenter.reconfigure(current.0, current.1);
+            needs_redraw = true;
+        }
+        if needs_redraw {
+            render_with_recovery(&mut presenter, hwnd)?;
+            needs_redraw = false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+struct VideoFrame {
+    /// Presentation time relative to the first frame of the current pass.
+    media_time: Duration,
+    /// Tightly packed RGBA8 pixels, top-down.
+    rgba: Vec<u8>,
+}
+
+enum ReadOutcome {
+    Frame(VideoFrame),
+    EndOfStream,
+    Skipped,
+}
+
+/// Thin wrapper around `IMFSourceReader` that outputs RGBA frames.
+struct VideoReader {
+    reader: IMFSourceReader,
+    width: u32,
+    height: u32,
+    /// Positive stride means bottom-up rows (MFVideoFormat_RGB32 default).
+    stride: i32,
+    first_timestamp: Option<i64>,
+    last_timestamp: i64,
+}
+
+fn describe_media_type(media_type: &IMFMediaType) -> Result<(u32, u32, i32), VideoError> {
+    let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE) }
+        .map_err(|err| api_err("could not read video frame size", err))?;
+    let width = (packed >> 32) as u32;
+    let height = (packed & 0xFFFF_FFFF) as u32;
+    if width == 0 || height == 0 {
+        return Err(VideoError::Decode(format!(
+            "decoder reported an invalid frame size {width}x{height}"
+        )));
+    }
+    let min_stride = (width as i64 * 4) as i32;
+    let mut stride = unsafe { media_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|raw| raw as i32)
+        .unwrap_or(min_stride);
+    if stride == 0 || stride.abs() < min_stride {
+        stride = min_stride;
+    }
+    Ok((width, height, stride))
+}
+
+impl VideoReader {
+    fn open(path: &Path) -> Result<Self, VideoError> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let url = HSTRING::from(canonical.to_string_lossy().as_ref());
+        let reader = unsafe { MFCreateSourceReaderFromURL(&url, None::<&IMFAttributes>) }
+            .map_err(|err| decode_err(&format!("could not open {}", path.display()), err))?;
+
+        let result: windows::core::Result<(u32, u32, i32)> = (|| unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, BOOL(0))?;
+            reader.SetStreamSelection(VIDEO_STREAM_INDEX, BOOL(1))?;
+
+            let wanted: IMFMediaType = MFCreateMediaType()?;
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            reader.SetCurrentMediaType(VIDEO_STREAM_INDEX, None, &wanted)?;
+
+            let actual = reader.GetCurrentMediaType(VIDEO_STREAM_INDEX)?;
+            let packed = actual.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let width = (packed >> 32) as u32;
+            let height = (packed & 0xFFFF_FFFF) as u32;
+            if width == 0 || height == 0 {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+            let min_stride = (width as i64 * 4) as i32;
+            let mut stride = actual
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|raw| raw as i32)
+                .unwrap_or(min_stride);
+            if stride == 0 || stride.abs() < min_stride {
+                stride = min_stride;
+            }
+            Ok((width, height, stride))
+        })();
+
+        let (width, height, stride) = match result {
+            Ok(values) => values,
+            Err(err) => {
+                // A missing video stream or an unsupported codec ends up here.
+                return Err(decode_err(
+                    &format!(
+                        "no decodable RGB32 video stream in {} (codec installed?)",
+                        path.display()
+                    ),
+                    err,
+                ));
+            }
+        };
+
+        Ok(Self {
+            reader,
+            width,
+            height,
+            stride,
+            first_timestamp: None,
+            last_timestamp: i64::MIN,
+        })
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn refresh_media_type(&mut self) {
+        let result: windows::core::Result<(u32, u32, i32)> = (|| unsafe {
+            let actual = self.reader.GetCurrentMediaType(VIDEO_STREAM_INDEX)?;
+            let packed = actual.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let width = (packed >> 32) as u32;
+            let height = (packed & 0xFFFF_FFFF) as u32;
+            if width == 0 || height == 0 {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+            let min_stride = (width as i64 * 4) as i32;
+            let mut stride = actual
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|raw| raw as i32)
+                .unwrap_or(min_stride);
+            if stride == 0 || stride.abs() < min_stride {
+                stride = min_stride;
+            }
+            Ok((width, height, stride))
+        })();
+        if let Ok((width, height, stride)) = result {
+            self.width = width;
+            self.height = height;
+            self.stride = stride;
+        }
+    }
+
+    fn read_next(&mut self) -> Result<ReadOutcome, VideoError> {
+        let mut flags: u32 = 0;
+        let mut timestamp: i64 = 0;
+        let mut sample: Option<windows::Win32::Media::MediaFoundation::IMFSample> = None;
+        unsafe {
+            self.reader
+                .ReadSample(
+                    VIDEO_STREAM_INDEX,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+                .map_err(|err| decode_err("video decode failed", err))?;
+        }
+
+        if flags & TYPE_CHANGED_FLAG != 0 {
+            self.refresh_media_type();
+        }
+        if flags & END_OF_STREAM_FLAG != 0 && sample.is_none() {
+            return Ok(ReadOutcome::EndOfStream);
+        }
+        let Some(sample) = sample else {
+            return Ok(ReadOutcome::Skipped);
+        };
+
+        let width = self.width;
+        let height = self.height;
+        let stride = self.stride;
+        let abs_stride = stride.unsigned_abs() as usize;
+        if abs_stride < width as usize * 4 {
+            return Err(VideoError::Decode(
+                "decoder returned an invalid row stride".to_string(),
+            ));
+        }
+        let required = (height as usize - 1) * abs_stride + width as usize * 4;
+
+        let buffer = unsafe { sample.ConvertToContiguousBuffer() }
+            .map_err(|err| api_err("could not access decoded video buffer", err))?;
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut current_len: u32 = 0;
+        let locked = unsafe { buffer.Lock(&mut data_ptr, None, Some(&mut current_len)) }
+            .map_err(|err| api_err("could not lock decoded video buffer", err))?;
+
+        let copy_result: Result<Vec<u8>, VideoError> = (|| {
+            if data_ptr.is_null() {
+                return Err(VideoError::Decode(
+                    "decoder returned an empty video buffer".to_string(),
+                ));
+            }
+            let length = if current_len == 0 {
+                (unsafe { buffer.GetCurrentLength().unwrap_or(0) }) as usize
+            } else {
+                current_len as usize
+            };
+            if length < required {
+                return Err(VideoError::Decode(format!(
+                    "decoded frame is too small: {length} bytes, need {required}"
+                )));
+            }
+            let mut rgba = vec![0u8; width as usize * height as usize * 4];
+            let bottom_up = stride > 0;
+            for y in 0..height as usize {
+                let src_row_index = if bottom_up { height as usize - 1 - y } else { y };
+                let src_row = unsafe { data_ptr.add(src_row_index * abs_stride) };
+                let dst_row = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+                for x in 0..width as usize {
+                    // RGB32 is B, G, R, X in memory.
+                    let src = unsafe { src_row.add(x * 4) };
+                    let (b, g, r) = unsafe { (*src, *src.add(1), *src.add(2)) };
+                    dst_row[x * 4] = r;
+                    dst_row[x * 4 + 1] = g;
+                    dst_row[x * 4 + 2] = b;
+                    dst_row[x * 4 + 3] = 255;
+                }
+            }
+            Ok(rgba)
+        })();
+
+        let unlock_result = unsafe { buffer.Unlock() };
+        let rgba = copy_result?;
+        unlock_result.map_err(|err| api_err("could not unlock decoded video buffer", err))?;
+
+        // Normalise timestamps so the first frame defines media time zero and
+        // broken/duplicate timestamps still advance smoothly.
+        let raw_ts = timestamp.max(0);
+        let effective_ts = match self.first_timestamp {
+            None => {
+                self.first_timestamp = Some(raw_ts);
+                raw_ts
+            }
+            Some(_) => {
+                if raw_ts > self.last_timestamp {
+                    raw_ts
+                } else {
+                    self.last_timestamp.saturating_add(FALLBACK_FRAME_STEP_100NS)
+                }
+            }
+        };
+        self.last_timestamp = effective_ts;
+        let delta_100ns = (effective_ts - self.first_timestamp.unwrap_or(effective_ts)).max(0) as u64;
+        let media_time = Duration::from_nanos(delta_100ns.saturating_mul(100));
+
+        Ok(ReadOutcome::Frame(VideoFrame { media_time, rgba }))
+    }
+}
+
+/// Play a video file in a loop on the host window until `control` stops it.
+pub(crate) fn run_video(
+    hwnd: isize,
+    file: &Path,
+    control: PlaybackControl,
+    options: VideoOptions,
+) -> Result<(), VideoError> {
+    if !file.is_file() {
+        return Err(VideoError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("video file not found: {}", file.display()),
+        )));
+    }
+
+    let _com = ComGuard::new()?;
+    let _mf = MfGuard::new()?;
+
+    let mut reader = VideoReader::open(file)?;
+    let mut presenter = create_presenter(hwnd, (1280, 720))?;
+    log::info!(
+        "fe-video: playing {} ({}x{})",
+        file.display(),
+        reader.width,
+        reader.height
+    );
+
+    let mut pending: Option<VideoFrame> = None;
+    let mut pacer = FramePacer::new();
+    let mut play_start: Option<Instant> = None;
+    let mut paused_at: Option<Instant> = None;
+    let mut paused_total = Duration::ZERO;
+
+    'outer: loop {
+        if control.is_stopped() {
+            break;
+        }
+        if control.is_paused() {
+            if paused_at.is_none() {
+                paused_at = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        if let Some(paused) = paused_at.take() {
+            paused_total += paused.elapsed();
+        }
+
+        if pending.is_none() {
+            match reader.read_next()? {
+                ReadOutcome::Frame(frame) => {
+                    if play_start.is_none() {
+                        play_start = Some(Instant::now());
+                    }
+                    pending = Some(frame);
+                }
+                ReadOutcome::EndOfStream => {
+                    if options.looping {
+                        reader = VideoReader::open(file)?;
+                        pending = None;
+                        play_start = None;
+                        paused_at = None;
+                        paused_total = Duration::ZERO;
+                        pacer.reset();
+                        continue;
+                    }
+                    break;
+                }
+                ReadOutcome::Skipped => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            }
+        }
+
+        let Some(media_time) = pending.as_ref().map(|frame| frame.media_time) else {
+            continue;
+        };
+
+        // Hold the pending frame until its presentation time. Pauses extend the
+        // deadline so playback resumes exactly where it stopped.
+        loop {
+            if control.is_stopped() {
+                break 'outer;
+            }
+            if control.is_paused() {
+                if paused_at.is_none() {
+                    paused_at = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            if let Some(paused) = paused_at.take() {
+                paused_total += paused.elapsed();
+            }
+            let origin = play_start.unwrap_or_else(Instant::now);
+            let deadline = origin + media_time + paused_total;
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            if remaining > Duration::from_millis(3) {
+                std::thread::sleep(Duration::from_millis(2));
+            } else {
+                std::thread::sleep(remaining);
+            }
+        }
+
+        // Enforce the per-monitor FPS cap. If this returns false because of a
+        // pause or stop, keep the pending frame for the next iteration.
+        if !pacer.wait(&control) {
+            if control.is_stopped() {
+                break;
+            }
+            continue 'outer;
+        }
+
+        let Some(frame) = pending.take() else {
+            continue;
+        };
+        let (width, height) = reader.dimensions();
+        presenter.set_texture(width, height, &frame.rgba)?;
+        render_with_recovery(&mut presenter, hwnd)?;
+    }
+
+    Ok(())
+}

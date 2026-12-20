@@ -1,0 +1,359 @@
+//! Desktop host window placement behind the icons.
+//!
+//! Discovery order:
+//! 1. `WorkerW` behind the icon host (`SHELLDLL_DefView`) after asking Progman
+//!    to spawn it with the undocumented `0x052C` message.
+//! 2. `Progman` itself.
+//! 3. A bottom-most layered tool window covering the monitor (fallback for
+//!    Windows 11 builds whose desktop hierarchy differs).
+//!
+//! One host window is created per monitor by its worker thread. Rendered
+//! content is a child of this window (or draws straight into it).
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use fe_core::MonitorInfo;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HBRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
+    GetClientRect, GetClassNameW, IsWindow, LoadCursorW, RegisterClassExW, SendMessageTimeoutW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_BOTTOM,
+    HTTRANSPARENT, IDC_ARROW, LWA_ALPHA, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
+};
+use windows::Win32::Foundation::POINT;
+
+use crate::HostError;
+
+pub const HOST_CLASS_NAME: &str = "RustPaperHostWindow";
+const WND_CLASS: PCWSTR = w!("RustPaperHostWindow");
+const WND_TITLE: PCWSTR = w!("RustPaper desktop host");
+/// Undocumented Progman message that asks Explorer to create a WorkerW.
+const WM_SPAWN_WORKERW: u32 = 0x052C;
+
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMode {
+    WorkerW,
+    Progman,
+    LayeredFallback,
+}
+
+/// A host window covering one monitor, parented behind the desktop icons.
+pub struct DesktopWindow {
+    hwnd: HWND,
+    parent: Option<HWND>,
+    mode: HostMode,
+}
+
+// The window is created, used and destroyed on one worker thread. The raw
+// handle is only ever touched by that thread (engines receive it as an isize
+// and draw into it).
+impl DesktopWindow {
+    pub fn hwnd(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
+    pub fn raw_hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn mode(&self) -> HostMode {
+        self.mode
+    }
+
+    pub fn is_valid(&self) -> bool {
+        // SAFETY: IsWindow accepts any handle and does not dereference it.
+        unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+
+    /// True while the WorkerW/Progman parent this window was created for is
+    /// still the current desktop host. Returns false after an Explorer restart
+    /// or a change in the desktop hierarchy, which triggers a rebuild.
+    pub fn parent_is_current(&self) -> bool {
+        let current = discover_desktop_target();
+        match self.mode {
+            HostMode::LayeredFallback => current.is_none(),
+            HostMode::WorkerW | HostMode::Progman => match (current, self.parent) {
+                (Some((parent, _)), Some(mine)) => parent == mine,
+                _ => false,
+            },
+        }
+    }
+
+    /// Creates the desktop host window for `monitor`.
+    pub fn create(monitor: &MonitorInfo) -> Result<Self, HostError> {
+        ensure_class_registered()?;
+        let hinstance = module_instance()?;
+        let width = monitor.width.max(1) as i32;
+        let height = monitor.height.max(1) as i32;
+
+        if let Some((parent, mode)) = discover_desktop_target() {
+            let (x, y) = child_position_in_parent(parent, monitor);
+            let style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+            let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            // SAFETY: class is registered, strings are static null-terminated
+            // wide literals, and `parent` is a live desktop window.
+            let created = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    WND_CLASS,
+                    WND_TITLE,
+                    style,
+                    x,
+                    y,
+                    width,
+                    height,
+                    Some(&parent),
+                    None,
+                    Some(&hinstance),
+                    None,
+                )
+            };
+            match created {
+                Ok(hwnd) => {
+                    // SAFETY: fresh valid HWND, no activation.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    return Ok(Self {
+                        hwnd,
+                        parent: Some(parent),
+                        mode,
+                    });
+                }
+                Err(err) => {
+                    log::warn!(
+                        "could not parent host window to {:?} ({err}); using layered fallback",
+                        mode
+                    );
+                }
+            }
+        }
+
+        // Fallback: bottom-most layered tool popup on the monitor. Layered
+        // windows can be composed by DWM beneath the desktop icons.
+        let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let style = WS_POPUP | WS_VISIBLE;
+        // SAFETY: class is registered and strings are valid.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                WND_CLASS,
+                WND_TITLE,
+                style,
+                monitor.x,
+                monitor.y,
+                width,
+                height,
+                None,
+                None,
+                Some(&hinstance),
+                None,
+            )
+        }
+        .map_err(|e| HostError::Platform(format!("CreateWindowExW failed: {e}")))?;
+
+        // SAFETY: fresh valid HWND owned by this thread.
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(&HWND_BOTTOM),
+                monitor.x,
+                monitor.y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        Ok(Self {
+            hwnd,
+            parent: None,
+            mode: HostMode::LayeredFallback,
+        })
+    }
+}
+
+impl Drop for DesktopWindow {
+    fn drop(&mut self) {
+        // SAFETY: destroying a window owned by the current thread.
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn module_instance() -> Result<HINSTANCE, HostError> {
+    // SAFETY: null requests the handle of the current executable module.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| HostError::Platform(format!("GetModuleHandleW failed: {e}")))?;
+    Ok(HINSTANCE(module.0))
+}
+
+fn ensure_class_registered() -> Result<(), HostError> {
+    if CLASS_REGISTERED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let hinstance = module_instance()?;
+    // SAFETY: standard window class registration; constants are valid.
+    unsafe {
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(host_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: WND_CLASS,
+            hIconSm: Default::default(),
+        };
+        let atom = RegisterClassExW(&class);
+        if atom != 0 {
+            CLASS_REGISTERED.store(true, Ordering::Release);
+        } else {
+            // RegisterClassExW also returns 0 when the class already exists
+            // (for example after a process restart in a test harness). Check.
+            let exists = FindWindowW(WND_CLASS, PCWSTR::null()).is_ok();
+            if !exists {
+                log::warn!("RegisterClassExW returned 0; window creation may fail");
+            }
+            CLASS_REGISTERED.store(true, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        // Let mouse input fall through to the desktop icons / list view.
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Top-left corner of a parent's client area in screen coordinates and the
+/// child offset for `monitor` inside it.
+fn child_position_in_parent(parent: HWND, monitor: &MonitorInfo) -> (i32, i32) {
+    // SAFETY: plain client-rect / coordinate queries on a live HWND.
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(parent, &mut client);
+        let mut origin = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(parent, &mut origin);
+        (monitor.x - origin.x, monitor.y - origin.y)
+    }
+}
+
+/// Finds the window that should own wallpaper child windows. Returns the
+/// parent HWND together with the strategy that found it.
+pub fn discover_desktop_target() -> Option<(HWND, HostMode)> {
+    // SAFETY: all calls use static class names and valid handles returned by
+    // the system; enumeration callbacks only touch the pointer we pass.
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
+
+        // Ask Explorer to split the desktop into SHELLDLL_DefView and a
+        // WorkerW that sits behind the icons.
+        if let Some(p) = progman {
+            let _ = SendMessageTimeoutW(
+                p,
+                WM_SPAWN_WORKERW,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                1000,
+                None,
+            );
+        }
+
+        // Classic layout: a top-level window hosts SHELLDLL_DefView and a
+        // sibling WorkerW directly after it is the wallpaper worker.
+        let mut next_workerw: Option<HWND> = None;
+        let _ = EnumWindows(
+            Some(find_workerw_after_defview_proc),
+            LPARAM(&mut next_workerw as *mut Option<HWND> as isize),
+        );
+        if let Some(w) = next_workerw {
+            log::debug!("desktop target: WorkerW {:?} behind DefView", w);
+            return Some((w, HostMode::WorkerW));
+        }
+
+        // Some Windows 11 builds keep SHELLDLL_DefView inside a WorkerW. In
+        // that case pick any other top-level WorkerW without the icon host.
+        let mut empty_workerw: Option<HWND> = None;
+        let _ = EnumWindows(
+            Some(find_empty_workerw_proc),
+            LPARAM(&mut empty_workerw as *mut Option<HWND> as isize),
+        );
+        if let Some(w) = empty_workerw {
+            log::debug!("desktop target: empty WorkerW {:?}", w);
+            return Some((w, HostMode::WorkerW));
+        }
+
+        if let Some(p) = progman {
+            log::debug!("desktop target: Progman fallback");
+            return Some((p, HostMode::Progman));
+        }
+        None
+    }
+}
+
+unsafe extern "system" fn find_workerw_after_defview_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Option<HWND>);
+    if out.is_some() {
+        return BOOL(0);
+    }
+    // Does this top-level window host the desktop icons?
+    if FindWindowExW(Some(&hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
+        if let Ok(workerw) = FindWindowExW(None, Some(&hwnd), w!("WorkerW"), PCWSTR::null()) {
+            *out = Some(workerw);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+unsafe extern "system" fn find_empty_workerw_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Option<HWND>);
+    if out.is_some() {
+        return BOOL(0);
+    }
+    let mut buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len > 0 {
+        let class = String::from_utf16_lossy(&buf[..len as usize]);
+        if class == "WorkerW"
+            && FindWindowExW(Some(&hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_err()
+            && FindWindowExW(Some(&hwnd), None, w!("SysListView32"), PCWSTR::null()).is_err()
+        {
+            *out = Some(hwnd);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+#[allow(dead_code)]
+fn _keep_types(_: *mut c_void, _: WINDOW_STYLE, _: WINDOW_EX_STYLE) {}

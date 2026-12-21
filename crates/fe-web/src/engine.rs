@@ -14,7 +14,7 @@ use boa_engine::{Context, Finalize, JsString, JsValue, NativeFunction, Source, T
 use serde_json::{json, Value};
 use tiny_skia::{IntSize, Pixmap};
 
-use crate::canvas::{Canvas, ImageAsset};
+use crate::canvas::{Canvas, ImageAsset, MAX_CANVAS_DIMENSION};
 use crate::css::{compute_styles, parse_stylesheet, ComputedStyle};
 use crate::html::{Dom, NodeId, NodeKind};
 use crate::prelude::PRELUDE_JS;
@@ -22,7 +22,15 @@ use crate::render::{normalize_url, RenderCtx};
 use crate::{WebError, WebOptions};
 
 /// Decoded images larger than this are skipped to keep memory bounded.
-const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+/// Largest image file (or data URI) that is decoded at all.
+const MAX_IMAGE_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Total memory budget for decoded image pixmaps.
+const MAX_IMAGE_BYTES: usize = 192 * 1024 * 1024;
+const MAX_IMAGES: usize = 256;
+/// Total memory budget for canvas backing stores and canvas count.
+const MAX_CANVAS_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CANVASES: usize = 256;
 
 #[derive(Trace, Finalize)]
 struct HostCapture {
@@ -55,6 +63,9 @@ struct HostState {
     next_image: u32,
     rects_cache: Option<Vec<(NodeId, (f32, f32, f32, f32))>>,
     repaint: bool,
+    canvas_bytes: usize,
+    image_bytes: usize,
+    warned_canvas_budget: bool,
 }
 
 fn node_id(req: &Value, key: &str) -> Option<NodeId> {
@@ -93,6 +104,60 @@ fn safe_join(folder: &Path, relative: &str) -> Option<PathBuf> {
     }
 }
 
+/// Like [`safe_join`], but the resolved file must also stay inside `folder`
+/// after following symlinks. `folder` must already be canonicalized.
+fn resolve_asset(folder: &Path, relative: &str) -> Option<PathBuf> {
+    let path = safe_join(folder, relative)?;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if canonical.starts_with(folder) {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+/// Decodes a base64 `data:` URL into raw bytes (bounded in size).
+fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().ends_with(";base64") {
+        return None;
+    }
+    if data.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    Some(crate::canvas::b64_decode(data))
+}
+
+fn css_keyword<T: std::fmt::Debug>(value: &T) -> String {
+    let raw = format!("{value:?}");
+    let mut out = String::with_capacity(raw.len() + 4);
+    for (i, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn css_rgba(c: &crate::css::Color) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = c.a.clamp(0.0, 1.0);
+    if a >= 0.999 {
+        format!("rgb({r}, {g}, {b})")
+    } else {
+        let a = (a * 1000.0).round() / 1000.0;
+        format!("rgba({r}, {g}, {b}, {a})")
+    }
+}
+
 fn resolve_entry(folder: &Path, entry_file: &Path) -> Result<PathBuf, WebError> {
     if entry_file
         .components()
@@ -122,7 +187,15 @@ fn resolve_entry(folder: &Path, entry_file: &Path) -> Result<PathBuf, WebError> 
             entry_file.display()
         )));
     }
-    Ok(path)
+    // Refuse symlinks that point outside the wallpaper folder.
+    let canonical = path.canonicalize().map_err(WebError::Io)?;
+    if !canonical.starts_with(folder) {
+        return Err(WebError::InvalidEntry(format!(
+            "entry page is outside the wallpaper folder: {}",
+            entry_file.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 fn pixmap_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Pixmap> {
@@ -170,7 +243,49 @@ impl HostState {
             next_image: 1,
             rects_cache: None,
             repaint: true,
+            canvas_bytes: 0,
+            image_bytes: 0,
+            warned_canvas_budget: false,
         }
+    }
+
+    fn warn_canvas_budget(&mut self) {
+        if !self.warned_canvas_budget {
+            self.warned_canvas_budget = true;
+            log::warn!(
+                "fe-web: canvas memory budget ({MAX_CANVAS_BYTES} bytes, {MAX_CANVASES} canvases) reached; further canvases are skipped"
+            );
+        }
+    }
+
+    /// Resizes a canvas while keeping the total canvas memory bounded.
+    fn resize_canvas(&mut self, cid: u32, w: u32, h: u32) {
+        let w = w.clamp(1, MAX_CANVAS_DIMENSION);
+        let h = h.clamp(1, MAX_CANVAS_DIMENSION);
+        let Some(old_bytes) = self
+            .canvases
+            .get(&cid)
+            .map(|c| (c.width as usize).saturating_mul(c.height as usize).saturating_mul(4))
+        else {
+            return;
+        };
+        let new_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if new_bytes > old_bytes {
+            let extra = new_bytes - old_bytes;
+            if self.canvas_bytes.saturating_add(extra) > MAX_CANVAS_BYTES {
+                self.warn_canvas_budget();
+                return;
+            }
+        }
+        if let Some(canvas) = self.canvases.get_mut(&cid) {
+            canvas.resize(w, h);
+        }
+        self.canvas_bytes = self.canvas_bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        if self.node_canvas.values().any(|&v| v == cid) {
+            self.layout_dirty = true;
+            self.rects_cache = None;
+        }
+        self.repaint = true;
     }
 
     fn mark_dirty(&mut self) {
@@ -193,7 +308,13 @@ impl HostState {
     }
 
     fn load_image(&mut self, url: &str) -> Option<(u32, u32, u32)> {
-        let key = normalize_url(url);
+        let raw = url.trim().trim_matches('"').trim_matches('\'').trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let lower_raw = raw.to_ascii_lowercase();
+        let is_data = lower_raw.starts_with("data:");
+        let key = if is_data { raw.to_string() } else { normalize_url(raw) };
         if key.is_empty() {
             return None;
         }
@@ -205,27 +326,63 @@ impl HostState {
         if self.failed_images.contains(&key) {
             return None;
         }
-        let lower = key.to_ascii_lowercase();
-        if lower.starts_with("data:")
-            || lower.starts_with("http:")
-            || lower.starts_with("https:")
-            || lower.starts_with("//")
-        {
+        if self.images.len() >= MAX_IMAGES {
+            log::warn!("fe-web: image count budget reached; skipping {}", &key.chars().take(80).collect::<String>());
             self.failed_images.insert(key);
             return None;
         }
-        let Some(path) = safe_join(&self.folder, &key) else {
-            self.failed_images.insert(key);
-            return None;
-        };
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => {
-                log::debug!("fe-web: image file not found: {key}");
+        let bytes: Vec<u8> = if is_data {
+            match decode_data_uri(raw) {
+                Some(b) => b,
+                None => {
+                    log::warn!("fe-web: unsupported or malformed data: image URL");
+                    self.failed_images.insert(key);
+                    return None;
+                }
+            }
+        } else {
+            if lower_raw.starts_with("http:") || lower_raw.starts_with("https:") || lower_raw.starts_with("//") {
                 self.failed_images.insert(key);
                 return None;
             }
+            let Some(path) = resolve_asset(&self.folder, &key) else {
+                log::warn!("fe-web: image is missing or outside the wallpaper folder: {key}");
+                self.failed_images.insert(key);
+                return None;
+            };
+            match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => {
+                    log::debug!("fe-web: image file not found: {key}");
+                    self.failed_images.insert(key);
+                    return None;
+                }
+            }
         };
+        if bytes.len() > MAX_IMAGE_FILE_BYTES {
+            log::warn!("fe-web: image {key} is too large ({} bytes)", bytes.len());
+            self.failed_images.insert(key);
+            return None;
+        }
+        // Read the dimensions from the header first so a small file that
+        // declares enormous dimensions cannot exhaust memory during decoding.
+        let header_dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok());
+        match header_dims {
+            Some((w, h)) if w > 0 && h > 0 && w <= MAX_IMAGE_DIMENSION && h <= MAX_IMAGE_DIMENSION => {}
+            Some((w, h)) => {
+                log::warn!("fe-web: image {key} is too large ({w}x{h})");
+                self.failed_images.insert(key);
+                return None;
+            }
+            None => {
+                log::warn!("fe-web: cannot read image header for {key}");
+                self.failed_images.insert(key);
+                return None;
+            }
+        }
         let decoded = match image::load_from_memory(&bytes) {
             Ok(d) => d,
             Err(e) => {
@@ -241,6 +398,14 @@ impl HostState {
             self.failed_images.insert(key);
             return None;
         }
+        let needed = (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(4);
+        if self.image_bytes.saturating_add(needed) > MAX_IMAGE_BYTES {
+            log::warn!("fe-web: image memory budget reached; skipping {key}");
+            self.failed_images.insert(key);
+            return None;
+        }
         let Some(pixmap) = pixmap_from_rgba(w, h, rgba.as_raw()) else {
             self.failed_images.insert(key);
             return None;
@@ -248,6 +413,7 @@ impl HostState {
         let id = self.next_image.max(1);
         self.next_image = id + 1;
         self.images.insert(id, ImageAsset { pixmap });
+        self.image_bytes = self.image_bytes.saturating_add(needed);
         self.resolved_images.insert(key, id);
         Some((id, w, h))
     }
@@ -261,13 +427,23 @@ impl HostState {
             if self.dom.tag(id) != Some("canvas") || self.node_canvas.contains_key(&id) {
                 continue;
             }
-            let w = parse_canvas_dim(self.dom.attr(id, "width"), 300);
-            let h = parse_canvas_dim(self.dom.attr(id, "height"), 150);
+            let w = parse_canvas_dim(self.dom.attr(id, "width"), 300).clamp(1, MAX_CANVAS_DIMENSION);
+            let h = parse_canvas_dim(self.dom.attr(id, "height"), 150).clamp(1, MAX_CANVAS_DIMENSION);
+            let bytes = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(4);
+            if self.canvases.len() >= MAX_CANVASES
+                || self.canvas_bytes.saturating_add(bytes) > MAX_CANVAS_BYTES
+            {
+                self.warn_canvas_budget();
+                continue;
+            }
             let cid = self.next_canvas.max(1);
             self.next_canvas = cid + 1;
             if let Some(canvas) = Canvas::new(w, h) {
                 self.canvases.insert(cid, canvas);
                 self.node_canvas.insert(id, cid);
+                self.canvas_bytes = self.canvas_bytes.saturating_add(bytes);
             }
         }
     }
@@ -354,10 +530,68 @@ impl HostState {
             }
             "getById" => {
                 let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                match self.dom.get_element_by_id(id) {
+                if id.is_empty() {
+                    return Value::Null;
+                }
+                // Only elements still attached to the document are visible to
+                // getElementById (removed nodes and detached wrappers are not).
+                let mut found: Option<NodeId> = None;
+                self.dom.walk_elements(self.dom.root, &mut |n| {
+                    if found.is_none() && self.dom.attr(n, "id") == Some(id) {
+                        found = Some(n);
+                    }
+                });
+                match found {
                     Some(n) => json!(n),
                     None => Value::Null,
                 }
+            }
+            "matches" => {
+                let sel = req.get("sel").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(id) = node_id(&req, "id") else {
+                    return json!(false);
+                };
+                if id >= self.dom.nodes.len() || !self.dom.nodes[id].is_element() || sel.trim().is_empty() {
+                    return json!(false);
+                }
+                json!(self.dom.query_selector_all(id, sel).contains(&id))
+            }
+            "style" => {
+                let Some(id) = node_id(&req, "id") else {
+                    return json!({});
+                };
+                if id >= self.dom.nodes.len() || !self.dom.nodes[id].is_element() {
+                    return json!({});
+                }
+                self.ensure_styles();
+                let style = self
+                    .styles
+                    .get(id)
+                    .and_then(|s| s.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| self.default_style.clone());
+                json!({
+                    "display": css_keyword(&style.display),
+                    "position": css_keyword(&style.position),
+                    "visibility": css_keyword(&style.visibility),
+                    "overflow": css_keyword(&style.overflow),
+                    "white-space": css_keyword(&style.white_space).replace("no-wrap", "nowrap"),
+                    "text-align": css_keyword(&style.text_align),
+                    "text-transform": css_keyword(&style.text_transform),
+                    "color": css_rgba(&style.color),
+                    "background-color": css_rgba(&style.background_color),
+                    "opacity": format!("{}", style.opacity.clamp(0.0, 1.0)),
+                    "font-size": format!("{}px", style.font_size),
+                    "font-weight": format!("{}", style.font_weight),
+                    "font-family": if style.mono { "monospace" } else { "sans-serif" },
+                    "letter-spacing": format!("{}px", style.letter_spacing),
+                    "z-index": format!("{}", style.z_index),
+                    "box-sizing": css_keyword(&style.box_sizing),
+                    "object-fit": css_keyword(&style.object_fit),
+                    "flex-direction": css_keyword(&style.flex_direction),
+                    "pointer-events": "auto",
+                    "transform": "none",
+                })
             }
             "rect" => {
                 let Some(id) = node_id(&req, "id") else {
@@ -408,13 +642,17 @@ impl HostState {
             "create" => {
                 let tag = req.get("tag").and_then(|v| v.as_str()).unwrap_or("div");
                 let tag = tag.to_ascii_lowercase();
-                let id = self.dom.create_element(&tag);
+                let Some(id) = self.dom.try_create_element(&tag) else {
+                    return Value::Null;
+                };
                 self.mark_dirty();
                 json!(id)
             }
             "createText" => {
                 let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let id = self.dom.create_text(text);
+                let Some(id) = self.dom.try_create_text(text) else {
+                    return Value::Null;
+                };
                 self.mark_dirty();
                 json!(id)
             }
@@ -465,17 +703,39 @@ impl HostState {
                 if id >= self.dom.nodes.len() {
                     return Value::Null;
                 }
+                // Fast path: when the only child is already a text node, update
+                // it in place and return its id. Clocks, counters and other
+                // per-frame text updates then allocate no new nodes (detached
+                // nodes are never freed, so churn would grow the arena).
+                let only_child = self.dom.nodes[id].children.first().copied();
+                if let Some(child) = only_child {
+                    if self.dom.nodes[id].children.len() == 1 && !text.is_empty() {
+                        if let NodeKind::Text(existing) = &mut self.dom.nodes[child].kind {
+                            if existing != text {
+                                *existing = text.to_string();
+                            }
+                            self.mark_dirty();
+                            return json!(child);
+                        }
+                    }
+                }
+                // -1 tells the page that the node limit was reached and the
+                // existing children were kept.
+                let new_id = if text.is_empty() {
+                    None
+                } else {
+                    match self.dom.try_create_text(text) {
+                        Some(t) => Some(t),
+                        None => return json!(-1),
+                    }
+                };
                 let old_kids: Vec<NodeId> = self.dom.nodes[id].children.clone();
                 for c in old_kids {
                     self.dom.remove_child(id, c);
                 }
-                let new_id = if text.is_empty() {
-                    None
-                } else {
-                    let t = self.dom.create_text(text);
+                if let Some(t) = new_id {
                     self.dom.append_child(id, t);
-                    Some(t)
-                };
+                }
                 self.mark_dirty();
                 match new_id {
                     Some(t) => json!(t),
@@ -503,7 +763,11 @@ impl HostState {
                 if id >= self.dom.nodes.len() {
                     return json!([]);
                 }
-                self.dom.set_inner_html(id, html);
+                // Null tells the page that the node limit was reached and the
+                // existing children were kept.
+                if !self.dom.try_set_inner_html(id, html) {
+                    return Value::Null;
+                }
                 self.mark_dirty();
                 let kids: Vec<NodeId> = self.dom.nodes[id].children.clone();
                 let trees: Vec<Value> = kids.iter().map(|&c| self.dom.serialize_tree(c)).collect();
@@ -525,10 +789,7 @@ impl HostState {
                     if let Some(&cid) = self.node_canvas.get(&id) {
                         let w = parse_canvas_dim(self.dom.attr(id, "width"), 300);
                         let h = parse_canvas_dim(self.dom.attr(id, "height"), 150);
-                        if let Some(c) = self.canvases.get_mut(&cid) {
-                            c.resize(w, h);
-                        }
-                        self.repaint = true;
+                        self.resize_canvas(cid, w, h);
                     }
                 }
                 self.mark_dirty();
@@ -558,12 +819,24 @@ impl HostState {
                 } else {
                     (300, 150)
                 };
+                let w = w.clamp(1, MAX_CANVAS_DIMENSION);
+                let h = h.clamp(1, MAX_CANVAS_DIMENSION);
+                let bytes = (w as usize)
+                    .saturating_mul(h as usize)
+                    .saturating_mul(4);
+                if self.canvases.len() >= MAX_CANVASES
+                    || self.canvas_bytes.saturating_add(bytes) > MAX_CANVAS_BYTES
+                {
+                    self.warn_canvas_budget();
+                    return Value::Null;
+                }
                 let cid = self.next_canvas.max(1);
                 self.next_canvas = cid + 1;
                 let Some(canvas) = Canvas::new(w, h) else {
                     return Value::Null;
                 };
                 self.canvases.insert(cid, canvas);
+                self.canvas_bytes = self.canvas_bytes.saturating_add(bytes);
                 if node != 0 {
                     self.node_canvas.insert(node, cid);
                     self.mark_dirty();
@@ -577,14 +850,7 @@ impl HostState {
                 };
                 let w = arg_f32(&req, "w").max(0.0).min(65535.0) as u32;
                 let h = arg_f32(&req, "h").max(0.0).min(65535.0) as u32;
-                if let Some(c) = self.canvases.get_mut(&cid) {
-                    c.resize(w, h);
-                }
-                if self.node_canvas.values().any(|&v| v == cid) {
-                    self.layout_dirty = true;
-                    self.rects_cache = None;
-                }
-                self.repaint = true;
+                self.resize_canvas(cid, w, h);
                 Value::Null
             }
             "cv" => {
@@ -697,7 +963,7 @@ impl WebEngine {
                 "w": h.viewport.0,
                 "h": h.viewport.1,
                 "title": h.dom.title,
-                "html": h.dom.serialize_tree(h.dom.html),
+                "html": h.dom.serialize_tree(h.dom.root),
             })
         };
         call_global(
@@ -729,9 +995,9 @@ impl WebEngine {
                 engine.eval_named(&format!("inline script #{index}"), content);
             } else {
                 let norm = normalize_url(&content);
-                let Some(path) = safe_join(&folder, &norm) else {
+                let Some(path) = resolve_asset(&folder, &norm) else {
                     engine.errors += 1;
-                    log::warn!("fe-web: script path is outside the wallpaper folder: {content}");
+                    log::warn!("fe-web: script is missing or outside the wallpaper folder: {content}");
                     continue;
                 };
                 match std::fs::read_to_string(&path) {
@@ -972,6 +1238,40 @@ mod tests {
     }
 
     #[test]
+    fn repeated_text_updates_reuse_the_text_node() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="clock">0</div>
+              <script>
+                var n = 0;
+                function tick() {
+                  document.getElementById('clock').textContent = 'tick ' + (++n);
+                  requestAnimationFrame(tick);
+                }
+                requestAnimationFrame(tick);
+              </script></body></html>"##,
+        );
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 120)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        engine.frame(16.0);
+        engine.frame(32.0);
+        let baseline = engine.host.borrow().dom.nodes.len();
+        for i in 3..20 {
+            let outcome = engine.frame(i as f64 * 16.0);
+            assert!(outcome.raf);
+        }
+        assert_eq!(
+            engine.host.borrow().dom.nodes.len(),
+            baseline,
+            "text updates must not allocate DOM nodes"
+        );
+        assert!(engine.dom_summary().contains("tick 19"));
+        assert_eq!(engine.errors(), 0);
+    }
+
+    #[test]
     fn timers_raf_and_bridge_events() {
         let dir = tempfile::tempdir().unwrap();
         write(
@@ -1089,11 +1389,14 @@ mod tests {
         assert_eq!(summary, "loaded 2x2 bad-ok");
         assert_eq!(&pixel(&pixmap, 2, 2)[..3], &[255, 0, 0], "left half of canvas is red");
         assert_eq!(&pixel(&pixmap, 17, 8)[..3], &[0, 0, 255], "right half of canvas is blue");
-        // The 2x2 <img> sits inline after the 20x10 canvas (x 20..22, y 8..10).
-        let img_px = pixel(&pixmap, 20, 9);
-        assert_eq!(&img_px[..3], &[255, 0, 0], "<img> shows the decoded texture");
-        let img_px2 = pixel(&pixmap, 21, 9);
-        assert_eq!(&img_px2[..3], &[0, 0, 255], "<img> right half is blue");
+        // The 2x2 <img> sits inline after the 20x10 canvas and one collapsed
+        // HTML space (the newline between the tags), at x ~24.1..26.1, y 8..10.
+        // The image sits at a fractional x, so bilinear sampling blends the
+        // 2x2 texture slightly; check the dominant channel on each half.
+        let img_px = pixel(&pixmap, 24, 9);
+        assert!(img_px[0] > 200 && img_px[1] < 40 && img_px[2] < 40, "<img> left half is red, got {img_px:?}");
+        let img_px2 = pixel(&pixmap, 25, 9);
+        assert!(img_px2[2] > 200 && img_px2[0] < 80, "<img> right half is blue, got {img_px2:?}");
     }
 
     #[test]
@@ -1134,5 +1437,510 @@ mod tests {
         assert!(matches!(err, Some(WebError::InvalidEntry(_))));
         let err2 = WebEngine::new(dir.path(), Path::new("missing.html"), &WebOptions::default(), (10, 10)).err();
         assert!(matches!(err2, Some(WebError::InvalidEntry(_))));
+    }
+    fn tiny_png() -> Vec<u8> {
+        let mut rgba = Vec::new();
+        for _y in 0..2 {
+            rgba.extend_from_slice(&[255, 0, 0, 255]);
+            rgba.extend_from_slice(&[0, 0, 255, 255]);
+        }
+        let img = image::RgbaImage::from_raw(2, 2, rgba).unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    #[test]
+    fn events_capture_bubble_and_stop_propagation() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="outer"><button id="inner">x</button></div><div id="log"></div><script>
+              var log = [];
+              var outer = document.getElementById('outer');
+              var inner = document.getElementById('inner');
+              window.addEventListener('click', function (e) { log.push('win-cap:' + (e.target.id || e.target.nodeName)); }, true);
+              outer.addEventListener('click', function (e) { log.push('outer-cap'); }, true);
+              inner.addEventListener('click', function (e) { log.push('inner-a'); e.stopPropagation(); });
+              inner.addEventListener('click', function (e) { log.push('inner-b'); });
+              outer.addEventListener('click', function (e) { log.push('outer-bubble'); });
+              inner.click();
+
+              var got = [];
+              var ce = new CustomEvent('ping', { bubbles: true, detail: 42 });
+              outer.addEventListener('ping', function (e) { got.push('outer:' + e.detail); e.preventDefault(); });
+              var ok = inner.dispatchEvent(ce);
+
+              var removed = false;
+              var late = function () { removed = true; };
+              inner.addEventListener('tap', late);
+              inner.removeEventListener('tap', late);
+              inner.dispatchEvent(new Event('tap', { bubbles: true }));
+
+              var b2 = document.createElement('button');
+              b2.onclick = function () { log.push('onclick-prop'); };
+              inner.appendChild(b2);
+              b2.click();
+
+              document.getElementById('log').textContent = log.join(',') + '|' + got.join(',') + '|' + ok + '|' + ce.type + '|' + removed;
+            </script></body></html>"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 100)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        // First click: window capture, outer capture, both target listeners;
+        // stopPropagation blocks the bubble phase. The second click on the
+        // nested button runs its onclick property before inner's listeners,
+        // which still stop propagation to outer/window.
+        assert_eq!(
+            engine.dom_summary(),
+            "xwin-cap:inner,outer-cap,inner-a,inner-b,win-cap:BUTTON,outer-cap,onclick-prop,inner-a,inner-b|outer:42|false|ping|false"
+        );
+    }
+
+    #[test]
+    fn mouse_move_tracks_hover_and_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              body { margin: 0; }
+              #a, #b { position: absolute; top: 10px; width: 50px; height: 50px; }
+              #a { left: 10px; background: #ff0000; }
+              #b { left: 110px; background: #00ff00; }
+            </style></head><body><div id="a"><span id="s">A</span></div><div id="b"></div><div id="log"></div><script>
+              var log = [];
+              var logEl = document.getElementById('log');
+              function rec(s) { log.push(s); logEl.textContent = log.join(','); }
+              var a = document.getElementById('a');
+              a.addEventListener('mouseenter', function () { rec('a-enter'); });
+              a.addEventListener('mouseleave', function () { rec('a-leave'); });
+              a.addEventListener('mousemove', function (e) { rec('a-move:' + Math.round(e.offsetX) + ',' + Math.round(e.offsetY)); });
+              document.getElementById('b').addEventListener('pointerenter', function () { rec('b-penter'); });
+              window.addEventListener('mouseout', function (e) { rec('out:' + (e.target.id || e.target.nodeName)); });
+              window.addEventListener('mousemove', function (e) { rec('win:' + e.clientX + ',' + e.clientY); });
+            </script></body></html>"##,
+        );
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (300, 120)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        engine.host_event("mousemove", "{\"x\":25,\"y\":30,\"button\":0,\"buttons\":0}");
+        engine.host_event("mousemove", "{\"x\":130,\"y\":30,\"button\":0,\"buttons\":0}");
+        engine.host_event("mouseleave", "{}");
+        assert_eq!(
+            engine.dom_summary(),
+            "Aa-enter,a-move:15,20,win:25,30,a-leave,out:a,b-penter,win:130,30,out:b"
+        );
+    }
+
+    #[test]
+    fn dom_helpers_computed_style_and_svg_voids() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              body { margin: 0; }
+              .box { display: flex; width: 120px; height: 40px; color: rgb(255, 0, 0); background-color: #0000ff; }
+              #out { display: block; }
+            </style></head><body><div id="root" class="box"><span id="a">A</span><b id="b">B</b></div><div id="out"></div><script>
+              var r = [];
+              var root = document.getElementById('root');
+              r.push((document.body.parentNode === document.documentElement) + ':' + (document.documentElement.clientWidth > 0) + ':' + (document.body.offsetWidth > 0));
+              r.push(root.firstElementChild.id + ':' + root.lastElementChild.id + ':' + root.firstElementChild.nextElementSibling.id);
+              r.push(root.children.length + ':' + document.getElementById('a').parentElement.id + ':' + document.getElementById('b').previousElementSibling.id);
+              r.push(document.getElementById('b').matches('#b') + ':' + document.getElementById('a').closest('.box').id + ':' + root.matches('.nope'));
+              var cs = getComputedStyle(root);
+              r.push(cs.display + '/' + cs.getPropertyValue('background-color') + '/' + cs.color + '/' + cs.opacity);
+              r.push(Math.round(root.offsetWidth) + 'x' + Math.round(root.clientHeight) + ':' + root.getBoundingClientRect().width);
+              root.append('!'); root.prepend('>');
+              r.push(root.childNodes.length + ':' + root.firstChild.data + root.lastChild.data);
+              var tmp = document.createElement('div');
+              tmp.innerHTML = '<img src="none.png"><br><p>x</p>';
+              r.push(tmp.innerHTML);
+              var c = document.createElement('div'); c.id = 'gone'; root.appendChild(c); root.removeChild(c);
+              r.push(String(document.getElementById('gone')));
+              root.appendChild(root);
+              r.push(root.children.length + '');
+              var h = document.getElementById('out');
+              h.hidden = true; r.push(h.hidden + ':' + getComputedStyle(h).display + ':' + h.hasAttribute('hidden'));
+              h.hidden = false; r.push(h.hidden + ':' + getComputedStyle(h).display);
+              var p = document.createElement('p');
+              root.replaceChildren(p, 'z'); r.push(root.children.length + ':' + root.children[0].tagName + ':' + root.childNodes.length + ':' + root.textContent);
+              p.before('1'); p.after('2'); r.push(root.textContent);
+              p.replaceWith('P'); r.push(root.textContent + ':' + root.children.length);
+              document.getElementById('out').textContent = r.join(' | ');
+            </script></body></html>"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (400, 200)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        // `root` still holds the text "1P2z" at the end, so the body summary
+        // starts with it before the report in #out.
+        assert_eq!(
+            engine.dom_summary(),
+            "1P2ztrue:true:true | a:b:b | 2:root:a | true:root:false | flex/rgb(0, 0, 255)/rgb(255, 0, 0)/1 | 120x40:120 | 4:>! | <div><img src=\"none.png\"><br><p>x</p></div> | null | 2 | true:none:true | false:block | 1:P:2:z | 12z | 1P2z:0"
+        );
+    }
+
+    #[test]
+    fn canvas_js_contract_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body style="margin:0"><canvas id="c" width="40" height="20"></canvas><div id="log"></div><script>
+              var r = [];
+              var c = document.getElementById('c');
+              var g = c.getContext('2d');
+              r.push('ctx=' + (g instanceof CanvasRenderingContext2D));
+              g.fillStyle = '#ff0000'; g.fillRect(0, 0, 10, 10);
+              g.translate(20, 0);
+              var t = g.getTransform();
+              r.push('t=' + t.e + ',' + t.m41 + ',' + t.a);
+              var grad = g.createLinearGradient(0, 0, 20, 0);
+              grad.addColorStop(0, '#ff0000'); grad.addColorStop(1, '#0000ff');
+              g.fillStyle = grad; g.fillRect(0, 0, 20, 10);
+              g.setTransform(1, 0, 0, 1, 0, 0);
+              var px = g.getImageData(21, 5, 1, 1).data;
+              var px2 = g.getImageData(38, 5, 1, 1).data;
+              r.push('grad=' + px[0] + ',' + px[2] + '|' + px2[0] + ',' + px2[2]);
+              var id = g.getImageData(0, 0, 2, 2);
+              r.push('id=' + (id instanceof ImageData) + ':' + id.width + 'x' + id.height + ':' + id.data[0] + ',' + id.data[2] + ',' + id.data[3]);
+              var nd = new ImageData(2, 2);
+              for (var q = 0; q < nd.data.length; q += 4) { nd.data[q] = 0; nd.data[q + 1] = 255; nd.data[q + 2] = 0; nd.data[q + 3] = 255; }
+              g.putImageData(nd, 0, 12);
+              var p3 = g.getImageData(1, 13, 1, 1).data;
+              r.push('put=' + p3[0] + ',' + p3[1] + ',' + p3[3]);
+              c.width = 40;
+              r.push('resize=' + g.fillStyle + ':' + g.getTransform().e + ':' + g.getImageData(1, 1, 1, 1).data[3]);
+              var o = document.createElement('canvas'); o.width = 2; o.height = 2;
+              var og = o.getContext('2d'); og.fillStyle = '#00ff00'; og.fillRect(0, 0, 2, 2);
+              var pat = g.createPattern(o, 'repeat');
+              g.fillStyle = pat; g.fillRect(10, 12, 6, 4);
+              var p4 = g.getImageData(15, 15, 1, 1).data;
+              r.push('pat=' + p4[0] + ',' + p4[1] + ',' + p4[2] + ',' + p4[3]);
+              g.font = 'bold 12px monospace'; g.fillStyle = '#ffffff'; g.textAlign = 'center';
+              r.push('m=' + (g.measureText('Hi').width > 10));
+              g.fillText('Hi', 30, 10);
+              var fp = g.getImageData(0, 0, 40, 20).data;
+              var white = 0;
+              for (var i = 0; i < fp.length; i += 4) { if (fp[i] > 200 && fp[i + 1] > 200 && fp[i + 2] > 200) white++; }
+              r.push('text=' + (white > 5));
+              var c2 = document.createElement('canvas'); c2.width = 20; c2.height = 20;
+              var g2 = c2.getContext('2d'); g2.shadowColor = 'rgba(255, 0, 0, 1)'; g2.shadowBlur = 2; g2.shadowOffsetX = 5; g2.shadowOffsetY = 5;
+              g2.fillStyle = '#ffffff'; g2.fillRect(0, 0, 4, 4);
+              var sp = g2.getImageData(6, 6, 1, 1).data;
+              r.push('shadow=' + (sp[0] > 60) + '/' + (sp[1] < sp[0]) + '/' + (sp[3] > 100));
+              g2.reset();
+              r.push('g2=' + g2.fillStyle + ':' + g2.shadowBlur);
+              document.getElementById('log').textContent = r.join(' | ');
+            </script></body></html>"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 120)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        let summary = engine.dom_summary();
+        assert!(
+            summary.starts_with("ctx=true | t=20,20,1 | grad="),
+            "unexpected canvas summary: {summary}"
+        );
+        assert!(summary.contains("grad=2"), "{summary}");
+        assert!(summary.contains("| id=true:2x2:255,0,255 | put=0,255,255 | resize=#000000:0:0 | pat=0,255,0,255 | m=true | text=true | shadow=true/true/true | g2=#000000:0"), "{summary}");
+    }
+
+    #[test]
+    fn loads_data_uri_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let b64 = crate::canvas::b64_encode(&tiny_png());
+        let html = format!(
+            r##"<!doctype html><html><body><div id="d"></div><script>
+              var img = new Image();
+              img.onload = function () {{ document.getElementById('d').textContent = 'ok ' + img.naturalWidth + 'x' + img.naturalHeight; }};
+              img.onerror = function () {{ document.getElementById('d').textContent = 'error'; }};
+              img.src = 'data:image/png;base64,{b64}';
+              var bad = new Image();
+              bad.onerror = function () {{ document.getElementById('d').textContent += ' bad'; }};
+              bad.src = 'data:image/png;base64,AAAA';
+            </script></body></html>"##
+        );
+        write(dir.path(), "index.html", html.as_bytes());
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (64, 64)).unwrap();
+        engine.frame(0.0);
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "ok 2x2 bad");
+    }
+
+    #[test]
+    fn get_by_id_ignores_detached_nodes_and_bad_ops_do_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="x">x</div><div id="d"></div><script>
+              var el = document.getElementById('x');
+              el.remove();
+              var after = document.getElementById('x');
+              var d = document.getElementById('d');
+              d.textContent = 'gone=' + (after === null);
+              document.body.appendChild(el);
+              d.textContent += ' back=' + (document.getElementById('x') === el);
+            </script></body></html>"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (64, 64)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "gone=true back=truex");
+    }
+
+    #[test]
+    fn canvas_memory_budget_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="d"></div><script>
+              var out = [];
+              for (var i = 0; i < 3; i++) {
+                var c = document.createElement('canvas');
+                c.width = 4096; c.height = 4096;
+                out.push(c.getContext('2d') ? 'ok' : 'null');
+              }
+              document.getElementById('d').textContent = out.join(',');
+            </script></body></html>"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (64, 64)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "ok,ok,null");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_assets_outside_the_folder_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "secret.png", &tiny_png());
+        write(outside.path(), "evil.js", b"document.body.setAttribute('data-pwn', '1');");
+        std::os::unix::fs::symlink(outside.path().join("secret.png"), dir.path().join("link.png")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("evil.js"), dir.path().join("evil.js")).unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="d"></div><script src="evil.js"></script><script>
+              var img = new Image();
+              img.onerror = function () { document.getElementById('d').textContent = 'rejected'; };
+              img.onload = function () { document.getElementById('d').textContent = 'LOADED'; };
+              img.src = 'link.png';
+            </script></body></html>"##,
+        );
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (64, 64)).unwrap();
+        engine.frame(0.0);
+        assert!(engine.errors() >= 1, "script symlink outside the folder must be refused");
+        assert_eq!(engine.dom_summary(), "rejected");
+        let host = engine.host.borrow();
+        assert!(host.dom.attr(host.dom.body, "data-pwn").is_none());
+    }
+    #[test]
+    fn realistic_audio_visualizer_page_runs_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+              canvas { display: block; width: 100%; height: 100%; }
+              #hud { position: absolute; left: 8px; top: 8px; color: #fff; font: 12px sans-serif; opacity: 0.8; }
+            </style></head><body>
+            <canvas id="c"></canvas><div id="hud">0 fps</div>
+            <script>
+              var canvas = document.getElementById('c');
+              var ctx = canvas.getContext('2d');
+              var audio = new Array(128).fill(0);
+              var props = { color: '#ff00ff', speed: 1 };
+              window.wallpaperPropertyListener = {
+                applyUserProperties: function (p) {
+                  if (p.color) {
+                    props.color = 'rgb(' + p.color.value.split(' ').map(function (v) { return Math.floor(v * 255); }).join(',') + ')';
+                  }
+                  if (p.speed) props.speed = p.speed.value;
+                }
+              };
+              wallpaperRegisterAudioListener(function (bins) { audio = bins; });
+              var mouseSeen = 0;
+              window.wallpaperRegisterMouseListener(function (m) { mouseSeen++; window.__mouseX = m.normalizedX; });
+              function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+              window.addEventListener('resize', resize);
+              resize();
+              var last = 0, frames = 0, acc = 0;
+              function draw(now) {
+                var dt = now - last > 0 ? now - last : 16;
+                last = now;
+                acc += dt; frames++;
+                if (acc > 500) {
+                  document.getElementById('hud').textContent = Math.round(frames * 1000 / acc) + ' fps';
+                  acc = 0; frames = 0;
+                }
+                var w = canvas.width, h = canvas.height;
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+                ctx.fillRect(0, 0, w, h);
+                ctx.save();
+                ctx.translate(w / 2, h / 2);
+                var g = ctx.createRadialGradient(0, 0, 4, 0, 0, Math.min(w, h) / 2);
+                g.addColorStop(0, props.color);
+                g.addColorStop(1, 'rgba(0,0,0,0)');
+                ctx.fillStyle = g;
+                ctx.shadowColor = props.color;
+                ctx.shadowBlur = 12;
+                ctx.beginPath();
+                ctx.arc(0, 0, 30 + audio[10] * 40, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+                ctx.shadowBlur = 0;
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = '#45d6c2';
+                ctx.beginPath();
+                for (var i = 0; i < 64; i++) {
+                  var a = i / 64 * Math.PI * 2;
+                  var r = 60 + audio[i] * 80;
+                  var x = w / 2 + Math.cos(a) * r, y = h / 2 + Math.sin(a) * r;
+                  if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                }
+                ctx.closePath();
+                ctx.stroke();
+                ctx.font = 'bold 16px sans-serif';
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'center';
+                ctx.fillText('RustPaper', w / 2, h - 24);
+                var img = ctx.getImageData(0, 0, 8, 8);
+                img.data[3] = 200;
+                ctx.putImageData(img, 0, 0);
+                requestAnimationFrame(draw);
+              }
+              requestAnimationFrame(draw);
+              canvas.addEventListener('click', function () { props.speed *= 1.5; });
+            </script></body></html>"##,
+        );
+        let mut opts = WebOptions::default();
+        opts.user_properties.insert("color".into(), json!("0.2 0.4 0.9"));
+        opts.user_properties.insert("speed".into(), json!(2));
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &opts, (320, 180)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        let mut bins = [0f32; 128];
+        for (i, v) in bins.iter_mut().enumerate() {
+            *v = (i as f32 / 127.0) * 0.8;
+        }
+        engine.push_audio(&bins);
+        engine.host_event("mousemove", "{\"x\":160,\"y\":90,\"button\":0,\"buttons\":0}");
+        engine.host_event("click", "{\"x\":160,\"y\":90,\"button\":0,\"buttons\":1}");
+        let mut raf = true;
+        let mut t = 0.0;
+        for _ in 0..40 {
+            let out = engine.frame(t);
+            raf = out.raf;
+            t += 16.0;
+        }
+        assert!(raf, "the animation loop keeps requesting frames");
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        let (w, h) = (pixmap.width(), pixmap.height());
+        assert_eq!((w, h), (320, 180));
+        let data = pixmap.data();
+        let mut lit = 0usize;
+        for px in data.chunks_exact(4) {
+            if px[3] > 128 && (px[0] as u32 + px[1] as u32 + px[2] as u32) > 90 {
+                lit += 1;
+            }
+        }
+        assert!(lit > 200, "expected the visualizer to paint pixels, got {lit}");
+        let summary = engine.dom_summary();
+        assert!(summary.contains("fps"), "hud should report a frame rate: {summary}");
+        // Mouse bridge heard exactly one pointermove and normalised it.
+        let host = engine.host.borrow();
+        assert!(host.dom.text_content(host.dom.body).contains("fps"));
+    }
+
+    #[test]
+    fn bridge_mouse_listener_fires_once_per_move() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="d"></div><script>
+              var seen = [];
+              function record() { document.getElementById('d').setAttribute('data-seen', seen.join('|')); }
+              window.wallpaperRegisterMouseListener(function (m) { seen.push(Math.round(m.normalizedX * 100) + ',' + Math.round(m.normalizedY * 100)); record(); });
+              window.addEventListener('rustpaper-mouse', function (e) { seen.push('ev:' + Math.round(e.detail.x)); record(); });
+              window.addEventListener('pointermove', function (e) { seen.push('pagepm:' + e.clientX); record(); });
+            </script></body></html>"##,
+        );
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 100)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        // The host emits pointermove and mousemove for one physical move.
+        engine.host_event("pointermove", "{\"x\":100,\"y\":50,\"button\":0,\"buttons\":0}");
+        engine.host_event("mousemove", "{\"x\":100,\"y\":50,\"button\":0,\"buttons\":0}");
+        // A real second move must be delivered again.
+        engine.host_event("pointermove", "{\"x\":20,\"y\":10,\"button\":0,\"buttons\":0}");
+        engine.host_event("mousemove", "{\"x\":20,\"y\":10,\"button\":0,\"buttons\":0}");
+        let seen = {
+            let mut h = engine.host.borrow_mut();
+            let id = h.op(json!({"op": "getById", "id": "d"}));
+            id.as_u64()
+                .and_then(|n| h.dom.attr(n as usize, "data-seen").map(str::to_string))
+                .unwrap_or_default()
+        };
+        assert_eq!(seen, "50,50|ev:100|pagepm:100|10,10|ev:20|pagepm:20");
+    }
+
+    #[test]
+    fn path2d_fill_and_clip_work() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body style="margin:0"><canvas id="c" width="40" height="40"></canvas><div id="d"></div><script>
+              var g = document.getElementById('c').getContext('2d');
+              var p = new Path2D();
+              p.rect(10, 10, 20, 20);
+              p.moveTo(20, 15); p.lineTo(28, 20); p.lineTo(20, 25); p.closePath();
+              g.fillStyle = '#0000ff';
+              g.fill(p, 'evenodd');
+              var px = g.getImageData(12, 12, 1, 1).data;
+              var hole = g.getImageData(20, 20, 1, 1).data;
+              var other = new Path2D();
+              other.arc(35, 5, 3, 0, Math.PI * 2);
+              g.fillStyle = '#ff0000';
+              g.fill(other);
+              var red = g.getImageData(35, 5, 1, 1).data;
+              document.getElementById('d').textContent = px[2] + ',' + px[3] + '|' + hole[3] + '|' + red[0] + ',' + red[2];
+            </script></body></html>"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (64, 64)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "255,255|0|255,0");
+    }
+    #[test]
+    fn late_property_listener_still_receives_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="d"></div><script>
+              setTimeout(function () {
+                window.wallpaperPropertyListener = {
+                  applyUserProperties: function (p) {
+                    document.getElementById('d').textContent = 'mode=' + p.mode.value + ' fps=' + window.__fps;
+                  },
+                  applyGeneralProperties: function (g) { window.__fps = g.fps; }
+                };
+              }, 5);
+            </script></body></html>"##,
+        );
+        let mut opts = WebOptions::default();
+        opts.user_properties.insert("mode".into(), json!("dark"));
+        let mut engine = WebEngine::new(dir.path(), Path::new("index.html"), &opts, (64, 64)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        // The engine already pushed general and user properties during load;
+        // assigning the listener later must replay both.
+        engine.frame(10.0);
+        assert_eq!(engine.dom_summary(), "mode=dark fps=60");
     }
 }

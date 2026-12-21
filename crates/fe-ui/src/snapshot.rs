@@ -54,33 +54,50 @@ pub fn run(out_dir: &Path) -> Result<(), String> {
             None
         };
         state.grid_scroll = 0.0;
+        state.page_scroll = 0.0;
+        state.slider_drag_value = None;
         state.import_open = false;
+        state.import_focus_pending = false;
         state.toast = None;
         state.pending_actions.clear();
 
-        let mut last: Option<egui::FullOutput> = None;
-        for frame in 0..FRAMES_PER_PAGE {
-            let raw = egui::RawInput {
-                screen_rect: Some(viewport),
-                time: Some(0.016 * (frame as f64 + 1.0)),
-                predicted_dt: 1.0 / 60.0,
-                focused: true,
-                ..Default::default()
-            };
-            let mut full = ctx.run(raw, |ctx| pages::render(ctx, &mut state));
-            apply_textures(&mut textures, &full.textures_delta);
-            full.textures_delta = Default::default();
-            last = Some(full);
-        }
-        let full = last.ok_or_else(|| "egui produced no frame".to_string())?;
-        let primitives = ctx.tessellate(full.shapes, 1.0);
-        let rgba = rasterize(&primitives, &textures, SNAPSHOT_WIDTH as usize, SNAPSHOT_HEIGHT as usize);
+        let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, FRAMES_PER_PAGE)?;
         let path = out_dir.join(format!("{name}.png"));
         image::save_buffer(&path, &rgba, SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, image::ColorType::Rgba8)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         println!("wrote {} ({})", path.display(), name);
     }
     Ok(())
+}
+
+/// Runs `frames` egui frames of the real UI and software-rasterizes the last
+/// one. Shared by the snapshot writer and the rendering tests.
+fn render_frames(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    textures: &mut HashMap<TextureId, SoftTexture>,
+    viewport: Rect,
+    frames: usize,
+) -> Result<Vec<u8>, String> {
+    let mut last: Option<egui::FullOutput> = None;
+    for frame in 0..frames {
+        let raw = egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(0.016 * (frame as f64 + 1.0)),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            ..Default::default()
+        };
+        let mut full = ctx.run(raw, |ctx| pages::render(ctx, state));
+        apply_textures(textures, &full.textures_delta);
+        full.textures_delta = Default::default();
+        last = Some(full);
+    }
+    let full = last.ok_or_else(|| "egui produced no frame".to_string())?;
+    let primitives = ctx.tessellate(full.shapes, 1.0);
+    let width = viewport.width().round().max(1.0) as usize;
+    let height = viewport.height().round().max(1.0) as usize;
+    Ok(rasterize(&primitives, textures, width, height))
 }
 
 fn apply_textures(textures: &mut HashMap<TextureId, SoftTexture>, delta: &egui::TexturesDelta) {
@@ -313,6 +330,200 @@ mod tests {
         let right = sample(&tex, 0.9, 0.5);
         assert!(left[0] < 0.1);
         assert!(right[0] > 0.7);
+    }
+
+    fn count_non_uniform(rgba: &[u8]) -> usize {
+        let first = &rgba[0..4];
+        rgba.chunks_exact(4).filter(|px| *px != first).count()
+    }
+
+    #[test]
+    fn import_modal_with_error_and_toast_renders() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::demo();
+        state.import_open = true;
+        state.import_path = "C:\\Users\\you\\Wallpapers\\aurora drift".into();
+        state.import_error = Some("No project.json found in that folder.".into());
+        state.notify(true, "Imported Aurora Drift");
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32));
+        let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, 3).unwrap();
+        assert_eq!(rgba.len(), (SNAPSHOT_WIDTH * SNAPSHOT_HEIGHT * 4) as usize);
+        assert!(count_non_uniform(&rgba) > 50_000, "modal frame looks blank");
+        let path = std::env::temp_dir().join("rp-ui-modal-preview.png");
+        let _ = image::save_buffer(&path, &rgba, SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, image::ColorType::Rgba8);
+    }
+
+    #[test]
+    fn scrolled_monitors_page_renders_at_minimum_size() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::snapshot_demo(Page::Monitors);
+        state.toast = None;
+        state.selected_wallpaper = Some("night-circuit".into());
+        state.page_scroll = 80.0;
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::new(0.0, 0.0), egui::vec2(1120.0, 720.0));
+        let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, 3).unwrap();
+        assert_eq!(rgba.len(), 1120 * 720 * 4);
+        assert!(count_non_uniform(&rgba) > 50_000, "page looks blank");
+        let path = std::env::temp_dir().join("rp-ui-small-monitors.png");
+        let _ = image::save_buffer(&path, &rgba, 1120, 720, image::ColorType::Rgba8);
+    }
+
+    fn run_with_events(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        textures: &mut HashMap<TextureId, SoftTexture>,
+        viewport: Rect,
+        events: Vec<egui::Event>,
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(0.016),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut full = ctx.run(raw, |ctx| pages::render(ctx, state));
+        apply_textures(textures, &mut full.textures_delta);
+    }
+
+    #[test]
+    fn hover_controls_stay_clickable_when_the_pointer_moves_onto_them() {
+        // Regression test: the card hover overlay used `Response::hovered()`,
+        // which turns false as soon as the pointer is over the "Set on ..."
+        // button, so the button vanished before it could be clicked.
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::demo();
+        state.selected_monitor = Some("DISPLAY-2".into());
+        state.selected_wallpaper = Some("aurora-drift".into());
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::new(0.0, 0.0), egui::vec2(1440.0, 900.0));
+        for _ in 0..3 {
+            run_with_events(&ctx, &mut state, &mut textures, viewport, vec![]);
+        }
+        // Second card ("Ember Dunes") in the 1440x900 three-column grid.
+        let card_left = 248.0 + 276.0 + 16.0;
+        let card_top = 152.0;
+        let card_center = egui::pos2(card_left + 138.0, card_top + 80.0);
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![egui::Event::PointerMoved(card_center)]);
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![]);
+        let plate_bottom = card_top + 8.0 + (276.0 - 16.0) * 0.625;
+        let button = egui::pos2(card_left + 8.0 + 10.0 + 60.0, plate_bottom - 25.0);
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![egui::Event::PointerMoved(button)]);
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![]);
+        run_with_events(
+            &ctx,
+            &mut state,
+            &mut textures,
+            viewport,
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_with_events(
+            &ctx,
+            &mut state,
+            &mut textures,
+            viewport,
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![]);
+        assert_eq!(
+            state.live_on("DISPLAY-2"),
+            Some("ember-dunes"),
+            "clicking the hover 'Set on DISPLAY 2' button must assign the wallpaper"
+        );
+    }
+
+    #[test]
+    fn scrolled_settings_toggles_are_clickable_at_their_visible_position() {
+        // The Monitors/Settings pages scroll through a translated egui layer;
+        // this checks that hit-testing follows the visual position.
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::demo();
+        state.page = Page::Settings;
+        state.page_scroll = 100.0;
+        assert!(state.config.pause.on_fullscreen);
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::new(0.0, 0.0), egui::vec2(1120.0, 720.0));
+        for _ in 0..3 {
+            run_with_events(&ctx, &mut state, &mut textures, viewport, vec![]);
+        }
+        assert_eq!(state.page_scroll, 100.0, "scroll offset is clamped to the content");
+        // Settings layout at 1120 wide: left card x 232..694, first pause-rule
+        // toggle x 640..676, y 325..345 in page coordinates -> 225..245 on screen.
+        let toggle = egui::pos2(658.0, 235.0);
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![egui::Event::PointerMoved(toggle)]);
+        run_with_events(
+            &ctx,
+            &mut state,
+            &mut textures,
+            viewport,
+            vec![egui::Event::PointerButton {
+                pos: toggle,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_with_events(
+            &ctx,
+            &mut state,
+            &mut textures,
+            viewport,
+            vec![egui::Event::PointerButton {
+                pos: toggle,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_with_events(&ctx, &mut state, &mut textures, viewport, vec![]);
+        assert!(
+            !state.config.pause.on_fullscreen,
+            "clicking the scrolled fullscreen rule toggle must flip it"
+        );
+    }
+
+    #[test]
+    fn toast_stays_visible_above_scrolled_page_content() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::demo();
+        state.page = Page::Settings;
+        state.page_scroll = 160.0;
+        state.notify(true, "Wallpapers paused");
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::new(0.0, 0.0), egui::vec2(1120.0, 720.0));
+        let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, 3).unwrap();
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 1120 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        // The toast pill sits at the bottom center (y = 720 - 38 = 682) with a
+        // green status dot near its left edge. It must be painted above the
+        // scrolled settings cards.
+        let green = (300..800).any(|x| {
+            let [r, g, b] = px(x, 682);
+            g > 150 && g > r.saturating_add(40) && g > b.saturating_add(20)
+        });
+        assert!(green, "toast status dot is hidden behind the scrolled page");
+        let path = std::env::temp_dir().join("rp-ui-toast-settings.png");
+        let _ = image::save_buffer(&path, &rgba, 1120, 720, image::ColorType::Rgba8);
     }
 
     #[test]

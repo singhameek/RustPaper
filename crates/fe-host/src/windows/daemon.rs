@@ -1,9 +1,26 @@
-//! Wallpaper host daemon: config watching, pause rules, monitor workers and
-//! engine lifecycle.
+//! Wallpaper host daemon: single-instance liveness, config watching, pause
+//! rules, monitor workers and engine lifecycle.
+//!
+//! Threading model
+//! ---------------
+//! * The daemon thread waits on a named reload event (or a short timeout),
+//!   reloads the config/library, probes pause rules and pushes the desired
+//!   wallpaper, pause flag and FPS cap into one [`MonitorShared`] per monitor.
+//! * Each monitor has one worker thread. The worker creates the desktop host
+//!   window and runs the wallpaper engine **on that same thread**, so the
+//!   window is always pumped and its wgpu surface is used from the thread
+//!   that owns it. While an engine runs, a small controller thread watches the
+//!   shared state and the host window; it stops the engine's
+//!   [`PlaybackControl`] when the assignment changes, the daemon shuts down or
+//!   the window is lost. Pause and FPS cap are propagated through the same
+//!   control, which every engine polls.
+//! * Liveness uses a per-config named mutex and reload event. The operating
+//!   system closes both when the daemon process exits (even on a crash), so a
+//!   dead daemon can never look alive.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,32 +30,200 @@ use fe_core::{Config, Library, LibraryEntry, MonitorInfo, PlaybackControl, Wallp
 use fe_scene::{run_scene_wallpaper, SceneOptions};
 use fe_video::{run_image_wallpaper, run_video_wallpaper, ImageOptions, VideoOptions};
 use fe_web::{run_web_wallpaper, WebOptions};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0, WIN32_ERROR,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, SYNCHRONIZATION_ACCESS_RIGHTS,
+};
 
-use super::desktop::DesktopWindow;
+/// `SYNCHRONIZE` (0x00100000): the access right needed to wait on or probe a
+/// kernel object. The windows crate only exposes it as a file access right.
+const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+
+use super::desktop::{DesktopCheck, DesktopWindow};
 use super::probes;
+use crate::retry::{stable_hash_hex, EngineBackoff};
 use crate::{evaluate_pause, HostError, PauseInput};
 
-const TICK: Duration = Duration::from_millis(500);
-const WORKER_TICK: Duration = Duration::from_millis(100);
+/// How often the daemon re-evaluates pause rules and pushes state to workers.
+/// It wakes earlier when the UI signals the reload event.
+const TICK: Duration = Duration::from_millis(250);
+/// How often the daemon rescans the library for imported or removed folders.
+const LIBRARY_REFRESH: Duration = Duration::from_secs(2);
+/// How often the monitor layout is re-enumerated.
 const MONITOR_REFRESH: Duration = Duration::from_secs(2);
+/// Worker idle poll interval.
+const WORKER_POLL: Duration = Duration::from_millis(100);
+/// Controller poll interval while an engine runs.
+const CONTROLLER_POLL: Duration = Duration::from_millis(40);
+/// How often a running engine verifies that its host window still exists.
+const DESKTOP_RECHECK: Duration = Duration::from_secs(2);
 
-/// State shared between the daemon loop and one monitor worker thread.
+// ---------------------------------------------------------------------------
+// Kernel objects: liveness and reload signalling
+// ---------------------------------------------------------------------------
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Stable key for a config path: absolute, symlink-resolved where possible
+/// and lower-cased (Windows paths are case-insensitive).
+fn config_key(config_path: &Path) -> String {
+    let absolute = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(config_path))
+            .unwrap_or_else(|_| config_path.to_path_buf())
+    };
+    let resolved = std::fs::canonicalize(&absolute).unwrap_or_else(|_| {
+        // The file may not exist yet; resolve the parent folder instead.
+        match (absolute.parent(), absolute.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                std::fs::canonicalize(parent)
+                    .map(|dir| dir.join(name))
+                    .unwrap_or_else(|_| absolute.clone())
+            }
+            _ => absolute.clone(),
+        }
+    });
+    let mut text = resolved.to_string_lossy().replace('/', "\\");
+    text.make_ascii_lowercase();
+    text
+}
+
+/// Names of the kernel mutex (liveness) and reload event for `config_path`.
+fn object_names(config_path: &Path) -> (String, String) {
+    let suffix = stable_hash_hex(&config_key(config_path));
+    (
+        format!("Local\\RustPaperHostMutex-{suffix}"),
+        format!("Local\\RustPaperHostReload-{suffix}"),
+    )
+}
+
+/// Owns the daemon's kernel objects for as long as the daemon runs.
+struct HostGuard {
+    mutex: HANDLE,
+    event: HANDLE,
+}
+
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        // SAFETY: both handles were created by this process and are closed once.
+        unsafe {
+            let _ = CloseHandle(self.event);
+            let _ = CloseHandle(self.mutex);
+        }
+    }
+}
+
+fn acquire_guard(config_path: &Path) -> Result<HostGuard, HostError> {
+    let (mutex_name, event_name) = object_names(config_path);
+    let mutex_wide = to_wide(&mutex_name);
+    let event_wide = to_wide(&event_name);
+    // SAFETY: wide strings are null-terminated and outlive the calls.
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let mutex = CreateMutexW(None, BOOL(0), PCWSTR(mutex_wide.as_ptr()))
+            .map_err(|e| HostError::Platform(format!("could not create host mutex: {e}")))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            return Err(HostError::Platform(format!(
+                "another RustPaper host is already running for {}",
+                config_path.display()
+            )));
+        }
+        let event = match CreateEventW(None, BOOL(0), BOOL(0), PCWSTR(event_wide.as_ptr())) {
+            Ok(handle) => handle,
+            Err(e) => {
+                let _ = CloseHandle(mutex);
+                return Err(HostError::Platform(format!(
+                    "could not create host reload event: {e}"
+                )));
+            }
+        };
+        Ok(HostGuard { mutex, event })
+    }
+}
+
+/// True when a daemon currently owns the liveness mutex for `config_path`.
+pub fn is_running(config_path: &Path) -> bool {
+    let (mutex_name, _) = object_names(config_path);
+    let wide = to_wide(&mutex_name);
+    // SAFETY: wide string is null-terminated; the returned handle is closed.
+    unsafe {
+        match OpenMutexW(SYNCHRONIZE, BOOL(0), PCWSTR(wide.as_ptr())) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Wakes a running daemon for `config_path`. Returns false when none is alive.
+pub fn request_reload(config_path: &Path) -> bool {
+    if !is_running(config_path) {
+        return false;
+    }
+    let (_, event_name) = object_names(config_path);
+    let wide = to_wide(&event_name);
+    // SAFETY: wide string is null-terminated; the event handle is closed.
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, BOOL(0), PCWSTR(wide.as_ptr())) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+    // The daemon is alive even if the wake-up could not be signalled: it polls
+    // the config on its own timer and rescans the library periodically.
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
+
+/// State shared between the daemon loop, one monitor worker and its
+/// controller thread.
 struct MonitorShared {
     desired: Mutex<Option<String>>,
     paused: AtomicBool,
     fps_cap: AtomicU32,
+    /// Bumped by the daemon whenever a library rescan sees different content,
+    /// so a running engine reloads its wallpaper instead of using stale files.
+    library_generation: AtomicU64,
     stop: AtomicBool,
 }
 
 impl MonitorShared {
-    fn new() -> Self {
+    fn new(fps_cap: u32, library_generation: u64) -> Self {
         Self {
             desired: Mutex::new(None),
             paused: AtomicBool::new(false),
-            fps_cap: AtomicU32::new(60),
+            fps_cap: AtomicU32::new(fps_cap.clamp(1, 240)),
+            library_generation: AtomicU64::new(library_generation),
             stop: AtomicBool::new(false),
         }
     }
+
+    fn desired(&self) -> Option<String> {
+        self.desired.lock().ok().and_then(|guard| guard.clone())
+    }
+}
+
+/// Set by the controller when the host window was lost while an engine ran.
+#[derive(Default)]
+struct ControllerState {
+    invalid: AtomicBool,
+    /// Set when the library changed while the engine ran: restart at once with
+    /// the fresh library entry (no failure backoff).
+    stale: AtomicBool,
 }
 
 struct MonitorWorker {
@@ -47,114 +232,150 @@ struct MonitorWorker {
     handle: Option<JoinHandle<()>>,
 }
 
-struct ActiveEngine {
-    wallpaper_id: String,
-    control: PlaybackControl,
-    handle: Option<JoinHandle<()>>,
-}
+// ---------------------------------------------------------------------------
+// Engine dispatch
+// ---------------------------------------------------------------------------
 
-fn stop_active(active: &mut Option<ActiveEngine>) {
-    if let Some(mut engine) = active.take() {
-        engine.control.set_stopped(true);
-        engine.control.set_paused(true);
-        if let Some(handle) = engine.handle.take() {
-            if handle.join().is_err() {
-                log::warn!("engine thread '{}' panicked", engine.wallpaper_id);
-            }
-        }
-    }
-}
-
-fn config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
-}
-
-fn pause_input_for(monitor: &MonitorInfo, own_hwnd: Option<windows::Win32::Foundation::HWND>) -> PauseInput {
-    use windows::Win32::Foundation::HWND;
-    PauseInput {
-        fullscreen_on_monitor: probes::fullscreen_on_monitor(monitor, own_hwnd.unwrap_or(HWND::default())),
-        session_locked: probes::session_locked(),
-        on_battery: probes::on_battery(),
-    }
-}
-
-fn start_engine(
+/// Runs one wallpaper engine on the calling thread. Blocks until `control` is
+/// stopped or the engine fails.
+fn run_engine(
     entry: &LibraryEntry,
-    content: std::path::PathBuf,
     hwnd: isize,
-    fps_cap: u32,
+    control: PlaybackControl,
     audio: &AudioBus,
-) -> Option<(PlaybackControl, JoinHandle<()>)> {
-    let control = PlaybackControl::new(fps_cap);
-    let thread_control = control.clone();
+    fps: u32,
+) -> Result<(), String> {
     let kind = entry.wallpaper_type.clone();
     let folder = entry.folder.clone();
+    let Some(content) = entry.content_file.clone() else {
+        return Err("wallpaper has no usable content file".to_string());
+    };
     let user_properties: BTreeMap<String, serde_json::Value> = entry.project.general.properties.clone();
-    let audio_bus = audio.clone();
+    let fps = fps.clamp(10, 240);
     let id = entry.id.clone();
-    let thread_id = id.clone();
-    let fps = fps_cap.clamp(10, 240);
-
-    let handle = std::thread::Builder::new()
-        .name(format!("rp-{id}"))
-        .spawn(move || {
-            let result: Result<(), String> = match kind {
-                WallpaperType::Video => run_video_wallpaper(
-                    hwnd,
-                    &content,
-                    thread_control,
-                    VideoOptions {
-                        fps_cap: fps,
-                        looping: true,
-                        muted: true,
-                    },
-                )
-                .map_err(|e| e.to_string()),
-                WallpaperType::Image => run_image_wallpaper(
-                    hwnd,
-                    &content,
-                    thread_control,
-                    ImageOptions { fps_cap: fps },
-                )
-                .map_err(|e| e.to_string()),
-                WallpaperType::Web => run_web_wallpaper(
-                    hwnd,
-                    &folder,
-                    &content,
-                    thread_control,
-                    Some(audio_bus),
-                    WebOptions {
-                        fps_cap: fps,
-                        audio_enabled: true,
-                        user_properties,
-                    },
-                )
-                .map_err(|e| e.to_string()),
-                WallpaperType::Scene => run_scene_wallpaper(
-                    hwnd,
-                    &content,
-                    thread_control,
-                    Some(audio_bus),
-                    SceneOptions {
-                        fps_cap: fps,
-                        audio_enabled: true,
-                    },
-                )
-                .map_err(|e| e.to_string()),
-                WallpaperType::Application => {
-                    Err("application wallpapers are not supported on purpose".into())
-                }
-                WallpaperType::Unknown(kind) => Err(format!("unsupported wallpaper type '{kind}'")),
-            };
-            match result {
-                Ok(()) => log::info!("engine for '{thread_id}' stopped"),
-                Err(err) => log::warn!("engine for '{thread_id}' failed: {err}"),
+    let result: Result<(), String> = match kind {
+        WallpaperType::Video => run_video_wallpaper(
+            hwnd,
+            &content,
+            control,
+            VideoOptions {
+                fps_cap: fps,
+                looping: true,
+                muted: true,
+            },
+        )
+        .map_err(|e| e.to_string()),
+        WallpaperType::Image => {
+            run_image_wallpaper(hwnd, &content, control, ImageOptions { fps_cap: fps })
+                .map_err(|e| e.to_string())
+        }
+        WallpaperType::Web => run_web_wallpaper(
+            hwnd,
+            &folder,
+            &content,
+            control,
+            Some(audio.clone()),
+            WebOptions {
+                fps_cap: fps,
+                audio_enabled: true,
+                user_properties,
+            },
+        )
+        .map_err(|e| e.to_string()),
+        WallpaperType::Scene => run_scene_wallpaper(
+            hwnd,
+            &content,
+            control,
+            Some(audio.clone()),
+            SceneOptions {
+                fps_cap: fps,
+                audio_enabled: true,
+            },
+        )
+        .map_err(|e| e.to_string()),
+        WallpaperType::Application => Err("application wallpapers are not supported on purpose".into()),
+        WallpaperType::Unknown(kind) => {
+            if kind.is_empty() {
+                Err("wallpaper has no type".into())
+            } else {
+                Err(format!("unsupported wallpaper type '{kind}'"))
             }
-        })
-        .map_err(|err| log::warn!("could not spawn engine thread for '{id}': {err}"))
-        .ok()?;
-    Some((control, handle))
+        }
+    };
+    if result.is_ok() {
+        log::debug!("engine for '{id}' returned");
+    }
+    result
+}
+
+/// Controller thread: mirrors shared pause/FPS state into the engine's
+/// `PlaybackControl` and stops the engine when the assignment changes, the
+/// library changes, the daemon shuts down or the host window disappears. It
+/// never touches the window except through the read-only [`DesktopCheck`]
+/// queries.
+fn controller_main(
+    shared: Arc<MonitorShared>,
+    control: PlaybackControl,
+    check: DesktopCheck,
+    wallpaper_id: String,
+    generation: u64,
+    state: Arc<ControllerState>,
+) {
+    let mut last_check = Instant::now();
+    loop {
+        // The worker sets `stopped` once the engine returned; the daemon sets
+        // `shared.stop` on shutdown.
+        if control.is_stopped() {
+            break;
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            control.set_stopped(true);
+            control.set_paused(true);
+            break;
+        }
+
+        control.set_paused(shared.paused.load(Ordering::Relaxed));
+        let fps = shared.fps_cap.load(Ordering::Relaxed).clamp(10, 240);
+        if control.fps_cap() != fps {
+            control.set_fps_cap(fps);
+        }
+
+        if shared.desired().as_deref() != Some(wallpaper_id.as_str()) {
+            control.set_stopped(true);
+            break;
+        }
+
+        if shared.library_generation.load(Ordering::Relaxed) != generation {
+            state.stale.store(true, Ordering::Release);
+            control.set_stopped(true);
+            break;
+        }
+
+        if last_check.elapsed() >= DESKTOP_RECHECK {
+            last_check = Instant::now();
+            if !check.alive() {
+                state.invalid.store(true, Ordering::Release);
+                control.set_stopped(true);
+                break;
+            }
+        }
+
+        std::thread::sleep(CONTROLLER_POLL);
+    }
+}
+
+fn sleep_interruptible(shared: &MonitorShared, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
 }
 
 fn worker_main(
@@ -163,6 +384,8 @@ fn worker_main(
     library: Arc<Mutex<Library>>,
     audio: AudioBus,
 ) {
+    // Physical-pixel coordinates for CreateWindowExW on this thread.
+    let _dpi = super::ThreadDpiScope::enter();
     log::info!(
         "worker starting for {} ({}) {}x{}{}",
         monitor.name,
@@ -171,87 +394,184 @@ fn worker_main(
         monitor.height,
         if monitor.is_primary { " primary" } else { "" }
     );
-    while !shared.stop.load(Ordering::Acquire) {
-        let desktop = match DesktopWindow::create(&monitor) {
-            Ok(d) => d,
-            Err(err) => {
-                log::warn!("could not create desktop host for {}: {err}", monitor.id);
-                std::thread::sleep(Duration::from_millis(800));
-                continue;
-            }
+
+    let mut desktop: Option<DesktopWindow> = None;
+    let mut backoff = EngineBackoff::new();
+    // Last logged (wallpaper id, message) so a missing or invalid wallpaper is
+    // reported once instead of on every retry.
+    let mut last_problem: Option<(String, String)> = None;
+
+    'outer: while !shared.stop.load(Ordering::Acquire) {
+        // (Re)create the host window when it is missing, destroyed or no
+        // longer attached to the desktop parent it was created for.
+        let needs_window = match &desktop {
+            Some(window) => !window.is_valid() || !window.parent_is_current(),
+            None => true,
         };
-        log::info!("host window for {} ready ({:?})", monitor.id, desktop.mode());
-
-        let mut active: Option<ActiveEngine> = None;
-        // Tracks the last desired assignment we tried to start, including
-        // failures, so a missing wallpaper does not retry every tick.
-        let mut last_attempt: Option<Option<String>> = None;
-
-        loop {
-            if shared.stop.load(Ordering::Acquire) {
-                break;
-            }
-            if !desktop.is_valid() || !desktop.parent_is_current() {
+        if needs_window {
+            if desktop.take().is_some() {
                 log::info!(
                     "desktop host for {} was lost (Explorer restart?); rebuilding",
                     monitor.id
                 );
+            }
+            match DesktopWindow::create(&monitor) {
+                Ok(window) => {
+                    log::info!("host window for {} ready ({:?})", monitor.id, window.mode());
+                    desktop = Some(window);
+                    last_problem = None;
+                }
+                Err(err) => {
+                    log::warn!("could not create desktop host for {}: {err}", monitor.id);
+                    sleep_interruptible(&shared, Duration::from_millis(800));
+                    continue;
+                }
+            }
+        }
+        let Some(window) = desktop.as_ref() else {
+            continue;
+        };
+
+        let Some(id) = shared.desired() else {
+            // Nothing assigned: idle, but keep the window pumped and alive.
+            if super::pump_thread_messages() {
                 break;
             }
+            sleep_interruptible(&shared, WORKER_POLL);
+            continue;
+        };
 
-            let desired = shared.desired.lock().ok().and_then(|g| g.clone());
-            let fps = shared.fps_cap.load(Ordering::Relaxed).clamp(10, 240);
-            let paused = shared.paused.load(Ordering::Relaxed);
-
-            if last_attempt.as_ref() != Some(&desired) {
-                stop_active(&mut active);
-                if let Some(id) = desired.as_ref() {
-                    let entry = library
-                        .lock()
-                        .ok()
-                        .and_then(|lib| lib.find(id).cloned());
-                    match entry {
-                        Some(entry) if entry.valid => match entry.content_file.clone() {
-                            Some(content) => {
-                                if let Some((control, handle)) =
-                                    start_engine(&entry, content, desktop.hwnd(), fps, &audio)
-                                {
-                                    log::info!("'{}' started on {}", entry.title, monitor.name);
-                                    active = Some(ActiveEngine {
-                                        wallpaper_id: id.clone(),
-                                        control,
-                                        handle: Some(handle),
-                                    });
-                                }
-                            }
-                            None => log::warn!("wallpaper '{id}' has no usable content file"),
-                        },
-                        Some(entry) => {
-                            log::warn!("wallpaper '{}' is not valid; skipping it", entry.id)
-                        }
-                        None => log::debug!("assigned wallpaper '{id}' is not in the library"),
-                    }
-                }
-                last_attempt = Some(desired);
+        let now = Instant::now();
+        if !backoff.ready(&id, now) {
+            if super::pump_thread_messages() {
+                break;
             }
-
-            if let Some(engine) = &active {
-                engine.control.set_fps_cap(fps);
-                engine.control.set_paused(paused);
-            } else {
-                // No engine: still track state for the next attempt.
-            }
-
-            std::thread::sleep(WORKER_TICK);
+            let wait = backoff.wait_for(Instant::now()).unwrap_or(WORKER_POLL);
+            sleep_interruptible(&shared, wait.min(WORKER_POLL));
+            continue;
         }
 
-        stop_active(&mut active);
-        drop(desktop);
-        if !shared.stop.load(Ordering::Acquire) {
-            // Let Explorer settle before rebuilding the window.
-            std::thread::sleep(Duration::from_millis(350));
+        let report_problem = |last_problem: &mut Option<(String, String)>, message: &str| {
+            let already = last_problem
+                .as_ref()
+                .map(|(problem_id, text)| problem_id == &id && text == message)
+                .unwrap_or(false);
+            if !already {
+                log::warn!("wallpaper '{id}' on {}: {message}", monitor.id);
+                *last_problem = Some((id.clone(), message.to_string()));
+            }
+        };
+
+        let entry = library
+            .lock()
+            .ok()
+            .and_then(|library| library.find(&id).cloned());
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                report_problem(&mut last_problem, "not found in the library");
+                backoff.ended(Duration::ZERO, Instant::now());
+                continue;
+            }
+        };
+        if !entry.valid || !entry.wallpaper_type.is_supported() {
+            report_problem(&mut last_problem, "the wallpaper is invalid or unsupported");
+            backoff.ended(Duration::ZERO, Instant::now());
+            continue;
+        }
+        if entry.content_file.is_none() {
+            report_problem(&mut last_problem, "no usable content file");
+            backoff.ended(Duration::ZERO, Instant::now());
+            continue;
+        }
+
+        // The window may have died between the check above and starting the
+        // engine; re-check cheaply so wgpu never sees a dead HWND.
+        if !window.is_valid() {
+            desktop = None;
+            continue;
+        }
+
+        let fps = shared.fps_cap.load(Ordering::Relaxed).clamp(10, 240);
+        let generation = shared.library_generation.load(Ordering::Relaxed);
+        let control = PlaybackControl::new(fps);
+        // Apply the current pause state before the first frame is drawn. Every
+        // engine still presents one frame before it freezes, so the monitor
+        // never stays blank while paused.
+        control.set_paused(shared.paused.load(Ordering::Relaxed));
+        let check = window.controller_check();
+        let controller_state = Arc::new(ControllerState::default());
+        let controller = {
+            let shared_controller = shared.clone();
+            let control_controller = control.clone();
+            let id_controller = id.clone();
+            let state_controller = controller_state.clone();
+            std::thread::Builder::new()
+                .name(format!("rp-ctl-{}", monitor.id))
+                .spawn(move || {
+                    controller_main(
+                        shared_controller,
+                        control_controller,
+                        check,
+                        id_controller,
+                        generation,
+                        state_controller,
+                    )
+                })
+        };
+        if let Err(err) = &controller {
+            log::warn!("could not spawn controller for {}: {err}", monitor.id);
+        }
+
+        let started = Instant::now();
+        let result = run_engine(&entry, window.hwnd(), control.clone(), &audio, fps);
+        let ran_for = started.elapsed();
+
+        // Stop the controller and wait for it before touching the window.
+        control.set_stopped(true);
+        if let Ok(handle) = controller {
+            let _ = handle.join();
+        }
+        let _ = super::pump_thread_messages();
+
+        match &result {
+            Ok(()) => log::info!(
+                "engine for '{}' on {} stopped after {:.1}s",
+                entry.title,
+                monitor.name,
+                ran_for.as_secs_f32()
+            ),
+            Err(err) => log::warn!(
+                "engine for '{}' on {} failed after {:.1}s: {err}",
+                entry.title,
+                monitor.name,
+                ran_for.as_secs_f32()
+            ),
+        }
+
+        if shared.stop.load(Ordering::Acquire) {
+            break 'outer;
+        }
+        if controller_state.invalid.load(Ordering::Acquire) {
+            // Window or desktop parent is gone: rebuild on the next iteration.
+            desktop = None;
+            continue;
+        }
+        if controller_state.stale.load(Ordering::Acquire) {
+            // A fixed, replaced or re-imported wallpaper (or an edited web
+            // page): reload it immediately with the fresh library entry.
+            log::info!("library changed; reloading '{}' on {}", id, monitor.name);
+            backoff.reset();
+            continue;
+        }
+        // An assignment change ends the loop immediately; any other exit is a
+        // failure and backs off before the same wallpaper is tried again.
+        if shared.desired().as_deref() == Some(id.as_str()) {
+            backoff.ended(ran_for, Instant::now());
         }
     }
+
+    drop(desktop);
     log::info!("worker stopped for {}", monitor.id);
 }
 
@@ -272,9 +592,9 @@ fn spawn_worker(
     library: Arc<Mutex<Library>>,
     audio: AudioBus,
     fps_cap: u32,
+    library_generation: u64,
 ) -> Option<MonitorWorker> {
-    let shared = Arc::new(MonitorShared::new());
-    shared.fps_cap.store(fps_cap, Ordering::Relaxed);
+    let shared = Arc::new(MonitorShared::new(fps_cap, library_generation));
     let thread_shared = shared.clone();
     let thread_monitor = monitor.clone();
     match std::thread::Builder::new()
@@ -293,67 +613,134 @@ fn spawn_worker(
     }
 }
 
-fn marker_path_for(config_path: &Path) -> std::path::PathBuf {
+fn spawn_workers(
+    monitors: &[MonitorInfo],
+    library: &Arc<Mutex<Library>>,
+    audio: &AudioBus,
+    config: &Config,
+    library_generation: u64,
+) -> Vec<MonitorWorker> {
+    let mut workers = Vec::with_capacity(monitors.len());
+    // Push the first assignment before the worker starts so it does not wait
+    // for the next daemon tick.
+    for monitor in monitors {
+        if let Some(worker) = spawn_worker(
+            monitor.clone(),
+            library.clone(),
+            audio.clone(),
+            config.effective_fps_cap(),
+            library_generation,
+        ) {
+            if let Ok(mut desired) = worker.shared.desired.lock() {
+                *desired = config.assignment_for(&monitor.id).map(str::to_string);
+            }
+            workers.push(worker);
+        }
+    }
+    workers
+}
+
+/// Fingerprint of a scanned library, used to notice when a rescan returned
+/// different content. Paths alone are not enough: a wallpaper can be fixed or
+/// re-imported in place with the same id and folder, so the folder, project
+/// file, content file and preview timestamps and sizes are included.
+fn library_signature(library: &Library) -> Vec<String> {
+    fn stamp(path: &Path) -> String {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{}:{modified}:{}", meta.len(), meta.is_dir())
+            }
+            Err(_) => "missing".to_string(),
+        }
+    }
+    library
+        .entries
+        .iter()
+        .map(|entry| {
+            let content = entry
+                .content_file
+                .as_deref()
+                .map(|p| format!("{} {}", p.display(), stamp(p)))
+                .unwrap_or_default();
+            let preview = entry
+                .preview
+                .as_deref()
+                .map(|p| format!("{} {}", p.display(), stamp(p)))
+                .unwrap_or_default();
+            format!(
+                "{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}",
+                entry.id,
+                entry.folder.display(),
+                stamp(&entry.folder),
+                entry.wallpaper_type,
+                entry.title,
+                entry.description,
+                entry.valid,
+                content,
+                preview,
+                stamp(&entry.folder.join("project.json")),
+            )
+        })
+        .collect()
+}
+
+/// Legacy marker file written by older versions. It is never trusted for
+/// liveness any more; the daemon removes a leftover copy.
+fn legacy_marker_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("host.running")
 }
 
-/// True when a daemon marker exists next to the default config file.
-pub fn notify_reload() -> bool {
-    marker_path_for(&fe_core::config_path()).is_file()
-}
+// ---------------------------------------------------------------------------
+// Daemon loop
+// ---------------------------------------------------------------------------
 
-/// Runs the host daemon until the process exits or no monitors can be
-/// enumerated (which is retried, not fatal).
+/// Runs the host daemon until the process exits.
 pub fn run(config_path: &Path) -> Result<(), HostError> {
-    // Marker used by the UI to tell whether a daemon is running. The daemon
-    // reloads config.json whenever its modification stamp changes.
-    let marker = marker_path_for(config_path);
-    if let Some(parent) = marker.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&marker, format!("{}\n", std::process::id()));
-    // Per-monitor DPI awareness so monitor rects and child positions match
-    // physical pixels on scaled displays.
-    // SAFETY: process-wide setting, called once before any window exists.
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
-    }
+    let guard = acquire_guard(config_path)?;
+    // Remove the stale marker used by older builds so it cannot confuse users
+    // or tools that still look for it.
+    let _ = std::fs::remove_file(legacy_marker_path(config_path));
+
+    super::enable_process_dpi_awareness();
 
     let mut config = match Config::load(config_path) {
-        Ok(c) => c,
+        Ok(config) => config,
         Err(err) => {
-            log::warn!("could not read config ({}): {err}", config_path.display());
+            log::warn!(
+                "could not read config ({}): {err}; using defaults",
+                config_path.display()
+            );
             Config::default()
         }
     };
-    let library = Arc::new(Mutex::new(Library::scan(&config.library_folders)));
+    let mut config_bytes = std::fs::read(config_path).ok();
+    let initial_library = Library::scan(&config.library_folders);
+    let mut library_sig = library_signature(&initial_library);
+    let mut library_generation: u64 = 0;
+    let library = Arc::new(Mutex::new(initial_library));
 
     let audio_bus = AudioBus::new();
-    let mut capture = match LoopbackCapture::start(audio_bus.clone()) {
-        Ok(c) => Some(c),
+    // Held for as long as the daemon runs; dropping it stops the capture thread.
+    let _capture = match LoopbackCapture::start(audio_bus.clone()) {
+        Ok(capture) => Some(capture),
         Err(err) => {
             log::warn!("audio loopback capture is unavailable: {err}");
             None
         }
     };
-    let _ = capture.as_mut().map(|c| c.is_running());
 
     let mut monitors = super::enumerate_monitors();
-    let mut workers: Vec<MonitorWorker> = Vec::new();
-    for monitor in &monitors {
-        if let Some(worker) = spawn_worker(
-            monitor.clone(),
-            library.clone(),
-            audio_bus.clone(),
-            config.effective_fps_cap(),
-        ) {
-            workers.push(worker);
-        }
-    }
+    let mut workers = spawn_workers(&monitors, &library, &audio_bus, &config, library_generation);
 
-    let mut last_stamp = config_stamp(config_path);
     let mut last_monitor_refresh = Instant::now();
-    let mut last_pause_log: Option<(String, bool)> = None;
+    let mut last_library_refresh = Instant::now();
+    let mut last_pause: Vec<(String, bool)> = Vec::new();
 
     log::info!(
         "host daemon running with {} monitor(s), config {}",
@@ -361,19 +748,28 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
         config_path.display()
     );
 
+    // The first tick runs immediately so workers get the initial pause state
+    // and assignments without waiting for the reload event or the tick timer.
+    let mut woken = true;
     loop {
-        std::thread::sleep(TICK);
-
-        // 1. Reload config + library when the file changes.
-        let stamp = config_stamp(config_path);
-        if stamp != last_stamp {
+        // 1. Reload config when its contents changed (or the UI asked).
+        let bytes = std::fs::read(config_path).ok();
+        if woken || bytes != config_bytes {
+            config_bytes = bytes;
             match Config::load(config_path) {
                 Ok(new_config) => {
                     log::info!("config reloaded from {}", config_path.display());
                     let new_library = Library::scan(&new_config.library_folders);
+                    let new_signature = library_signature(&new_library);
+                    if new_signature != library_sig {
+                        library_sig = new_signature;
+                        library_generation = library_generation.wrapping_add(1);
+                        log::info!("wallpaper library changed; reloading active wallpapers");
+                    }
                     if let Ok(mut guard) = library.lock() {
                         *guard = new_library;
                     }
+                    last_library_refresh = Instant::now();
                     config = new_config;
                 }
                 Err(err) => log::warn!(
@@ -381,10 +777,23 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
                     config_path.display()
                 ),
             }
-            last_stamp = stamp;
+        } else if last_library_refresh.elapsed() >= LIBRARY_REFRESH {
+            // 2. Periodic library rescan so new imports work even without a
+            // config change (and when the wake-up event was missed).
+            last_library_refresh = Instant::now();
+            let fresh = Library::scan(&config.library_folders);
+            let fresh_signature = library_signature(&fresh);
+            if fresh_signature != library_sig {
+                library_sig = fresh_signature;
+                library_generation = library_generation.wrapping_add(1);
+                log::info!("wallpaper library changed; reloading active wallpapers");
+            }
+            if let Ok(mut guard) = library.lock() {
+                *guard = fresh;
+            }
         }
 
-        // 2. Reconcile monitor workers when displays change.
+        // 3. Reconcile monitor workers when displays change.
         if last_monitor_refresh.elapsed() >= MONITOR_REFRESH {
             last_monitor_refresh = Instant::now();
             let current = super::enumerate_monitors();
@@ -395,23 +804,16 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
                     current.len()
                 );
                 stop_workers(&mut workers);
-                for monitor in &current {
-                    if let Some(worker) = spawn_worker(
-                        monitor.clone(),
-                        library.clone(),
-                        audio_bus.clone(),
-                        config.effective_fps_cap(),
-                    ) {
-                        workers.push(worker);
-                    }
-                }
+                workers = spawn_workers(&current, &library, &audio_bus, &config, library_generation);
                 monitors = current;
+                last_pause.clear();
             }
         }
 
-        // 3. Push assignment, pause and FPS state to every worker.
+        // 4. Push assignment, pause and FPS state to every worker.
         let session_locked = probes::session_locked();
         let on_battery = probes::on_battery();
+        let mut pause_now: Vec<(String, bool)> = Vec::with_capacity(workers.len());
         for worker in &workers {
             if let Ok(mut desired) = worker.shared.desired.lock() {
                 *desired = config.assignment_for(&worker.monitor.id).map(str::to_string);
@@ -426,35 +828,71 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
             };
             let reason = evaluate_pause(&config.pause, config.manual_pause, &input);
             let paused = reason.is_some();
-            worker
-                .shared
-                .paused
-                .store(paused, Ordering::Relaxed);
+            worker.shared.paused.store(paused, Ordering::Relaxed);
             worker
                 .shared
                 .fps_cap
                 .store(config.effective_fps_cap(), Ordering::Relaxed);
+            worker
+                .shared
+                .library_generation
+                .store(library_generation, Ordering::Relaxed);
+            pause_now.push((worker.monitor.id.clone(), paused));
 
-            let pause_key = (worker.monitor.id.clone(), paused);
-            if last_pause_log.as_ref() != Some(&pause_key) {
+            let previous = last_pause
+                .iter()
+                .find(|(id, _)| id == &worker.monitor.id)
+                .map(|(_, paused)| *paused);
+            if previous != Some(paused) {
                 match reason {
-                    Some(r) => log::info!("{} paused: {r}", worker.monitor.name),
+                    Some(reason) => log::info!("{} paused: {reason}", worker.monitor.name),
                     None => log::info!("{} playing", worker.monitor.name),
-                }
-                if last_pause_log.as_ref().map(|(id, _)| id) == Some(&worker.monitor.id) {
-                    last_pause_log = Some(pause_key);
-                } else {
-                    // Log transitions per monitor; keep a single last entry
-                    // for the common single-monitor case and accept an extra
-                    // log line on multi-monitor transitions.
-                    last_pause_log = Some(pause_key);
                 }
             }
         }
+        last_pause = pause_now;
+
+        // Sleep until the UI asks for a reload or the tick expires.
+        let wait_ms = TICK.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: `guard.event` is an auto-reset event owned by this daemon.
+        woken = unsafe { WaitForSingleObject(guard.event, wait_ms) } == WAIT_OBJECT_0;
     }
 }
 
-#[allow(dead_code)]
-fn _pause_input_helper_unused(_: &MonitorInfo, _: Option<windows::Win32::Foundation::HWND>) {
-    let _ = pause_input_for;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_names_are_stable_distinct_and_local() {
+        let a = object_names(Path::new("C:\\Users\\Demo\\AppData\\Roaming\\RustPaper\\config.json"));
+        let b = object_names(Path::new("c:\\users\\demo\\appdata\\roaming\\rustpaper\\config.json"));
+        let c = object_names(Path::new("C:\\Users\\Demo\\Other\\config.json"));
+        assert_eq!(a, b, "Windows paths are case-insensitive");
+        assert_ne!(a, c);
+        assert!(a.0.starts_with("Local\\RustPaperHostMutex-"));
+        assert!(a.1.starts_with("Local\\RustPaperHostReload-"));
+        assert!(a.0.len() < 64 && a.1.len() < 64);
+        assert!(a.0.is_ascii());
+    }
+
+    #[test]
+    fn config_key_normalizes_forward_slashes_and_relative_paths() {
+        let from_slashes = config_key(Path::new("walls/config.json"));
+        let from_backslashes = config_key(Path::new("walls\\config.json"));
+        // On Windows both separators name the same file; on Linux they differ.
+        #[cfg(windows)]
+        assert_eq!(from_slashes, from_backslashes);
+        #[cfg(not(windows))]
+        let _ = (from_slashes, from_backslashes);
+        let key = config_key(Path::new("walls/config.json"));
+        assert!(!key.contains('/'));
+        assert_eq!(key, key.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn legacy_marker_sits_next_to_config() {
+        let marker = legacy_marker_path(Path::new("data/config.json"));
+        assert_eq!(marker, PathBuf::from("data/host.running"));
+    }
 }

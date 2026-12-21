@@ -92,6 +92,7 @@ pub(crate) struct Presenter {
     max_dimension: u32,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Presenter {
     /// Create the surface configuration, request a GPU device and build the
     /// textured-quad pipeline. `width` and `height` are in physical pixels.

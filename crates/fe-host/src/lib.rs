@@ -11,15 +11,19 @@
 //!    battery state and Explorer restarts, and restarts wallpapers when the
 //!    desktop host window disappears.
 //!
-//! The pure pause-rule logic in [`pause`] compiles and is tested on every
-//! platform. [`run_daemon`] returns [`HostError::UnsupportedPlatform`] outside
-//! Windows.
+//! Liveness is tracked with per-config named kernel objects (a mutex and a
+//! reload event) owned by the running daemon, so a crashed daemon is never
+//! mistaken for a running one. The pure helpers in [`pause`] and [`retry`]
+//! compile and are tested on every platform. [`run_daemon`] returns
+//! [`HostError::UnsupportedPlatform`] outside Windows.
 
 use std::path::Path;
 
 pub mod pause;
+pub mod retry;
 
 pub use pause::{evaluate_pause, PauseInput, PauseReason};
+pub use retry::EngineBackoff;
 
 #[cfg(windows)]
 mod windows;
@@ -49,16 +53,43 @@ pub fn enumerate_monitors() -> Vec<fe_core::MonitorInfo> {
     }
 }
 
-/// Returns true when a host daemon is running for the default config. The
-/// daemon polls `config.json` about twice per second, so callers only need to
-/// save the config and then call this to choose an accurate status message.
+/// Returns true when a host daemon is running for the default config, and asks
+/// it to reload the config and library. Returns false when no daemon is alive
+/// (in that case the caller may start one).
+///
+/// The check asks the operating system whether the daemon's kernel mutex is
+/// still open, so a crashed daemon never looks alive.
 pub fn request_reload() -> bool {
+    request_reload_for(&fe_core::config_path())
+}
+
+/// Like [`request_reload`], for an explicit config file path. The daemon
+/// reloads `config_path` and rescans the library within a few hundred
+/// milliseconds even if the wake-up event cannot be signalled.
+pub fn request_reload_for(config_path: &Path) -> bool {
     #[cfg(windows)]
     {
-        windows::daemon::notify_reload()
+        windows::daemon::request_reload(config_path)
     }
     #[cfg(not(windows))]
     {
+        let _ = config_path;
+        false
+    }
+}
+
+/// True when a host daemon currently owns the kernel objects for
+/// `config_path`. Unlike the old marker-file check this cannot go stale: the
+/// operating system releases the objects when the process exits, even on a
+/// crash.
+pub fn is_running_for(config_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows::daemon::is_running(config_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_path;
         false
     }
 }
@@ -89,6 +120,8 @@ mod tests {
             let err = run_daemon(Path::new("config.json"));
             assert!(matches!(err, Err(HostError::UnsupportedPlatform)));
             assert!(enumerate_monitors().is_empty());
+            assert!(!request_reload());
+            assert!(!is_running_for(Path::new("config.json")));
         }
         let _ = Path::new("config.json");
     }

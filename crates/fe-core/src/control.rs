@@ -26,33 +26,35 @@ impl PlaybackControl {
         }
     }
 
+    // Acquire/Release ordering makes flags written by the host thread visible
+    // to engine threads on weakly ordered CPUs (ARM64 Windows) as well.
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.paused.store(paused, Ordering::Release);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::Acquire)
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
     }
 
     pub fn set_stopped(&self, stopped: bool) {
-        self.stop.store(stopped, Ordering::Relaxed);
+        self.stop.store(stopped, Ordering::Release);
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Acquire)
     }
 
     /// Clamps the cap to 1..=240. Zero would stall the render loop.
     pub fn set_fps_cap(&self, fps_cap: u32) {
-        self.fps_cap.store(clamp_fps(fps_cap), Ordering::Relaxed);
+        self.fps_cap.store(clamp_fps(fps_cap), Ordering::Release);
     }
 
     pub fn fps_cap(&self) -> u32 {
-        self.fps_cap.load(Ordering::Relaxed).max(1)
+        self.fps_cap.load(Ordering::Acquire).max(1)
     }
 }
 

@@ -22,6 +22,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   var rafQueue = [];
   var nextRafId = 1;
   var warned = {};
+  var lastHover = null;
 
   function rp(req) {
     var out = __rp_op(JSON.stringify(req));
@@ -66,7 +67,9 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     this.srcElement = null;
     this.timeStamp = state.now;
     this.detail = init.detail !== undefined ? init.detail : null;
-    this.clientX = +(init.clientX || 0); this.clientY = +(init.clientY || 0);
+    var __cx = init.clientX !== undefined ? init.clientX : (init.x !== undefined ? init.x : 0);
+    var __cy = init.clientY !== undefined ? init.clientY : (init.y !== undefined ? init.y : 0);
+    this.clientX = +__cx || 0; this.clientY = +__cy || 0;
     this.pageX = init.pageX !== undefined ? +init.pageX : this.clientX;
     this.pageY = init.pageY !== undefined ? +init.pageY : this.clientY;
     this.screenX = this.clientX; this.screenY = this.clientY;
@@ -89,40 +92,80 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   RPEvent.prototype.stopPropagation = function () { this.__stopped = true; };
   RPEvent.prototype.stopImmediatePropagation = function () { this.__stopped = true; this.__immediate = true; };
   RPEvent.prototype.composedPath = function () { return this.__path ? this.__path.slice() : []; };
+  RPEvent.prototype.initEvent = function (type, bubbles, cancelable) {
+    this.type = String(type); this.bubbles = !!bubbles; this.cancelable = !!cancelable;
+  };
   function CustomEvent(type, init) {
     RPEvent.call(this, type, init || {});
     if (init && init.detail !== undefined) this.detail = init.detail;
   }
   CustomEvent.prototype = Object.create(RPEvent.prototype);
   CustomEvent.prototype.constructor = CustomEvent;
+  function makeEventCtor() {
+    function RPSubEvent(type, init) { RPEvent.call(this, type, init || {}); }
+    RPSubEvent.prototype = Object.create(RPEvent.prototype);
+    RPSubEvent.prototype.constructor = RPSubEvent;
+    return RPSubEvent;
+  }
+  G.Event = RPEvent;
+  G.UIEvent = RPEvent;
+  G.CustomEvent = CustomEvent;
+  G.MouseEvent = makeEventCtor();
+  G.PointerEvent = makeEventCtor();
+  G.KeyboardEvent = makeEventCtor();
+  G.WheelEvent = makeEventCtor();
+  G.TouchEvent = makeEventCtor();
+  G.FocusEvent = makeEventCtor();
+  G.InputEvent = makeEventCtor();
+  G.ErrorEvent = makeEventCtor();
+  G.ProgressEvent = makeEventCtor();
+  G.MessageEvent = makeEventCtor();
+  G.AnimationEvent = makeEventCtor();
+  G.TransitionEvent = makeEventCtor();
 
   function addListener(target, type, fn, options) {
     if (!fn) return;
     if (typeof fn !== 'function' && typeof fn.handleEvent !== 'function') return;
     type = String(type);
+    var capture = !!(options === true || (options && typeof options === 'object' && options.capture));
+    var once = !!(options && typeof options === 'object' && options.once);
     var arr = target.__listeners[type] || (target.__listeners[type] = []);
-    for (var i = 0; i < arr.length; i++) { if (arr[i].fn === fn) return; }
-    arr.push({ fn: fn, once: !!(options && options.once) });
+    for (var i = 0; i < arr.length; i++) { if (arr[i].fn === fn && arr[i].capture === capture) return; }
+    arr.push({ fn: fn, once: once, capture: capture });
   }
-  function removeListener(target, type, fn) {
+  function removeListener(target, type, fn, options) {
     var arr = target.__listeners[String(type)];
     if (!arr) return;
-    for (var i = 0; i < arr.length; i++) { if (arr[i].fn === fn) { arr.splice(i, 1); return; } }
+    var capture = !!(options === true || (options && typeof options === 'object' && options.capture));
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i].fn === fn && arr[i].capture === capture) { arr.splice(i, 1); return; }
+    }
+    // Be forgiving when a page forgets the capture flag on removal.
+    for (var j = 0; j < arr.length; j++) {
+      if (arr[j].fn === fn) { arr.splice(j, 1); return; }
+    }
   }
-  function invokeOn(node, evt) {
+  function callListener(node, l, evt) {
+    try {
+      if (typeof l.fn === 'function') l.fn.call(node, evt);
+      else l.fn.handleEvent(evt);
+    } catch (e) { logLine('error', 'event "' + evt.type + '": ' + errText(e)); }
+  }
+  function invokeListeners(node, evt, capturePhase) {
     var arr = node.__listeners && node.__listeners[evt.type];
     if (arr && arr.length) {
       var copy = arr.slice();
       for (var i = 0; i < copy.length; i++) {
-        if (evt.__immediate) break;
+        if (evt.__immediate) return true;
         var l = copy[i];
-        if (l.once) removeListener(node, evt.type, l.fn);
-        try {
-          if (typeof l.fn === 'function') l.fn.call(node, evt);
-          else l.fn.handleEvent(evt);
-        } catch (e) { logLine('error', 'event "' + evt.type + '": ' + errText(e)); }
+        if (capturePhase !== null && !!l.capture !== capturePhase) continue;
+        if (l.once) removeListener(node, evt.type, l.fn, l.capture);
+        callListener(node, l, evt);
       }
     }
+    return !!evt.__immediate;
+  }
+  function invokeOnProp(node, evt) {
     if (evt.__immediate) return;
     var h = null;
     try { h = node['on' + evt.type]; } catch (e1) { h = null; }
@@ -130,13 +173,20 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       try { if (h.call(node, evt) === false) evt.preventDefault(); } catch (e2) { logLine('error', 'on' + evt.type + ': ' + errText(e2)); }
     }
   }
+  // Runs listeners of a single node without propagation (used by XHR).
+  function invokeOn(node, evt) {
+    if (!evt.target) { evt.target = node; evt.currentTarget = node; }
+    if (invokeListeners(node, evt, null)) return;
+    invokeOnProp(node, evt);
+  }
   function dispatchEventFull(target, evt) {
     if (!evt) return true;
     if (!evt.__rpEvent) {
+      if (evt.type === undefined) return true;
       var init = {};
       for (var k in evt) { if (Object.prototype.hasOwnProperty.call(evt, k)) init[k] = evt[k]; }
-      if (evt.type === undefined) return true;
-      evt = new RPEvent(evt.type, init);
+      var plainType = evt.type;
+      evt = new RPEvent(plainType, init);
     }
     var path = [target];
     if (target === G) {
@@ -149,16 +199,30 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       if (evt.bubbles) { path.push(doc); path.push(G); }
     }
     evt.target = target; evt.srcElement = target; evt.__path = path;
-    for (var i = 0; i < path.length; i++) {
-      if (evt.__stopped && i > 0) break;
-      evt.currentTarget = path[i];
-      var imm = false;
-      var before = evt.__immediate;
-      invokeOn(path[i], evt);
-      if (evt.__immediate && !before) { break; }
-      imm = imm;
+    evt.currentTarget = target;
+    // Capture phase: outermost ancestor first, down to the target's parent.
+    for (var c = path.length - 1; c >= 1; c--) {
+      if (evt.__stopped) break;
+      evt.currentTarget = path[c];
+      invokeListeners(path[c], evt, true);
+    }
+    // Target phase: every listener on the target in registration order, then onX.
+    if (!evt.__stopped) {
+      evt.currentTarget = target;
+      invokeListeners(target, evt, null);
+      if (!evt.__immediate) invokeOnProp(target, evt);
+    }
+    // Bubble phase: ancestors from the target's parent up to window.
+    if (evt.bubbles) {
+      for (var b = 1; b < path.length; b++) {
+        if (evt.__stopped) break;
+        evt.currentTarget = path[b];
+        invokeListeners(path[b], evt, false);
+        if (!evt.__immediate) invokeOnProp(path[b], evt);
+      }
     }
     evt.currentTarget = target;
+    evt.__stopped = false; evt.__immediate = false;
     return !evt.defaultPrevented;
   }
 
@@ -176,6 +240,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       if (k.nodeType === 1) els.push(k);
       k.previousSibling = i > 0 ? kids[i - 1] : null;
       k.nextSibling = i < kids.length - 1 ? kids[i + 1] : null;
+      if (k.nodeType !== 1) { k.previousElementSibling = null; k.nextElementSibling = null; }
     }
     for (var a = 0; a < els.length; a++) {
       els[a].previousElementSibling = a > 0 ? els[a - 1] : null;
@@ -183,6 +248,10 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     }
     el.childNodes = kids;
     el.children = els;
+    el.firstChild = kids[0] || null;
+    el.lastChild = kids[kids.length - 1] || null;
+    el.firstElementChild = els[0] || null;
+    el.lastElementChild = els[els.length - 1] || null;
   }
 
   function RPElement(id, tag, attrs) {
@@ -213,11 +282,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     this.firstChild = null; this.lastChild = null;
     this.firstElementChild = null; this.lastElementChild = null;
     this.naturalWidth = 0; this.naturalHeight = 0; this.complete = false;
-    this.clientWidth = 0; this.clientHeight = 0; this.clientTop = 0; this.clientLeft = 0;
-    this.scrollWidth = 0; this.scrollHeight = 0; this.scrollTop = 0; this.scrollLeft = 0;
-    this.offsetWidth = 0; this.offsetHeight = 0; this.offsetTop = 0; this.offsetLeft = 0;
-    this.offsetParent = null;
-    this.hidden = false;
+    this.scrollTop = 0; this.scrollLeft = 0;
     this.tabIndex = -1;
     if (attrs) {
       for (var k in attrs) {
@@ -241,10 +306,15 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
 
   elProto.appendChild = function (child) {
     if (!child) return child;
+    if (child === this || (child.contains && child.contains(this))) {
+      warnOnce('append-cycle', 'appendChild: cannot insert a node into itself or its descendant');
+      return child;
+    }
     if (child.nodeType === 11) { // fragment
       var fkids = child.__children.slice();
       for (var fi = 0; fi < fkids.length; fi++) this.appendChild(fkids[fi]);
       child.__children = [];
+      syncChildren(child);
       return child;
     }
     if (child.__parent) child.__parent.removeChild(child);
@@ -257,6 +327,17 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   elProto.insertBefore = function (child, ref) {
     if (!child) return child;
     if (child === ref) return child;
+    if (child === this || (child.contains && child.contains(this))) {
+      warnOnce('insert-cycle', 'insertBefore: cannot insert a node into itself or its descendant');
+      return child;
+    }
+    if (child.nodeType === 11) {
+      var fkids = child.__children.slice();
+      for (var fj = 0; fj < fkids.length; fj++) this.insertBefore(fkids[fj], ref);
+      child.__children = [];
+      syncChildren(child);
+      return child;
+    }
     if (child.__parent) child.__parent.removeChild(child);
     else detachWrapper(child);
     var idx = ref ? this.__children.indexOf(ref) : -1;
@@ -326,6 +407,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     if (name === 'style') { /* cached style object updates itself */ }
     if (this.__tag === 'canvas' && (name === 'width' || name === 'height') && this.__canvasId) {
       rp({ op: 'cvresize', id: this.__canvasId, w: this.width, h: this.height });
+      if (this.__ctx && this.__ctx.__resetState) this.__ctx.__resetState();
     }
     if (this.__tag === 'img' && name === 'src') {
       this.__loadSrc(value);
@@ -347,7 +429,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       this.__imgId = 0;
       this.naturalWidth = 0;
       this.naturalHeight = 0;
-      this.complete = false;
+      this.complete = true;
       var el2 = this;
       G.setTimeout(function () { el2.dispatchEvent(new RPEvent('error', {})); }, 0);
     }
@@ -444,6 +526,25 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     };
     style.getPropertyValue = function (name) { return map[String(name).toLowerCase()] || ''; };
     style.getPropertyPriority = function () { return ''; };
+    if (typeof Proxy !== 'undefined') {
+      // Allow any CSS property (including ones missing from STYLE_PROPS and
+      // custom properties) through camelCase or kebab-case access.
+      var kebabOf = function (p) { return String(p).replace(/[A-Z]/g, function (m) { return '-' + m.toLowerCase(); }); };
+      style = new Proxy(style, {
+        get: function (t, p) {
+          if (typeof p === 'symbol' || p in t) return t[p];
+          return map[kebabOf(p)] || '';
+        },
+        set: function (t, p, v) {
+          if (typeof p === 'symbol' || p in t) { t[p] = v; return true; }
+          var key = kebabOf(p);
+          if (v === null || v === undefined || v === '') delete map[key];
+          else map[key] = String(v);
+          applyAttr();
+          return true;
+        }
+      });
+    }
     el.__style = style;
     return style;
   };
@@ -489,6 +590,10 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       toString: function () { return el.__attrs['class'] || ''; }
     };
     Object.defineProperty(cl, 'length', { get: function () { return list().length; } });
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+      cl[Symbol.iterator] = function () { return list()[Symbol.iterator](); };
+    }
+    cl.supports = function () { return false; };
     Object.defineProperty(cl, 'value', {
       get: function () { return el.__attrs['class'] || ''; },
       set: function (v) { save(String(v).trim().split(/\s+/).filter(Boolean)); }
@@ -539,6 +644,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   function escText(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
+  var VOID_TAGS = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
   function serializeNode(n) {
     if (n.nodeType === 3) return escText(n.data);
     if (n.nodeType === 8) return '<!--' + n.data + '-->';
@@ -552,20 +658,20 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       if (Object.prototype.hasOwnProperty.call(n.__attrs, k)) s += ' ' + k + '="' + escAttr(n.__attrs[k]) + '"';
     }
     s += '>';
-    if (n.__tag === 'canvas' || n.__tag === 'br' || n.__tag === 'hr' || n.__tag === 'img' || n.__tag === 'input' || n.__tag === 'meta' || n.__tag === 'link') {
-      if (n.__tag === 'canvas') return s + '</canvas>';
-      if (n.__tag === 'img' || n.__tag === 'input' || n.__tag === 'br' || n.__tag === 'hr') return s;
-    }
+    if (VOID_TAGS[n.__tag]) return s;
+    if (n.__tag === 'canvas') return s + '</canvas>';
     for (var i = 0; i < n.__children.length; i++) s += serializeNode(n.__children[i]);
     return s + '</' + n.__tag + '>';
   }
   function setTextOf(el, v) {
     v = v === null || v === undefined ? '' : String(v);
     var newId = rp({ op: 'text', id: el.__id, text: v });
+    if (newId === -1) { warnOnce('dom-limit', 'DOM node limit reached; text update ignored'); return; }
     for (var i = 0; i < el.__children.length; i++) detachWrapper(el.__children[i]);
     el.__children = [];
     if (newId) {
       var t = new RPText(newId, v);
+      t.ownerDocument = doc;
       byId[newId] = t;
       t.__parent = el;
       el.__children.push(t);
@@ -575,6 +681,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   function setHTMLOf(el, v) {
     v = v === null || v === undefined ? '' : String(v);
     var trees = rp({ op: 'innerHTML', id: el.__id, html: v });
+    if (trees === null) { warnOnce('dom-limit', 'DOM node limit reached; innerHTML update ignored'); return; }
     if (!trees || !trees.length) trees = [];
     for (var i = 0; i < el.__children.length; i++) detachWrapper(el.__children[i]);
     var kids = [];
@@ -627,27 +734,55 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   }
   elProto.getBoundingClientRect = function () { return makeRect(rp({ op: 'rect', id: this.__id })); };
   elProto.getClientRects = function () { return [this.getBoundingClientRect()]; };
-  elProto.__refreshBox = function () {
-    var r = this.getBoundingClientRect();
-    this.offsetWidth = Math.round(r.width); this.offsetHeight = Math.round(r.height);
-    this.clientWidth = Math.round(r.width); this.clientHeight = Math.round(r.height);
-    this.scrollWidth = Math.round(r.width); this.scrollHeight = Math.round(r.height);
-    this.offsetLeft = Math.round(r.x); this.offsetTop = Math.round(r.y);
-    this.firstChild = this.__children[0] || null;
-    this.lastChild = this.__children[this.__children.length - 1] || null;
-    this.firstElementChild = this.children[0] || null;
-    this.lastElementChild = this.children[this.children.length - 1] || null;
-  };
+  // Layout boxes are read lazily from the engine's layout cache, so
+  // offsetWidth/scrollHeight and friends are always up to date.
+  elProto.__refreshBox = function () {};
+  function boxGetter(field, round) {
+    return function () {
+      var r = this.getBoundingClientRect();
+      var v = r[field];
+      return round ? Math.round(v) : v;
+    };
+  }
+  defProp(elProto, 'offsetWidth', boxGetter('width', true));
+  defProp(elProto, 'offsetHeight', boxGetter('height', true));
+  defProp(elProto, 'clientWidth', boxGetter('width', true));
+  defProp(elProto, 'clientHeight', boxGetter('height', true));
+  defProp(elProto, 'scrollWidth', boxGetter('width', true));
+  defProp(elProto, 'scrollHeight', boxGetter('height', true));
+  defProp(elProto, 'offsetLeft', boxGetter('left', true));
+  defProp(elProto, 'offsetTop', boxGetter('top', true));
+  defProp(elProto, 'clientLeft', function () { return 0; });
+  defProp(elProto, 'clientTop', function () { return 0; });
+  Object.defineProperty(elProto, 'offsetParent', {
+    get: function () { return this.parentElement; }, enumerable: true, configurable: true
+  });
 
   // ---- events on elements ----
   elProto.addEventListener = function (type, fn, options) { addListener(this, type, fn, options); };
-  elProto.removeEventListener = function (type, fn) { removeListener(this, type, fn); };
+  elProto.removeEventListener = function (type, fn, options) { removeListener(this, type, fn, options); };
   elProto.dispatchEvent = function (evt) { return dispatchEventFull(this, evt); };
-  elProto.click = function () { dispatchEventFull(this, new RPEvent('click', { bubbles: true, clientX: 0, clientY: 0, button: 0 })); };
-  elProto.focus = function () {};
-  elProto.blur = function () {};
+  elProto.click = function () { return dispatchEventFull(this, new RPEvent('click', { bubbles: true, cancelable: true, clientX: 0, clientY: 0, button: 0 })); };
+  elProto.focus = function () {
+    if (doc.activeElement === this) return;
+    var prev = doc.activeElement;
+    if (prev && prev !== bodyEl && prev !== doc) {
+      dispatchEventFull(prev, new RPEvent('blur', { bubbles: false }));
+      dispatchEventFull(prev, new RPEvent('focusout', { bubbles: true }));
+    }
+    doc.activeElement = this;
+    dispatchEventFull(this, new RPEvent('focus', { bubbles: false }));
+    dispatchEventFull(this, new RPEvent('focusin', { bubbles: true }));
+  };
+  elProto.blur = function () {
+    if (doc.activeElement !== this) return;
+    doc.activeElement = bodyEl || doc;
+    dispatchEventFull(this, new RPEvent('blur', { bubbles: false }));
+    dispatchEventFull(this, new RPEvent('focusout', { bubbles: true }));
+  };
   elProto.scrollIntoView = function () {};
   elProto.scrollTo = function () {};
+  elProto.scrollBy = function () {};
   elProto.setPointerCapture = function () {};
   elProto.releasePointerCapture = function () {};
   elProto.hasPointerCapture = function () { return false; };
@@ -680,11 +815,77 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   };
   elProto.insertAdjacentText = function (pos, text) {
     var t = doc.createTextNode(String(text));
+    pos = String(pos).toLowerCase();
     if (pos === 'beforeend') this.appendChild(t);
     else if (pos === 'afterbegin') this.insertBefore(t, this.__children[0] || null);
     else if (pos === 'beforebegin' && this.__parent) this.__parent.insertBefore(t, this);
     else if (pos === 'afterend' && this.__parent) this.__parent.insertBefore(t, this.nextSibling);
   };
+
+  // ---- modern convenience DOM APIs ----
+  function nodesFromArgs(args) {
+    var out = [];
+    for (var i = 0; i < args.length; i++) {
+      var a = args[i];
+      if (a === null || a === undefined) continue;
+      if (a.nodeType === 11) {
+        var fk = a.__children.slice();
+        for (var j = 0; j < fk.length; j++) out.push(fk[j]);
+        a.__children = [];
+        syncChildren(a);
+      } else if (typeof a === 'string' || typeof a === 'number') {
+        out.push(doc.createTextNode(String(a)));
+      } else if (a.nodeType) {
+        out.push(a);
+      }
+    }
+    return out;
+  }
+  elProto.append = function () { var ns = nodesFromArgs(arguments); for (var i = 0; i < ns.length; i++) this.appendChild(ns[i]); };
+  elProto.prepend = function () { var ns = nodesFromArgs(arguments); var ref = this.__children[0] || null; for (var i = 0; i < ns.length; i++) this.insertBefore(ns[i], ref); };
+  elProto.replaceChildren = function () {
+    var ns = nodesFromArgs(arguments);
+    var old = this.__children.slice();
+    for (var i = 0; i < old.length; i++) this.removeChild(old[i]);
+    for (var j = 0; j < ns.length; j++) this.appendChild(ns[j]);
+  };
+  elProto.replaceWith = function () {
+    if (!this.__parent) return;
+    var ns = nodesFromArgs(arguments);
+    var parent = this.__parent;
+    for (var i = 0; i < ns.length; i++) parent.insertBefore(ns[i], this);
+    parent.removeChild(this);
+  };
+  elProto.before = function () {
+    if (!this.__parent) return;
+    var ns = nodesFromArgs(arguments);
+    for (var i = 0; i < ns.length; i++) this.__parent.insertBefore(ns[i], this);
+  };
+  elProto.after = function () {
+    if (!this.__parent) return;
+    var ns = nodesFromArgs(arguments);
+    var ref = this.nextSibling;
+    for (var i = 0; i < ns.length; i++) this.__parent.insertBefore(ns[i], ref);
+  };
+  elProto.matches = function (sel) { return !!rp({ op: 'matches', id: this.__id, sel: String(sel) }); };
+  elProto.matchesSelector = elProto.matches;
+  elProto.webkitMatchesSelector = elProto.matches;
+  elProto.closest = function (sel) {
+    var cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (cur.matches(sel)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+  elProto.getRootNode = function () {
+    var cur = this;
+    while (cur.__parent) cur = cur.__parent;
+    if (cur === htmlEl || cur === bodyEl) return doc;
+    return cur;
+  };
+  elProto.getAttributeNames = function () { return Object.keys(this.__attrs); };
+  elProto.handleEvent = function () {};
 
   // ---- canvas ----
   elProto.getContext = function (type) {
@@ -724,6 +925,22 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   defProp(elProto, 'value', function () { return this.__attrs.value || ''; }, function (v) { this.__attrs.value = String(v); rp({ op: 'attr', id: this.__id, name: 'value', value: String(v) }); });
   defProp(elProto, 'checked', function () { return Object.prototype.hasOwnProperty.call(this.__attrs, 'checked'); }, function (v) { if (v) this.setAttribute('checked', ''); else this.removeAttribute('checked'); });
   defProp(elProto, 'disabled', function () { return Object.prototype.hasOwnProperty.call(this.__attrs, 'disabled'); }, function (v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); });
+  defProp(elProto, 'hidden', function () {
+    return Object.prototype.hasOwnProperty.call(this.__attrs, 'hidden');
+  }, function (v) {
+    if (v) {
+      this.setAttribute('hidden', '');
+      if (this.__shownDisplay === undefined) this.__shownDisplay = this.style.display || '';
+      if (this.style.display !== 'none') this.style.display = 'none';
+    } else {
+      this.removeAttribute('hidden');
+      if (this.__shownDisplay !== undefined) {
+        var prev = this.__shownDisplay;
+        this.__shownDisplay = undefined;
+        if (this.style.display === 'none') this.style.display = prev;
+      }
+    }
+  });
   defProp(elProto, 'style', function () { return this.__getStyle(); }, function (v) { this.__getStyle().cssText = v; });
   defProp(elProto, 'classList', function () { return this.__getClassList(); });
   defProp(elProto, 'dataset', function () { return this.__getDataset(); });
@@ -767,16 +984,17 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     this.parentElement = null;
     this.previousSibling = null; this.nextSibling = null;
     this.previousElementSibling = null; this.nextElementSibling = null;
-    this.ownerDocument = null;
-    this.textContent = String(text);
-    this.length = this.data.length;
+    this.ownerDocument = doc;
   }
   defProp(RPText.prototype, 'nodeValue', function () { return this.data; }, function (v) { this.data = String(v); rp({ op: 'textnode', id: this.__id, text: this.data }); });
   defProp(RPText.prototype, 'textContent', function () { return this.data; }, function (v) { this.data = String(v); rp({ op: 'textnode', id: this.__id, text: this.data }); });
+  defProp(RPText.prototype, 'length', function () { return this.data.length; });
   RPText.prototype.remove = function () { if (this.__parent) this.__parent.removeChild(this); else rp({ op: 'remove', id: this.__id }); };
-  RPText.prototype.addEventListener = function () {};
-  RPText.prototype.removeEventListener = function () {};
+  RPText.prototype.addEventListener = function (type, fn, options) { addListener(this, type, fn, options); };
+  RPText.prototype.removeEventListener = function (type, fn, options) { removeListener(this, type, fn, options); };
   RPText.prototype.cloneNode = function () { return doc.createTextNode(this.data); };
+  RPText.prototype.appendData = function (s) { this.data += String(s); rp({ op: 'textnode', id: this.__id, text: this.data }); };
+  RPText.prototype.__rpNode = true;
 
   function buildTree(tree) {
     if (!tree) return null;
@@ -822,12 +1040,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     this.__node = nodeId;
     this.canvas = canvasEl || null;
     this.__listeners = {};
-    this.__state = {
-      fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter',
-      miterLimit: 10, globalAlpha: 1, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
-      globalCompositeOperation: 'source-over', lineDashOffset: 0, shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
-      shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, filter: 'none'
-    };
+    this.__state = defaultCtxState();
     this.__dash = [];
   }
   var ctxProto = RPCanvasRenderingContext2D.prototype;
@@ -842,6 +1055,11 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
           if (v && typeof v === 'object' && v.__gid !== undefined) {
             this.__state[name] = v;
             this.__op(method, [{ g: v.__gid }]);
+            return;
+          }
+          if (v && typeof v === 'object' && v.__pid !== undefined) {
+            this.__state[name] = v;
+            this.__op(method, [{ p: v.__pid }]);
             return;
           }
           var s = v === null || v === undefined ? '#000000' : String(v);
@@ -861,6 +1079,18 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       enumerable: true, configurable: true
     });
   }
+  function defaultCtxState() {
+    return {
+      fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter',
+      miterLimit: 10, globalAlpha: 1, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
+      globalCompositeOperation: 'source-over', lineDashOffset: 0, shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
+      shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, filter: 'none'
+    };
+  }
+  ctxProto.__resetState = function () {
+    this.__state = defaultCtxState();
+    this.__dash = [];
+  };
   ctxStyle('fillStyle', 'setFill', true);
   ctxStyle('strokeStyle', 'setStroke', true);
   ctxStyle('lineWidth', 'setLineWidth', false);
@@ -872,7 +1102,12 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   ctxStyle('textAlign', 'setTextAlign', false);
   ctxStyle('textBaseline', 'setTextBaseline', false);
   ctxStyle('globalCompositeOperation', 'setBlend', false);
-  ['lineDashOffset', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'imageSmoothingEnabled', 'filter'].forEach(function (name) {
+  ctxStyle('lineDashOffset', 'setLineDashOffset', false);
+  ctxStyle('shadowBlur', 'setShadowBlur', false);
+  ctxStyle('shadowOffsetX', 'setShadowOffsetX', false);
+  ctxStyle('shadowOffsetY', 'setShadowOffsetY', false);
+  ctxStyle('shadowColor', 'setShadowColor', false);
+  ['imageSmoothingEnabled', 'imageSmoothingQuality', 'filter', 'fontKerning', 'fontStretch', 'fontVariantCaps', 'letterSpacing', 'wordSpacing', 'direction'].forEach(function (name) {
     Object.defineProperty(ctxProto, name, {
       get: function () { return this.__state[name]; },
       set: function (v) { this.__state[name] = v; },
@@ -880,17 +1115,47 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     });
   });
 
-  ['save', 'restore', 'beginPath', 'closePath', 'fill', 'stroke', 'clip',
+  ['save', 'restore', 'beginPath', 'closePath',
     'moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'rect', 'roundRect', 'arc', 'arcTo', 'ellipse',
     'translate', 'scale', 'rotate', 'transform', 'setTransform', 'resetTransform',
-    'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'putImageData'
+    'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText'
   ].forEach(function (m) {
     ctxProto[m] = function () { return this.__op(m, Array.prototype.slice.call(arguments)); };
   });
+  // Path2D: records programmatic path commands and replays them on fill/stroke/clip.
+  function RPPath2D() { this.__ops = []; }
+  ['moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'arc', 'arcTo', 'ellipse', 'rect', 'roundRect', 'closePath'].forEach(function (m) {
+    RPPath2D.prototype[m] = function () { this.__ops.push([m, Array.prototype.slice.call(arguments)]); };
+  });
+  RPPath2D.prototype.addPath = function (other) {
+    if (other && other.__ops) {
+      for (var i = 0; i < other.__ops.length; i++) this.__ops.push(other.__ops[i]);
+    }
+  };
+  G.Path2D = RPPath2D;
+  ctxProto.__usePath = function (path) {
+    this.__op('beginPath', []);
+    for (var i = 0; i < path.__ops.length; i++) this.__op(path.__ops[i][0], path.__ops[i][1]);
+  };
+  ctxProto.fill = function (a, b) {
+    if (a && a.__ops) { this.__usePath(a); return this.__op('fill', b ? [b] : []); }
+    return this.__op('fill', Array.prototype.slice.call(arguments));
+  };
+  ctxProto.stroke = function (a) {
+    if (a && a.__ops) { this.__usePath(a); return this.__op('stroke', []); }
+    return this.__op('stroke', Array.prototype.slice.call(arguments));
+  };
+  ctxProto.clip = function (a, b) {
+    if (a && a.__ops) { this.__usePath(a); return this.__op('clip', b ? [b] : []); }
+    return this.__op('clip', Array.prototype.slice.call(arguments));
+  };
   ctxProto.getTransform = function () {
     var r = this.__op('getTransform', []);
-    if (!r || r.length < 6) return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-    return { a: r[0], b: r[1], c: r[2], d: r[3], e: r[4], f: r[5] };
+    if (!r) return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, m11: 1, m12: 0, m21: 0, m22: 1, m41: 0, m42: 0 };
+    if (typeof r.length === 'number' && r.length >= 6) {
+      return { a: +r[0], b: +r[1], c: +r[2], d: +r[3], e: +r[4], f: +r[5], m11: +r[0], m12: +r[1], m21: +r[2], m22: +r[3], m41: +r[4], m42: +r[5] };
+    }
+    return { a: +r.a, b: +r.b, c: +r.c, d: +r.d, e: +r.e, f: +r.f, m11: +r.a, m12: +r.b, m21: +r.c, m22: +r.d, m41: +r.e, m42: +r.f };
   };
   ctxProto.measureText = function (text) {
     var r = this.__op('measureText', [String(text)]);
@@ -913,9 +1178,21 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     warnOnce('conic', 'createConicGradient is not supported by the built-in engine');
     return new RPCanvasGradient(this.__canvas, -1);
   };
-  ctxProto.createPattern = function () {
-    warnOnce('pattern', 'createPattern is not supported by the built-in engine');
-    return null;
+  function RPCanvasPattern(pid) { this.__pid = pid; }
+  RPCanvasPattern.prototype.setTransform = function () {};
+  ctxProto.createPattern = function (src, repetition) {
+    if (!src) return null;
+    var s = null;
+    if (src.__imgId) s = { i: src.__imgId };
+    else if (src.__canvasId) s = { c: src.__canvasId };
+    else if (src.nodeType === 1 && src.__tag === 'img') {
+      if (!src.__imgId && src.__attrs.src) src.__loadSrc(src.__attrs.src);
+      if (src.__imgId) s = { i: src.__imgId };
+    }
+    if (!s) return null;
+    var r = this.__op('createPattern', [s, String(repetition || 'repeat')]);
+    if (!r || r.p === undefined) return null;
+    return new RPCanvasPattern(r.p);
   };
   ctxProto.drawImage = function (src) {
     var s = null;
@@ -938,15 +1215,41 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     }
     this.__op('drawImage', args);
   };
+  function RPImageData(a, b, c) {
+    if (a && typeof a === 'object' && typeof a.length === 'number') {
+      this.data = (typeof Uint8ClampedArray !== 'undefined') ? new Uint8ClampedArray(a) : Array.prototype.slice.call(a);
+      this.width = b | 0; this.height = c | 0;
+    } else {
+      this.width = Math.max(0, a | 0); this.height = Math.max(0, b | 0);
+      this.data = (typeof Uint8ClampedArray !== 'undefined') ? new Uint8ClampedArray(this.width * this.height * 4) : [];
+    }
+  }
+  G.ImageData = RPImageData;
   ctxProto.getImageData = function (sx, sy, sw, sh) {
     var r = this.__op('getImageData', [sx, sy, sw, sh]);
-    if (!r || !r.data) return { width: 0, height: 0, data: new Uint8ClampedArray(0) };
-    return { width: r.w, height: r.h, data: new Uint8ClampedArray(r.data) };
+    if (!r) return new RPImageData(0, 0);
+    var img = new RPImageData(r.w | 0, r.h | 0);
+    if (typeof r.b64 === 'string') {
+      var bytes = base64ToBytes(r.b64);
+      if (bytes && typeof bytes.length === 'number') img.data = bytes;
+    } else if (r.data && typeof r.data.length === 'number') {
+      img.data = (typeof Uint8ClampedArray !== 'undefined') ? new Uint8ClampedArray(r.data) : r.data;
+    }
+    return img;
   };
   ctxProto.createImageData = function (w, h) {
     if (w && typeof w === 'object') { h = w.height; w = w.width; }
     w = Math.max(0, w | 0); h = Math.max(0, h | 0);
-    return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+    if (w > 8192) w = 8192;
+    if (h > 8192) h = 8192;
+    return new RPImageData(w, h);
+  };
+  ctxProto.putImageData = function (img, dx, dy) {
+    if (!img || !img.data) return;
+    var payload = { width: img.width | 0, height: img.height | 0, b64: bytesToBase64(img.data) };
+    var args = [payload, dx, dy];
+    for (var i = 3; i < arguments.length; i++) args.push(arguments[i]);
+    return this.__op('putImageData', args);
   };
   ctxProto.setLineDash = function (arr) {
     var a = [];
@@ -958,21 +1261,37 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   ctxProto.isPointInPath = function () { return false; };
   ctxProto.isPointInStroke = function () { return false; };
   ctxProto.reset = function () {
-    var fresh = new RPCanvasRenderingContext2D(this.__canvas, this.__node, this.canvas);
-    this.__state = fresh.__state;
-    this.__op('resetTransform', []);
+    this.__resetState();
+    this.__op('reset', []);
   };
+  ctxProto.getContextAttributes = function () { return { alpha: true, desynchronized: false, willReadFrequently: false }; };
+  ctxProto.isContextLost = function () { return false; };
   ctxProto.drawFocusIfNeeded = function () {};
   ctxProto.addEventListener = function (type, fn, options) { addListener(this, type, fn, options); };
-  ctxProto.removeEventListener = function (type, fn) { removeListener(this, type, fn); };
-  ctxProto.canvas = null;
+  ctxProto.removeEventListener = function (type, fn, options) { removeListener(this, type, fn, options); };
 
   function OffscreenCanvas(w, h) {
-    this.width = w === undefined ? 300 : w;
-    this.height = h === undefined ? 150 : h;
+    this.__w = w === undefined ? 300 : Math.max(1, w | 0);
+    this.__h = h === undefined ? 150 : Math.max(1, h | 0);
     this.__canvasId = 0;
     this.__ctx = null;
   }
+  OffscreenCanvas.prototype.__resize = function () {
+    if (this.__canvasId) {
+      rp({ op: 'cvresize', id: this.__canvasId, w: this.__w, h: this.__h });
+      if (this.__ctx && this.__ctx.__resetState) this.__ctx.__resetState();
+    }
+  };
+  Object.defineProperty(OffscreenCanvas.prototype, 'width', {
+    get: function () { return this.__w; },
+    set: function (v) { this.__w = Math.max(1, v | 0); this.__resize(); },
+    enumerable: true, configurable: true
+  });
+  Object.defineProperty(OffscreenCanvas.prototype, 'height', {
+    get: function () { return this.__h; },
+    set: function (v) { this.__h = Math.max(1, v | 0); this.__resize(); },
+    enumerable: true, configurable: true
+  });
   OffscreenCanvas.prototype.getContext = function (type) {
     if (String(type).toLowerCase() !== '2d') {
       warnOnce('offscreen:' + type, 'OffscreenCanvas context "' + type + '" is not supported (only 2d)');
@@ -981,7 +1300,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     if (!this.__canvasId) {
       this.__canvasId = rp({ op: 'cvcreate', id: 0 });
       if (!this.__canvasId) return null;
-      rp({ op: 'cvresize', id: this.__canvasId, w: Math.max(1, this.width | 0), h: Math.max(1, this.height | 0) });
+      rp({ op: 'cvresize', id: this.__canvasId, w: Math.max(1, this.__w | 0), h: Math.max(1, this.__h | 0) });
       canvases[this.__canvasId] = { node: 0, el: this };
     }
     if (!this.__ctx) this.__ctx = new RPCanvasRenderingContext2D(this.__canvasId, 0, this);
@@ -989,6 +1308,20 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   };
   OffscreenCanvas.prototype.convertToBlob = function () { return Promise.resolve(null); };
   OffscreenCanvas.prototype.transferToImageBitmap = function () { warnOnce('bitmap', 'ImageBitmap is not supported'); return null; };
+  G.OffscreenCanvas = OffscreenCanvas;
+  G.CanvasRenderingContext2D = RPCanvasRenderingContext2D;
+  G.CanvasGradient = RPCanvasGradient;
+  G.CanvasPattern = RPCanvasPattern;
+  G.Node = RPElement;
+  G.Element = RPElement;
+  G.HTMLElement = RPElement;
+  G.HTMLCanvasElement = RPElement;
+  G.HTMLImageElement = RPElement;
+  G.HTMLInputElement = RPElement;
+  G.HTMLDivElement = RPElement;
+  G.HTMLSpanElement = RPElement;
+  G.SVGElement = RPElement;
+  G.Text = RPText;
 
   // ------------------------------------------------------------------
   // Image
@@ -1034,7 +1367,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       } else {
         img.__id = 0; img.__imgId = 0;
         img.naturalWidth = 0; img.naturalHeight = 0;
-        img.complete = false;
+        img.complete = true;
         G.setTimeout(function () {
           var ev = new RPEvent('error', {});
           if (typeof img.onerror === 'function') { try { img.onerror.call(img, ev); } catch (e) { logLine('error', 'image onerror: ' + errText(e)); } }
@@ -1080,6 +1413,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     createElement: function (tag) {
       var lower = String(tag).toLowerCase();
       var id = rp({ op: 'create', tag: lower });
+      if (id === null || id === undefined) throw new Error('DOM node limit reached');
       var el = new RPElement(id, lower, {});
       el.ownerDocument = doc;
       byId[id] = el;
@@ -1088,6 +1422,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     createElementNS: function (ns, tag) { return doc.createElement(tag); },
     createTextNode: function (text) {
       var id = rp({ op: 'createText', text: String(text) });
+      if (id === null || id === undefined) throw new Error('DOM node limit reached');
       var t = new RPText(id, String(text));
       t.ownerDocument = doc;
       byId[id] = t;
@@ -1103,8 +1438,8 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     createDocumentFragment: function () {
       var frag = {
         nodeType: 11, nodeName: '#document-fragment', __children: [], childNodes: [], children: [],
-        appendChild: function (c) { if (c.__parent) c.__parent.removeChild(c); this.__children.push(c); c.__parent = null; this.childNodes = this.__children; return c; },
-        removeChild: function (c) { var i = this.__children.indexOf(c); if (i >= 0) this.__children.splice(i, 1); return c; },
+        appendChild: function (c) { if (c.__parent) c.__parent.removeChild(c); this.__children.push(c); c.__parent = null; syncChildren(this); return c; },
+        removeChild: function (c) { var i = this.__children.indexOf(c); if (i >= 0) { this.__children.splice(i, 1); syncChildren(this); } return c; },
         querySelector: function (sel) { return doc.querySelector(sel); },
         addEventListener: function () {}, removeEventListener: function () {}
       };
@@ -1215,8 +1550,12 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       addEventListener: function () {}, removeEventListener: function () {}, dispatchEvent: function () { return false; }
     };
     try {
-      if (/prefers-color-scheme\s*:\s*dark/.test(query)) mql.matches = false;
+      if (/prefers-color-scheme\s*:\s*dark/.test(query)) mql.matches = true;
+      if (/prefers-color-scheme\s*:\s*light/.test(query)) mql.matches = false;
       if (/prefers-reduced-motion\s*:\s*reduce/.test(query)) mql.matches = false;
+      if (/prefers-reduced-motion\s*:\s*no-preference/.test(query)) mql.matches = true;
+      if (/orientation\s*:\s*landscape/.test(query)) mql.matches = state.width >= state.height;
+      if (/orientation\s*:\s*portrait/.test(query)) mql.matches = state.height > state.width;
       var mw = /\(\s*(min|max)-width\s*:\s*([\d.]+)px\s*\)/.exec(query);
       if (mw) { var v = parseFloat(mw[2]); mql.matches = mw[1] === 'min' ? state.width >= v : state.width <= v; }
       var mh = /\(\s*(min|max)-height\s*:\s*([\d.]+)px\s*\)/.exec(query);
@@ -1339,9 +1678,284 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   // ---- misc web APIs ----
   G.fetch = function (url) { return Promise.reject(new Error('network access is disabled in RustPaper web wallpapers: ' + String(url))); };
   G.createImageBitmap = undefined;
-  G.structuredClone = function (v) { return JSON.parse(JSON.stringify(v)); };
-  G.atob = function (s) { return ''; };
-  G.btoa = function (s) { return ''; };
+  G.structuredClone = function (v) {
+    try { return JSON.parse(JSON.stringify(v)); } catch (e) { return null; }
+  };
+  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function bytesToBase64(u8) {
+    var out = [], len = u8.length, i = 0;
+    for (; i + 2 < len; i += 3) {
+      var n = (u8[i] << 16) | (u8[i + 1] << 8) | u8[i + 2];
+      out.push(B64.charAt((n >> 18) & 63), B64.charAt((n >> 12) & 63), B64.charAt((n >> 6) & 63), B64.charAt(n & 63));
+    }
+    var rem = len - i;
+    if (rem === 1) {
+      var n1 = u8[i] << 16;
+      out.push(B64.charAt((n1 >> 18) & 63), B64.charAt((n1 >> 12) & 63), '=', '=');
+    } else if (rem === 2) {
+      var n2 = (u8[i] << 16) | (u8[i + 1] << 8);
+      out.push(B64.charAt((n2 >> 18) & 63), B64.charAt((n2 >> 12) & 63), B64.charAt((n2 >> 6) & 63), '=');
+    }
+    return out.join('');
+  }
+  function base64ToBytes(b64) {
+    var s = String(b64 || ''), len = s.length, out = [];
+    var lookup = {};
+    for (var k = 0; k < 64; k++) lookup[B64.charAt(k)] = k;
+    for (var i = 0; i < len; i += 4) {
+      var ch1 = s.charAt(i + 1), ch2 = s.charAt(i + 2), ch3 = s.charAt(i + 3);
+      var a = lookup[s.charAt(i)], b = lookup[ch1];
+      var c = ch2 === '=' ? 0 : (lookup[ch2] || 0), d = ch3 === '=' ? 0 : (lookup[ch3] || 0);
+      if (a === undefined || b === undefined) break;
+      var n = (a << 18) | (b << 12) | (c << 6) | d;
+      out.push((n >> 16) & 255);
+      if (ch2 !== '=' && i + 2 < len) out.push((n >> 8) & 255);
+      if (ch3 !== '=' && i + 3 < len) out.push(n & 255);
+    }
+    return (typeof Uint8ClampedArray !== 'undefined') ? new Uint8ClampedArray(out) : out;
+  }
+  G.btoa = function (input) {
+    var s = String(input), bytes = [];
+    for (var i = 0; i < s.length; i++) bytes.push(s.charCodeAt(i) & 255);
+    return bytesToBase64(bytes);
+  };
+  G.atob = function (input) {
+    var bytes = base64ToBytes(input), out = '';
+    for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
+  };
+  function RPTextEncoder() { this.encoding = 'utf-8'; }
+  RPTextEncoder.prototype.encode = function (str) {
+    var s = String(str === undefined ? '' : str), out = [];
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var lo = s.charCodeAt(i + 1);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) { c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00); i++; }
+      }
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return (typeof Uint8Array !== 'undefined') ? new Uint8Array(out) : out;
+  };
+  function RPTextDecoder(label) { this.encoding = String(label || 'utf-8').toLowerCase(); }
+  RPTextDecoder.prototype.decode = function (input) {
+    if (!input) return '';
+    var bytes = input;
+    if (bytes.buffer && typeof bytes.length === 'number' && bytes.BYTES_PER_ELEMENT) bytes = new Uint8Array(bytes.buffer, bytes.byteOffset || 0, bytes.length);
+    var out = '', i = 0, n = bytes.length || 0;
+    while (i < n) {
+      var b = bytes[i++] & 255;
+      if (b < 0x80) { out += String.fromCharCode(b); continue; }
+      var cp = 0xFFFD;
+      if (b >= 0xC2 && b <= 0xDF && i < n) { cp = ((b & 31) << 6) | (bytes[i++] & 63); }
+      else if (b >= 0xE0 && b <= 0xEF && i + 1 < n) { cp = ((b & 15) << 12) | ((bytes[i] & 63) << 6) | (bytes[i + 1] & 63); i += 2; }
+      else if (b >= 0xF0 && b <= 0xF4 && i + 2 < n) { cp = ((b & 7) << 18) | ((bytes[i] & 63) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63); i += 3; }
+      if (cp > 0xFFFF) { cp -= 0x10000; out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023)); }
+      else out += String.fromCharCode(cp);
+    }
+    return out;
+  };
+  G.TextEncoder = RPTextEncoder;
+  G.TextDecoder = RPTextDecoder;
+  function RPURLSearchParams(init) {
+    this.__list = [];
+    if (typeof init === 'string') {
+      var s = init.charAt(0) === '?' ? init.slice(1) : init;
+      if (s) {
+        var parts = s.split('&');
+        for (var i = 0; i < parts.length; i++) {
+          if (!parts[i]) continue;
+          var eq = parts[i].indexOf('=');
+          var k = eq < 0 ? parts[i] : parts[i].slice(0, eq);
+          var v = eq < 0 ? '' : parts[i].slice(eq + 1);
+          try { this.__list.push([decodeURIComponent(k.replace(/\+/g, ' ')), decodeURIComponent(v.replace(/\+/g, ' '))]); }
+          catch (e) { this.__list.push([k, v]); }
+        }
+      }
+    } else if (init && typeof init === 'object') {
+      for (var key in init) {
+        if (Object.prototype.hasOwnProperty.call(init, key)) this.__list.push([String(key), String(init[key])]);
+      }
+    }
+  }
+  RPURLSearchParams.prototype.append = function (k, v) { this.__list.push([String(k), String(v)]); };
+  RPURLSearchParams.prototype.set = function (k, v) {
+    k = String(k); var found = false, out = [];
+    for (var i = 0; i < this.__list.length; i++) {
+      if (this.__list[i][0] === k) { if (!found) { out.push([k, String(v)]); found = true; } }
+      else out.push(this.__list[i]);
+    }
+    if (!found) out.push([k, String(v)]);
+    this.__list = out;
+  };
+  RPURLSearchParams.prototype.get = function (k) {
+    k = String(k);
+    for (var i = 0; i < this.__list.length; i++) if (this.__list[i][0] === k) return this.__list[i][1];
+    return null;
+  };
+  RPURLSearchParams.prototype.getAll = function (k) {
+    k = String(k); var out = [];
+    for (var i = 0; i < this.__list.length; i++) if (this.__list[i][0] === k) out.push(this.__list[i][1]);
+    return out;
+  };
+  RPURLSearchParams.prototype.has = function (k) { return this.get(k) !== null; };
+  RPURLSearchParams.prototype['delete'] = function (k) {
+    k = String(k); var out = [];
+    for (var i = 0; i < this.__list.length; i++) if (this.__list[i][0] !== k) out.push(this.__list[i]);
+    this.__list = out;
+  };
+  RPURLSearchParams.prototype.toString = function () {
+    var parts = [];
+    for (var i = 0; i < this.__list.length; i++) {
+      parts.push(encodeURIComponent(this.__list[i][0]) + '=' + encodeURIComponent(this.__list[i][1]));
+    }
+    return parts.join('&');
+  };
+  RPURLSearchParams.prototype.forEach = function (fn, thisArg) {
+    for (var i = 0; i < this.__list.length; i++) fn.call(thisArg, this.__list[i][1], this.__list[i][0], this);
+  };
+  RPURLSearchParams.prototype.entries = function () { return this.__list.slice(); };
+  RPURLSearchParams.prototype.keys = function () { var out = []; for (var i = 0; i < this.__list.length; i++) out.push(this.__list[i][0]); return out; };
+  RPURLSearchParams.prototype.values = function () { var out = []; for (var i = 0; i < this.__list.length; i++) out.push(this.__list[i][1]); return out; };
+  G.URLSearchParams = RPURLSearchParams;
+  function RPURL(url, base) {
+    var raw = String(url === undefined ? '' : url);
+    var full = raw;
+    if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+      var b = String(base);
+      var m0 = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/[^\/?#]*)?([^?#]*)/.exec(b) || [];
+      if (raw.charAt(0) === '/') full = (m0[1] || 'file:') + (m0[2] || '') + raw;
+      else if (raw.charAt(0) === '#') full = b.split('#')[0] + raw;
+      else if (raw.charAt(0) === '?') full = b.split('?')[0].split('#')[0] + raw;
+      else {
+        var dir = (m0[3] || '').replace(/[^\/]*$/, '');
+        full = (m0[1] || 'file:') + (m0[2] || '') + dir + raw;
+      }
+    }
+    var m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(?:\/\/([^\/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(full) || [];
+    this.protocol = m[1] || '';
+    this.host = m[2] || '';
+    var auth = this.host.lastIndexOf('@');
+    if (auth >= 0) { this.username = this.host.slice(0, auth); this.host = this.host.slice(auth + 1); } else { this.username = ''; }
+    var portMatch = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(this.host) || [];
+    this.hostname = portMatch[1] || '';
+    this.port = portMatch[2] || '';
+    this.pathname = m[3] || '/'; if (this.pathname.charAt(0) !== '/') this.pathname = '/' + this.pathname;
+    this.search = m[4] || '';
+    this.hash = m[5] || '';
+    this.origin = (this.protocol === 'http:' || this.protocol === 'https:') ? (this.protocol + '//' + this.host) : 'null';
+    this.searchParams = new RPURLSearchParams(this.search);
+    this.href = this.toString();
+  }
+  RPURL.prototype.toString = function () {
+    return this.protocol + (this.host ? '//' + this.host : '') + this.pathname + this.search + this.hash;
+  };
+  RPURL.createObjectURL = function () { return 'blob:rustpaper/' + Math.floor(Math.random() * 1e9); };
+  RPURL.revokeObjectURL = function () {};
+  RPURL.canParse = function (u) { try { new RPURL(u); return true; } catch (e) { return false; } };
+  G.URL = RPURL;
+  function RPBlob(parts, options) {
+    var chunks = parts || [], text = '';
+    for (var i = 0; i < chunks.length; i++) {
+      var p = chunks[i];
+      if (p === null || p === undefined) continue;
+      if (typeof p === 'string') text += p;
+      else if (p.data !== undefined) text += String(p.data);
+      else text += String(p);
+    }
+    this.size = text.length;
+    this.type = (options && options.type) ? String(options.type) : '';
+    this.__text = text;
+  }
+  RPBlob.prototype.text = function () { return Promise.resolve(this.__text); };
+  RPBlob.prototype.arrayBuffer = function () {
+    var enc = new RPTextEncoder().encode(this.__text);
+    return Promise.resolve(enc.buffer || enc);
+  };
+  G.Blob = RPBlob;
+  function RPFileReader() { this.result = null; this.readyState = 0; this.onload = null; this.onerror = null; this.__listeners = {}; }
+  RPFileReader.prototype.addEventListener = function (type, fn, options) { addListener(this, type, fn, options); };
+  RPFileReader.prototype.removeEventListener = function (type, fn, options) { removeListener(this, type, fn, options); };
+  RPFileReader.prototype.readAsText = function (blob) {
+    var self = this;
+    G.setTimeout(function () {
+      self.result = blob && blob.__text !== undefined ? blob.__text : String(blob || '');
+      self.readyState = 2;
+      dispatchEventFull(self, new RPEvent('load', {}));
+      dispatchEventFull(self, new RPEvent('loadend', {}));
+    }, 0);
+  };
+  RPFileReader.prototype.readAsDataURL = function (blob) {
+    var self = this;
+    G.setTimeout(function () {
+      var type = (blob && blob.type) || 'application/octet-stream';
+      var enc = new RPTextEncoder().encode(blob && blob.__text !== undefined ? blob.__text : '');
+      self.result = 'data:' + type + ';base64,' + bytesToBase64(enc);
+      self.readyState = 2;
+      dispatchEventFull(self, new RPEvent('load', {}));
+      dispatchEventFull(self, new RPEvent('loadend', {}));
+    }, 0);
+  };
+  RPFileReader.prototype.readAsArrayBuffer = function (blob) {
+    var self = this;
+    G.setTimeout(function () {
+      var enc = new RPTextEncoder().encode(blob && blob.__text !== undefined ? blob.__text : '');
+      self.result = enc.buffer || enc;
+      self.readyState = 2;
+      dispatchEventFull(self, new RPEvent('load', {}));
+      dispatchEventFull(self, new RPEvent('loadend', {}));
+    }, 0);
+  };
+  G.FileReader = RPFileReader;
+  function RPObserver(cb) { this.__cb = typeof cb === 'function' ? cb : null; this.__targets = []; }
+  RPObserver.prototype.observe = function (el) { if (el && this.__targets.indexOf(el) < 0) this.__targets.push(el); };
+  RPObserver.prototype.unobserve = function (el) { var i = this.__targets.indexOf(el); if (i >= 0) this.__targets.splice(i, 1); };
+  RPObserver.prototype.disconnect = function () { this.__targets = []; };
+  RPObserver.prototype.takeRecords = function () { return []; };
+  G.MutationObserver = RPObserver;
+  G.WebKitMutationObserver = RPObserver;
+  function RPResizeObserver(cb) {
+    this.__cb = typeof cb === 'function' ? cb : null;
+    this.__targets = [];
+  }
+  RPResizeObserver.prototype.observe = function (el) {
+    if (!el || this.__targets.indexOf(el) >= 0) return;
+    this.__targets.push(el);
+    var self = this;
+    G.setTimeout(function () {
+      if (!self.__cb || self.__targets.indexOf(el) < 0) return;
+      var r = el.getBoundingClientRect();
+      try { self.__cb([{ target: el, contentRect: r, borderBoxSize: [{ inlineSize: r.width, blockSize: r.height }], contentBoxSize: [{ inlineSize: r.width, blockSize: r.height }] }], self); } catch (e) { logLine('error', 'ResizeObserver: ' + errText(e)); }
+    }, 0);
+  };
+  RPResizeObserver.prototype.unobserve = function (el) { var i = this.__targets.indexOf(el); if (i >= 0) this.__targets.splice(i, 1); };
+  RPResizeObserver.prototype.disconnect = function () { this.__targets = []; };
+  G.ResizeObserver = RPResizeObserver;
+  function RPIntersectionObserver(cb) { this.__cb = typeof cb === 'function' ? cb : null; this.__targets = []; }
+  RPIntersectionObserver.prototype.observe = function (el) {
+    if (!el) return;
+    this.__targets.push(el);
+    var self = this;
+    G.setTimeout(function () {
+      if (!self.__cb || self.__targets.indexOf(el) < 0) return;
+      var r = el.getBoundingClientRect();
+      try { self.__cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: r, intersectionRect: r, rootBounds: null, time: state.now }], self); } catch (e) { logLine('error', 'IntersectionObserver: ' + errText(e)); }
+    }, 0);
+  };
+  RPIntersectionObserver.prototype.unobserve = function (el) { var i = this.__targets.indexOf(el); if (i >= 0) this.__targets.splice(i, 1); };
+  RPIntersectionObserver.prototype.disconnect = function () { this.__targets = []; };
+  RPIntersectionObserver.prototype.takeRecords = function () { return []; };
+  G.IntersectionObserver = RPIntersectionObserver;
+  G.PerformanceObserver = RPObserver;
+  G.Worker = function () { throw new Error('Web Workers are not supported by the built-in engine'); };
+  G.SharedWorker = G.Worker;
+  G.WebSocket = function () { throw new Error('network access is disabled in RustPaper web wallpapers'); };
+  G.EventSource = G.WebSocket;
+  G.AudioContext = function () { throw new Error('Web Audio is not supported by the built-in engine'); };
+  G.webkitAudioContext = G.AudioContext;
   G.crypto = {
     getRandomValues: function (arr) {
       for (var i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
@@ -1399,23 +2013,26 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   G.Audio = RPAudio;
 
   G.getComputedStyle = function (el, pseudo) {
-    var obj = {};
-    var fallbackDisplay = function (e) {
-      if (!e || e.nodeType !== 1) return '';
-      if (e.__tag === 'canvas' || e.__tag === 'img' || e.__tag === 'span' || e.__tag === 'a') return 'inline-block';
-      return 'block';
+    var map = {};
+    if (el && el.nodeType === 1 && el.__id) {
+      var r = rp({ op: 'style', id: el.__id });
+      if (r && typeof r === 'object') map = r;
+    }
+    var obj = {
+      getPropertyValue: function (name) {
+        var key = String(name).toLowerCase();
+        return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : '';
+      }
     };
-    obj.getPropertyValue = function (name) {
-      if (!el || !el.__style) return '';
-      var kebab = String(name).replace(/[A-Z]/g, function (m) { return '-' + m.toLowerCase(); });
-      var v = el.__style.getPropertyValue(kebab);
-      if (v) return v;
-      if (kebab === 'display') return fallbackDisplay(el);
-      return '';
-    };
-    ['display', 'position', 'width', 'height', 'color', 'backgroundColor', 'fontSize', 'opacity', 'transform', 'visibility', 'overflow', 'top', 'left', 'margin', 'padding'].forEach(function (p) {
-      Object.defineProperty(obj, p, { get: function () { return obj.getPropertyValue(p); }, enumerable: true });
-    });
+    for (var i = 0; i < STYLE_PROPS.length; i++) {
+      (function (camel) {
+        Object.defineProperty(obj, camel, {
+          get: function () { return obj.getPropertyValue(STYLE_KEBAB[camel]); },
+          enumerable: true, configurable: true
+        });
+      })(STYLE_PROPS[i]);
+    }
+    Object.defineProperty(obj, 'cssFloat', { get: function () { return obj.getPropertyValue('float'); }, enumerable: true, configurable: true });
     return obj;
   };
 
@@ -1426,7 +2043,18 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     state.now = 0;
     byId = {};
     canvases = {};
-    var roots = buildTree(data.html) || [];
+    lastHover = null;
+    timers = {};
+    rafQueue = [];
+    var built = buildTree(data.html);
+    var roots = [];
+    if (built) {
+      if (typeof built.length === 'number' && built.nodeType !== 1) {
+        for (var bi = 0; bi < built.length; bi++) roots.push(built[bi]);
+      } else {
+        roots.push(built);
+      }
+    }
     htmlEl = null;
     for (var i = 0; i < roots.length; i++) {
       if (roots[i].nodeType === 1 && roots[i].__tag === 'html') { htmlEl = roots[i]; break; }
@@ -1538,22 +2166,94 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     }
     // Pointer / mouse / wheel / touch events.
     var init = data || {};
+    if (name === 'mouseleave' || name === 'pointerleave') {
+      clearHover(init);
+      dispatchEventFull(G, new RPEvent(name, init));
+      return;
+    }
+    if (typeof init.x !== 'number' || typeof init.y !== 'number') {
+      dispatchEventFull(G, new RPEvent(name, init));
+      return;
+    }
     init.bubbles = true;
     var evt = new RPEvent(name, init);
     evt.bubbles = true;
-    var target = null;
-    if (typeof init.x === 'number' && typeof init.y === 'number' && name !== 'mouseleave') {
-      try {
-        var hit = rp({ op: 'hit', x: init.x, y: init.y });
-        if (hit) target = byId[hit] || null;
-      } catch (e7) { target = null; }
-      if (!target) target = bodyEl || doc;
-      dispatchEventFull(target, evt);
-    } else {
-      dispatchEventFull(G, evt);
-    }
+    var target = hitTargetAt(init.x, init.y);
+    try {
+      if (target && target.__id) {
+        var tr = rp({ op: 'rect', id: target.__id });
+        if (tr && tr.length === 4) { evt.offsetX = init.x - tr[0]; evt.offsetY = init.y - tr[1]; }
+      }
+    } catch (e8) {}
+    if (name === 'mousemove' || name === 'pointermove') updateHover(target, init);
+    dispatchEventFull(target, evt);
     // Host events for mousemove/click/etc. are dispatched on the hit-tested
     // element, or on window for events that have no target.
+  }
+
+  function hitTargetAt(x, y) {
+    try {
+      var hit = rp({ op: 'hit', x: x, y: y });
+      if (hit && byId[hit]) return byId[hit];
+    } catch (e) {}
+    return bodyEl || doc;
+  }
+  function chainOf(node) {
+    var c = [];
+    var cur = node;
+    while (cur) { c.push(cur); cur = cur.__parent; }
+    if (c.length && node !== G && node !== doc) { c.push(doc); c.push(G); }
+    return c;
+  }
+  function fireSimple(node, type, data, bubbles) {
+    var e = new RPEvent(type, data || {});
+    e.bubbles = !!bubbles;
+    e.target = node; e.srcElement = node; e.currentTarget = node;
+    e.__path = [node];
+    if (invokeListeners(node, e, null)) return;
+    invokeOnProp(node, e);
+  }
+  function dispatchHoverPair(node, type, data, bubbles) {
+    var e = new RPEvent(type, data);
+    e.bubbles = !!bubbles;
+    if (bubbles) dispatchEventFull(node, e);
+    else fireSimple(node, type, data, false);
+  }
+  function updateHover(target, data) {
+    if (target === lastHover) return;
+    var oldChain = chainOf(lastHover), newChain = chainOf(target);
+    var i;
+    for (i = 0; i < oldChain.length; i++) {
+      if (newChain.indexOf(oldChain[i]) >= 0) break;
+      fireSimple(oldChain[i], 'mouseleave', data, false);
+      fireSimple(oldChain[i], 'pointerleave', data, false);
+    }
+    for (i = oldChain.length - 1; i >= 0; i--) {
+      if (newChain.indexOf(oldChain[i]) >= 0) continue;
+      dispatchHoverPair(oldChain[i], 'mouseout', { bubbles: true, clientX: data.x, clientY: data.y, relatedTarget: target }, true);
+      dispatchHoverPair(oldChain[i], 'pointerout', { bubbles: true, clientX: data.x, clientY: data.y, relatedTarget: target }, true);
+    }
+    for (i = newChain.length - 1; i >= 0; i--) {
+      if (oldChain.indexOf(newChain[i]) >= 0) continue;
+      dispatchHoverPair(newChain[i], 'mouseover', { bubbles: true, clientX: data.x, clientY: data.y, relatedTarget: lastHover }, true);
+      dispatchHoverPair(newChain[i], 'pointerover', { bubbles: true, clientX: data.x, clientY: data.y, relatedTarget: lastHover }, true);
+    }
+    for (i = newChain.length - 1; i >= 0; i--) {
+      if (oldChain.indexOf(newChain[i]) >= 0) continue;
+      fireSimple(newChain[i], 'mouseenter', data, false);
+      fireSimple(newChain[i], 'pointerenter', data, false);
+    }
+    lastHover = target;
+  }
+  function clearHover(data) {
+    if (!lastHover) return;
+    var oldChain = chainOf(lastHover);
+    for (var i = 0; i < oldChain.length; i++) {
+      fireSimple(oldChain[i], 'mouseleave', data, false);
+      fireSimple(oldChain[i], 'pointerleave', data, false);
+    }
+    dispatchHoverPair(oldChain[0], 'mouseout', { bubbles: true, clientX: data.x || 0, clientY: data.y || 0 }, true);
+    lastHover = null;
   }
 
   G.__rpInit = __rpInit;

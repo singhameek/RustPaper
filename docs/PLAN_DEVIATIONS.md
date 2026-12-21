@@ -20,24 +20,55 @@ This file records where the shipped RustPaper 0.1.0 differs from the original pl
 | --- | --- | --- |
 | System tray icon (Open, Pause/Resume, Quit) and close-to-tray | **Not implemented.** Closing the window exits the app, including the in-process host. `rustpaper --daemon` / `rustpaper run` keep a host alive without a window. | A Win32 tray icon and its menu loop could not be runtime-tested in the Linux build environment. Shipping an untested tray that might trap the window in a hidden state was judged worse than a clear gap. Planned for the first Windows-tested follow-up. |
 | Window close hides to tray | Window close quits | Follows from no tray icon. |
-| `rustpaper` Windows default launch starts the host | Implemented: an in-process host thread starts on Windows unless a host marker is already present or `--no-host` is passed | The UI checks `host.running` next to `config.json`; the daemon writes this marker on start and polls `config.json` about every 500 ms. |
+| `rustpaper` Windows default launch starts the host | Implemented: an in-process host thread starts on Windows unless a host is already running for the same config file or `--no-host` is passed | Liveness uses per-config named kernel objects: a mutex owned by the daemon (Windows releases it on exit or crash, so it can never go stale) and a reload event that wakes the daemon immediately. The daemon reloads `config.json` when its contents change, rescans the library every 2 s and reconciles monitors every 2 s. `--config <FILE>` is honoured by the window, the in-process host and the CLI commands. |
 | `--daemon` non-Windows exit code 2 | Prints an explanation and exits **1** | Convention: 1 for "not available on this platform"; consistent with `rustpaper run`. |
 | `--snapshot <dir>` | Implemented as a top-level flag of `rustpaper`; the separate `rustpaper-snapshot` binary was removed | Uses the headless renderer in `fe-ui::snapshot`. |
 | Drag-and-drop import | Implemented for dropped file/folder paths | Live mode imports the dropped path directly; demo mode shows a toast explaining it works in the Windows app. |
 | Presets (save/apply UI) | Config model and methods exist (`save_preset`, `apply_preset`); no UI or CLI command | Cut to keep the first release small. Assignments are edited directly in the UI and CLI. |
-| Responsive down to 1100×700 | Layout responds to width (sidebar 204/220 px, 1–3 grid columns). The snapshot target is 1440×900; smaller sizes were not visually reviewed. | The grid scrolls vertically; the inspector hides lower pause rows when height is tight. |
+| Responsive down to 1100×700 | Layout responds to width (sidebar 204/220 px, 1–4 grid columns) and height: the Library grid, the Monitors page and the Settings page scroll inside the window with a slim draggable scrollbar, so every card and button stays reachable from 1120×720 up to large desktops. The 1440×900 screenshots remain the reference target. | The Library grid is clipped to the space between the filter row and the "Bring your own wallpaper" strip; extra monitors extend the Monitors page instead of overlapping fixed cards. |
 | Selection semantics | Cards show a focused/selected ring; the inspector's "Now Playing" reflects the live wallpaper on the **selected monitor**; the primary assign button assigns the selected wallpaper to the selected monitor. Live wallpapers are marked with `LIVE · DISPLAY n` badges. | Keeps "what is playing" truthful instead of conflating selection with assignment. |
 | App icon motif | Dark rounded tile with an ember folded-paper plane/play mark and a mint wave arc | Original artwork. It reads as "paper plane + play + live wave" rather than a literal "R". |
 
 ## Behaviour details worth knowing
 
-- **FPS cap range:** `Config` clamps to 10–240; the UI slider covers 10–120. The CLI has no direct FPS command; edit `config.json` or use the UI (the daemon reloads within about half a second).
-- **Web pause:** pausing hides the web window; the engine still runs page timers while hidden. Visible frames honour the pause and FPS cap like video and scene runners.
+- **FPS cap range:** `Config` clamps to 10–240; the UI slider covers 10–120, shows the true track position for 60 and commits once when the drag ends. The CLI has no direct FPS command; edit `config.json` or use the UI (the daemon picks up the change within about 250 ms).
+- **Web pause:** pausing freezes the last rendered frame and stops timers, animation frames and audio pushes; the host window keeps pumping Win32 messages so it stays responsive and resume is instant. Video and scene runners freeze the same way.
 - **Video audio:** video wallpapers are muted; RustPaper does not play video sound. Audio reactivity listens to system playback through WASAPI loopback, not to wallpaper content.
 - **GIFs:** `.gif` can be imported as an image but only the first frame is shown; there is no animation decoder.
 - **Config presets** are serialized in `config.json` under `presets` for forward compatibility.
 - **Scene previews:** the procedural demo artwork in the UI does not come from scene files. `fe-scene::render_scene_preview` can render real CPU previews for scenes and is unit-tested, but the Library currently generates procedural fallbacks when no PNG/JPEG/WebP/BMP preview exists.
 - **Docs/contracts:** `docs/CONTRACTS.md` and `docs/contracts/*.md` were the working internal contract notes written during implementation; where they differ from this file and the code, the code and this file are authoritative.
+
+## Hardening and bug-fix pass (post-0.1.0, unreleased)
+
+The first Windows build of the single executable opened but was not functional enough to use. This pass rebuilt the weak parts and added tests for each fix. Nothing below changed the public wallpaper formats or CLI syntax.
+
+**Host and engines**
+
+- **Host liveness was broken.** The old `host.running` marker file was never removed, so after the first run the window believed a daemon was running (or skipped starting one) and wallpapers never appeared. Liveness now uses per-config named kernel objects (mutex + reload event) that Windows releases on exit or crash. A second daemon gets a clear error instead of fighting the first.
+- **Worker/engine threading was wrong.** Each monitor's engine now runs on the thread that owns its desktop host window, with a small controller thread that mirrors pause/FPS/assignment state and stops the engine when the wallpaper changes, the daemon shuts down or the host window disappears. The window-owning thread pumps Win32 messages in every engine loop (video, image, scene and web), including while paused, and treats `WM_QUIT` as stop.
+- **A paused start showed a blank monitor, and library edits were ignored.** Every engine now presents one frame before it honours the pause, so a wallpaper assigned while paused, locked or covered by a fullscreen app shows a frozen frame instead of nothing. When a library rescan finds changed content (a fixed or re-imported wallpaper, a replaced video, an edited entry page) the daemon bumps a library generation and the running engine restarts immediately with the fresh entry, without waiting for a backoff.
+- **Failed wallpapers never retried, dead engines were ignored.** Missing/invalid/failing wallpapers now retry with an exponential backoff (500 ms → 30 s, reset on wallpaper change or a healthy run) and the daemon rescans the library every 2 s, so importing a wallpaper or fixing a folder takes effect without restarting the app.
+- **Explorer and multi-monitor handling.** `0x052C` is sent once per window creation instead of on every validation; the hot path uses cheap `IsWindow`/`GetParent` checks. Child windows are only parented to windows whose client area covers the monitor (Progman covers only the primary display); otherwise the layered fallback is used. Class registration is serialized, per-monitor-v2 DPI awareness is applied per worker thread, and the fullscreen probe ignores our own process, minimized and invisible windows.
+- **Video was upside down.** Media Foundation RGB32 stride orientation was inverted; positive stride is now treated as top-down. The decoder is asked to convert to RGB32 via video processing and non-RGB32 output is rejected instead of misread. The scene runner gained adapter fallbacks (high → low → software) and no longer aborts on vertex overflow.
+
+**Window UI**
+
+- Hover buttons on Library cards vanished as soon as the pointer moved onto them; they now stay clickable.
+- The Library grid was cut off and hidden behind the "Bring your own wallpaper" strip at the default 1360×880 window; Monitors and Settings overflowed at 720 px height and 3+ monitors overlapped fixed cards. All three pages now compute their layout from the real window size and scroll with a draggable scrollbar.
+- `rustpaper --config <FILE>` was ignored by the window and in-process host; it is now plumbed through everywhere.
+- The HOST card in the sidebar now polls the daemon's liveness mutex once per second and shows a toast if the in-process host stops with an error, so it can no longer claim a host is active when there is none.
+- Config save failures are reported and the in-memory change is rolled back; `import` reports save failures instead of ignoring them; `pkg extract` refuses to overwrite existing files.
+- Shortcuts no longer fire while typing or while the import modal is open; the modal takes focus, closes on Esc or outside click and imports on Enter. Multi-file drop imports every dropped path. Toasts time out visually and stay above scrolled content.
+
+**Built-in web engine**
+
+- Non-inherited CSS properties leaked into every descendant (backgrounds, borders, sizes, opacity, transforms). Cascade order for `!important` vs inline styles, `border: 0`, `transform-origin`, `var()` cycles, `:nth-child()`, selector lists with commas, `line-height` percentages and `background` position/size were fixed.
+- `document.body`, `document.head` and `document.documentElement` were always `null`, and basic constructors (`Event`, `CustomEvent`, `HTMLElement`, `CanvasRenderingContext2D`, `Path2D`, …) were undefined. They exist now, with capture/bubble event dispatch, `stopPropagation`, `once`, hover transitions, `getComputedStyle`, layout-backed `offsetWidth`/`clientWidth` and working `on*` handlers.
+- Canvas: gradients were transformed twice, `getTransform()` returned identity, `putImageData`/`getImageData` broke on typed arrays (now base64), `arcTo` and `roundRect` were wrong, shadows were missing, `createPattern`/`Path2D`/`OffscreenCanvas` were missing, and same-value `canvas.width` resizes did not clear. Canvas, image and style work is bounded by pixel/memory budgets.
+- Text: adjacent inline runs no longer gain or lose spaces, `visibility: hidden`, `margin: 0 auto`, flex `align-items`/`flex-grow`/`flex-shrink`, inline-block decoration, transformed hit-testing, `z-index` ordering and background-image clipping were fixed; glyph caches are bounded.
+- Long-running pages no longer grow the DOM without bound: `textContent` updates reuse the existing text node instead of allocating a new one every frame, and the DOM node arena is capped at 262,144 nodes. A page that reaches the cap gets a script error or warning and keeps its existing children instead of exhausting memory. Detached nodes are still not freed; the cap is the bound.
+- Safety: script, image, stylesheet and entry-page paths reject symlinks that resolve outside the wallpaper folder; data-URI images work; malformed HTML/CSS cannot recurse or index out of bounds.
 
 ## Verification gaps
 

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use fe_core::PlaybackControl;
 
 mod presenter;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(unused_imports)]
 pub(crate) use presenter::cover_uv;
 #[cfg(windows)]
 mod windows_impl;

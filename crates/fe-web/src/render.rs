@@ -9,10 +9,12 @@
 use std::collections::HashMap;
 
 use tiny_skia::{
-    BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient,
+    BlendMode, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient,
     LineJoin, Mask, Paint, PathBuilder, Pattern, Pixmap, Point, RadialGradient, Rect, Shader,
     SpreadMode, Stroke, Transform,
 };
+#[cfg(test)]
+use tiny_skia::Color as SkColor;
 
 use crate::canvas::{Canvas, ImageAsset};
 use crate::css::{
@@ -101,7 +103,6 @@ struct BoxLayout {
     is_text: bool,
     border: Rect,
     content: Rect,
-    padding: [f32; 4],
     border_w: [f32; 4],
     text: Option<TextBox>,
     replaced: Option<ReplacedKind>,
@@ -217,19 +218,25 @@ fn rounded_rect_path(rect: Rect, radii: [f32; 4]) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-fn local_transform_for(style: &ComputedStyle, box_w: f32, box_h: f32, origin: (f32, f32)) -> Transform {
+fn local_transform_for(
+    style: &ComputedStyle,
+    box_w: f32,
+    box_h: f32,
+    origin: (f32, f32),
+    vp: (f32, f32),
+) -> Transform {
     let t = &style.transform;
     if t.ops.is_empty() {
         return Transform::identity();
     }
-    let vw = box_w.max(1.0);
-    let vh = box_h.max(1.0);
+    // Percentage translates resolve against the box; vw/vh units resolve
+    // against the viewport (not against the box, as they used to).
     let mut m = Transform::identity();
     for op in &t.ops {
         let op_m = match op {
             TransformOp::Translate(lx, ly) => {
-                let x = resolve(*lx, Some(box_w), style.font_size, vw, vh).unwrap_or(0.0);
-                let y = resolve(*ly, Some(box_h), style.font_size, vw, vh).unwrap_or(0.0);
+                let x = resolve(*lx, Some(box_w), style.font_size, vp.0, vp.1).unwrap_or(0.0);
+                let y = resolve(*ly, Some(box_h), style.font_size, vp.0, vp.1).unwrap_or(0.0);
                 Transform::from_translate(x, y)
             }
             TransformOp::Rotate(deg) => Transform::from_rotate(deg.to_radians()),
@@ -243,15 +250,35 @@ fn local_transform_for(style: &ComputedStyle, box_w: f32, box_h: f32, origin: (f
     around
 }
 
-fn transform_origin(style: &ComputedStyle, rect: Rect) -> (f32, f32) {
+/// Number of lines `text` needs when wrapped at word boundaries to `max_w`,
+/// using the same rules as `flush_inline`.
+fn wrapped_line_count(text: &str, spec: &TextSpec, max_w: f32) -> usize {
+    let max_w = max_w.max(1.0);
+    let space = fonts::measure(" ", spec);
+    let mut lines = 1usize;
+    let mut line_w = 0.0f32;
+    let mut any = false;
+    for word in text.split_whitespace() {
+        let w = fonts::measure(word, spec);
+        let sep = if any { space } else { 0.0 };
+        if any && line_w + sep + w > max_w + 0.5 {
+            lines += 1;
+            line_w = w;
+        } else {
+            line_w += sep + w;
+        }
+        any = true;
+    }
+    lines
+}
+
+fn transform_origin(style: &ComputedStyle, rect: Rect, vp: (f32, f32)) -> (f32, f32) {
     let (ox, oy) = &style.transform.origin;
-    let vw = rect.width().max(1.0);
-    let vh = rect.height().max(1.0);
     let x = ox
-        .and_then(|l| resolve(l, Some(rect.width()), style.font_size, vw, vh))
+        .and_then(|l| resolve(l, Some(rect.width()), style.font_size, vp.0, vp.1))
         .unwrap_or(rect.width() / 2.0);
     let y = oy
-        .and_then(|l| resolve(l, Some(rect.height()), style.font_size, vw, vh))
+        .and_then(|l| resolve(l, Some(rect.height()), style.font_size, vp.0, vp.1))
         .unwrap_or(rect.height() / 2.0);
     (rect.left() + x, rect.top() + y)
 }
@@ -262,11 +289,18 @@ struct LayoutEngine<'a, 'b> {
     vw: f32,
     vh: f32,
     propagated_body_bg: bool,
+    /// Current recursion depth of `layout_box`, capped to keep JS-built deep
+    /// trees from overflowing the stack.
+    depth: usize,
 }
 
 enum InlinePiece {
-    Word { text: String, style_node: NodeId, width: f32, ascent: f32, descent: f32, space: f32 },
-    InlineBox { node: NodeId, style_node: NodeId, width: f32, height: f32 },
+    Word { text: String, style_node: NodeId, width: f32, ascent: f32, descent: f32 },
+    /// Collapsible white space between two pieces. It is dropped at line
+    /// breaks and at the start/end of a line, and only becomes a real space
+    /// when it sits between two pieces on the same line.
+    Space { width: f32, style_node: NodeId },
+    InlineBox { node: NodeId, width: f32, height: f32 },
     ForcedBreak,
 }
 
@@ -278,6 +312,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             vw: ctx.viewport.0.max(1) as f32,
             vh: ctx.viewport.1.max(1) as f32,
             propagated_body_bg: false,
+            depth: 0,
         }
     }
 
@@ -314,16 +349,18 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         (w, h)
     }
 
-    /// Computes border-box size for a replaced element and the rendered content size.
+    /// Computes the border-box size for a replaced element, applying padding,
+    /// border, box-sizing and min/max constraints.
     fn replaced_size(&self, node: NodeId, style: &ComputedStyle, avail_w: f32, avail_h: Option<f32>) -> (f32, f32) {
         let (iw, ih) = match self.is_replaced(node) {
             Some(ReplacedKind::Canvas) => self.canvas_intrinsic(node),
             _ => self.image_intrinsic(node),
         };
-        let w_spec = style.width.and_then(|l| resolve(l, Some(avail_w), style.font_size, self.vw, self.vh)).filter(|v| *v >= 0.0);
+        let fs = style.font_size;
+        let w_spec = style.width.and_then(|l| resolve(l, Some(avail_w), fs, self.vw, self.vh)).filter(|v| *v >= 0.0);
         let h_spec = style
             .height
-            .and_then(|l| resolve(l, avail_h, style.font_size, self.vw, self.vh))
+            .and_then(|l| resolve(l, avail_h, fs, self.vw, self.vh))
             .filter(|v| *v >= 0.0);
         let (mut w, mut h) = match (w_spec, h_spec) {
             (Some(w), Some(h)) => (w, h),
@@ -331,18 +368,42 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             (None, Some(h)) => (if ih > 0.0 { h * iw / ih } else { iw }, h),
             (None, None) => (iw, ih),
         };
-        if style.box_sizing == crate::css::BoxSizing::BorderBox {
-            // Width/height already include padding and border.
-            w = w.max(0.0);
-            h = h.max(0.0);
-        } else {
-            let fs = style.font_size;
+        let border_box = style.box_sizing == crate::css::BoxSizing::BorderBox;
+        let extra_w = {
             let pl = resolve(style.padding[3], Some(avail_w), fs, self.vw, self.vh).unwrap_or(0.0);
             let pr = resolve(style.padding[1], Some(avail_w), fs, self.vw, self.vh).unwrap_or(0.0);
+            let bl = if style.border_visible[3] { style.border_width[3] } else { 0.0 };
+            let br = if style.border_visible[1] { style.border_width[1] } else { 0.0 };
+            pl + pr + bl + br
+        };
+        let extra_h = {
             let pt = resolve(style.padding[0], avail_h, fs, self.vw, self.vh).unwrap_or(0.0);
             let pb = resolve(style.padding[2], avail_h, fs, self.vw, self.vh).unwrap_or(0.0);
-            w += pl + pr;
-            h += pt + pb;
+            let bt = if style.border_visible[0] { style.border_width[0] } else { 0.0 };
+            let bb = if style.border_visible[2] { style.border_width[2] } else { 0.0 };
+            pt + pb + bt + bb
+        };
+        if !border_box {
+            w += extra_w;
+            h += extra_h;
+        }
+        w = w.max(0.0);
+        h = h.max(0.0);
+        // min/max constraints (content-box limits gain padding + border).
+        let limit = |l: Length, base: Option<f32>, extra: f32| -> Option<f32> {
+            resolve(l, base, fs, self.vw, self.vh).map(|v| if border_box { v } else { v + extra })
+        };
+        if let Some(mw) = style.max_width.and_then(|l| limit(l, Some(avail_w), extra_w)) {
+            w = w.min(mw.max(0.0));
+        }
+        if let Some(mw) = style.min_width.and_then(|l| limit(l, Some(avail_w), extra_w)) {
+            w = w.max(mw.max(0.0));
+        }
+        if let Some(mh) = style.max_height.and_then(|l| limit(l, avail_h, extra_h)) {
+            h = h.min(mh.max(0.0));
+        }
+        if let Some(mh) = style.min_height.and_then(|l| limit(l, avail_h, extra_h)) {
+            h = h.max(mh.max(0.0));
         }
         (w, h)
     }
@@ -380,7 +441,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             is_text: false,
             border: viewport,
             content: viewport,
-            padding: [0.0; 4],
             border_w: [0.0; 4],
             text: None,
             replaced: None,
@@ -428,6 +488,16 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
 
     /// Lays out an element (or replaced element) under `parent_idx`.
     fn layout_box(&mut self, node: NodeId, bc: &BoxConstraints, parent_idx: usize, style_override: Option<&ComputedStyle>) -> usize {
+        if self.depth >= 256 {
+            return usize::MAX;
+        }
+        self.depth += 1;
+        let result = self.layout_box_inner(node, bc, parent_idx, style_override);
+        self.depth -= 1;
+        result
+    }
+
+    fn layout_box_inner(&mut self, node: NodeId, bc: &BoxConstraints, parent_idx: usize, style_override: Option<&ComputedStyle>) -> usize {
         let style_owned = match style_override {
             Some(s) => s.clone(),
             None => self.style(node).clone(),
@@ -444,7 +514,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         let vw = self.vw;
         let vh = self.vh;
         let cb = bc.cb;
-        let margin = match bc.margin {
+        let mut margin = match bc.margin {
             Some(m) => m,
             None => [
                 resolve(style.margin[0], Some(cb.width()), fs, vw, vh).unwrap_or(0.0),
@@ -491,6 +561,25 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         }
         let content_w = (border_w_total - hpad).max(0.0);
 
+        // `margin-left/right: auto` centers a block with a definite width in
+        // its containing block (`margin: 0 auto` is very common).
+        if bc.pos.is_none() && bc.margin.is_none() && specified_w.is_some() {
+            let auto_l = style.margin[3].is_auto();
+            let auto_r = style.margin[1].is_auto();
+            if auto_l || auto_r {
+                let remaining = (cb.width() - margin[1] - margin[3] - border_w_total).max(0.0);
+                match (auto_l, auto_r) {
+                    (true, true) => {
+                        margin[3] = remaining / 2.0;
+                        margin[1] = remaining / 2.0;
+                    }
+                    (true, false) => margin[3] = remaining,
+                    (false, true) => margin[1] = remaining,
+                    _ => {}
+                }
+            }
+        }
+
         let (border_x, border_y) = match bc.pos {
             Some((x, y)) => (x, y),
             None => (cb.left() + margin[3], cb.top() + margin[0]),
@@ -523,7 +612,9 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         let parent_clip = parent.abs_clip;
         let parent_opacity = parent.abs_opacity;
         let parent_pos = parent.pos_ancestor;
-        let local = local_transform_for(style, border_w_total, border_h.max(1.0), (border_x + border_w_total / 2.0, border_y + border_h.max(1.0) / 2.0));
+        let initial_rect = clamp_rect(border_x, border_y, border_w_total, border_h.max(1.0));
+        let origin = transform_origin(style, initial_rect, (self.vw, self.vh));
+        let local = local_transform_for(style, border_w_total, border_h.max(1.0), origin, (self.vw, self.vh));
         let abs_transform = parent_transform.pre_concat(local);
         let abs_opacity = parent_opacity * style.opacity.clamp(0.0, 1.0);
         let idx = self.push_box(BoxLayout {
@@ -532,7 +623,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             is_text: false,
             border: border_rect,
             content: content_rect,
-            padding,
             border_w,
             text: None,
             replaced: None,
@@ -542,7 +632,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             abs_clip: parent_clip,
             abs_opacity,
             pos_ancestor: if style.position != Position::Static { Some(self.boxes.len()) } else { parent_pos },
-            transform_origin: (border_x + border_w_total / 2.0, border_y + border_h.max(1.0) / 2.0),
+            transform_origin: origin,
         });
         // `push_box` appends at the index captured before the push, which is
         // also where a positioned box becomes its own containing block.
@@ -553,9 +643,8 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         let content_height = self.layout_children(idx, &dom_children, content_rect, if auto_height { None } else { Some(content_h) });
 
         let mut final_border_h = border_h;
-        let mut final_content_h = content_h;
         if auto_height {
-            final_content_h = content_height;
+            let mut final_content_h = content_height;
             final_border_h = content_height + vpad;
             if let Some(mh) = style.max_height.and_then(|l| resolve(l, bc.cb_h, fs, vw, vh)) {
                 let limit = if style.box_sizing == crate::css::BoxSizing::BorderBox { mh } else { mh + vpad };
@@ -569,6 +658,29 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             }
             self.boxes[idx].content = clamp_rect(content_x, content_y, content_w, final_content_h);
             self.boxes[idx].border = clamp_rect(border_x, border_y, border_w_total, final_border_h);
+        }
+
+        // A transform origin given in percentages depends on the final height,
+        // which is only known now for auto-height boxes. Re-derive the local
+        // transform around the final origin and correct this box and its
+        // descendants when the origin moved.
+        if auto_height && !style.transform.ops.is_empty() {
+            let final_rect = clamp_rect(border_x, border_y, border_w_total, final_border_h.max(1.0));
+            let final_origin = transform_origin(style, final_rect, (self.vw, self.vh));
+            if final_origin != origin {
+                let final_local = local_transform_for(
+                    style,
+                    border_w_total,
+                    final_border_h.max(1.0),
+                    final_origin,
+                    (self.vw, self.vh),
+                );
+                if let Some(inverse) = local.invert() {
+                    let delta = final_local.pre_concat(inverse);
+                    self.apply_transform(idx, delta);
+                    self.boxes[idx].transform_origin = final_origin;
+                }
+            }
         }
 
         // Relative positioning offsets the finished box and its children.
@@ -593,6 +705,16 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             self.apply_clip(idx, Some(clip));
         }
         idx
+    }
+
+    /// Pre-concatenates `delta` into the transform of `idx` and its subtree.
+    fn apply_transform(&mut self, idx: usize, delta: Transform) {
+        let mut stack = vec![idx];
+        while let Some(cur) = stack.pop() {
+            let b = &mut self.boxes[cur];
+            b.abs_transform = delta.pre_concat(b.abs_transform);
+            stack.extend(b.children.iter().copied());
+        }
     }
 
     fn relative_offset(&self, style: &ComputedStyle, cb: Rect, cb_h: Option<f32>) -> (f32, f32) {
@@ -693,13 +815,42 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             h = fh;
         }
         // min/max constraints
+        let extra_w = padding[1] + padding[3] + border_w[1] + border_w[3];
+        let extra_h = padding[0] + padding[2] + border_w[0] + border_w[2];
+        let border_box = style.box_sizing == crate::css::BoxSizing::BorderBox;
         if let Some(mw) = style.max_width.and_then(|l| resolve(l, Some(cb.width()), fs, vw, vh)) {
-            let lim = if style.box_sizing == crate::css::BoxSizing::BorderBox { mw } else { mw + padding[1] + padding[3] + border_w[1] + border_w[3] };
+            let lim = if border_box { mw } else { mw + extra_w };
             w = w.min(lim.max(0.0));
         }
+        if let Some(mw) = style.min_width.and_then(|l| resolve(l, Some(cb.width()), fs, vw, vh)) {
+            let lim = if border_box { mw } else { mw + extra_w };
+            w = w.max(lim.max(0.0));
+        }
         if let Some(mh) = style.max_height.and_then(|l| resolve(l, bc.cb_h, fs, vw, vh)) {
-            let lim = if style.box_sizing == crate::css::BoxSizing::BorderBox { mh } else { mh + padding[0] + padding[2] + border_w[0] + border_w[2] };
+            let lim = if border_box { mh } else { mh + extra_h };
             h = h.min(lim.max(0.0));
+        }
+        if let Some(mh) = style.min_height.and_then(|l| resolve(l, bc.cb_h, fs, vw, vh)) {
+            let lim = if border_box { mh } else { mh + extra_h };
+            h = h.max(lim.max(0.0));
+        }
+        // Auto horizontal margins center a sized replaced element.
+        let mut margin = margin;
+        if bc.pos.is_none() && bc.margin.is_none() && bc.width.is_none() && style.width.is_some() {
+            let auto_l = style.margin[3].is_auto();
+            let auto_r = style.margin[1].is_auto();
+            if auto_l || auto_r {
+                let remaining = (cb.width() - margin[1] - margin[3] - w).max(0.0);
+                match (auto_l, auto_r) {
+                    (true, true) => {
+                        margin[3] = remaining / 2.0;
+                        margin[1] = remaining / 2.0;
+                    }
+                    (true, false) => margin[3] = remaining,
+                    (false, true) => margin[1] = remaining,
+                    _ => {}
+                }
+            }
         }
         let (border_x, border_y) = match bc.pos {
             Some((x, y)) => (x, y),
@@ -716,8 +867,8 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         let parent_clip = parent.abs_clip;
         let parent_opacity = parent.abs_opacity;
         let parent_pos = parent.pos_ancestor;
-        let origin_point = (border_x + w / 2.0, border_y + h / 2.0);
-        let local = local_transform_for(style, w, h.max(1.0), origin_point);
+        let origin_point = transform_origin(style, border_rect, (self.vw, self.vh));
+        let local = local_transform_for(style, w, h.max(1.0), origin_point, (self.vw, self.vh));
         let abs_transform = parent_transform.pre_concat(local);
         let abs_opacity = parent_opacity * style.opacity.clamp(0.0, 1.0);
         let idx = self.push_box(BoxLayout {
@@ -726,7 +877,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             is_text: false,
             border: border_rect,
             content: content_rect,
-            padding,
             border_w,
             text: None,
             replaced: Some(kind),
@@ -809,6 +959,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         if style.white_space == WhiteSpace::Pre {
             let mut lines = transformed.split('\n').peekable();
             while let Some(line) = lines.next() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
                 if !line.is_empty() {
                     out.push(InlinePiece::Word {
                         text: line.to_string(),
@@ -816,7 +967,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                         width: fonts::measure(line, &spec),
                         ascent,
                         descent,
-                        space,
                     });
                 }
                 if lines.peek().is_some() {
@@ -826,31 +976,32 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             return;
         }
         let mut current = String::new();
-        let mut current_width = 0.0f32;
-        let mut flush = |current: &mut String, current_width: &mut f32, out: &mut Vec<InlinePiece>| {
+        let flush = |current: &mut String, out: &mut Vec<InlinePiece>| {
             if !current.is_empty() {
-                out.push(InlinePiece::Word {
-                    text: std::mem::take(current),
-                    style_node,
-                    width: *current_width,
-                    ascent,
-                    descent,
-                    space,
-                });
-                *current_width = 0.0;
+                let word = std::mem::take(current);
+                let width = fonts::measure(&word, &spec);
+                out.push(InlinePiece::Word { text: word, style_node, width, ascent, descent });
             }
         };
         for ch in transformed.chars() {
             if ch.is_whitespace() {
                 // Collapsible white space: newlines, tabs and spaces only
-                // separate words; they never force a line break.
-                flush(&mut current, &mut current_width, out);
+                // separate words; they never force a line break. The space
+                // becomes an explicit piece so that adjacent inline elements
+                // without whitespace between them (`<b>A</b><i>B</i>`) are not
+                // separated by a space.
+                flush(&mut current, out);
+                if matches!(
+                    out.last(),
+                    Some(InlinePiece::Word { .. }) | Some(InlinePiece::InlineBox { .. })
+                ) {
+                    out.push(InlinePiece::Space { width: space, style_node });
+                }
             } else {
                 current.push(ch);
-                current_width += fonts::measure(&ch.to_string(), &spec) + style.letter_spacing;
             }
         }
-        flush(&mut current, &mut current_width, out);
+        flush(&mut current, out);
     }
 
     fn collect_inline_element(&mut self, node: NodeId, avail_w: f32, cb_h: Option<f32>, out: &mut Vec<InlinePiece>) {
@@ -860,11 +1011,25 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         }
         if let Some(kind) = self.is_replaced(node) {
             let (w, h) = self.replaced_size(node, &style, avail_w, cb_h);
-            out.push(InlinePiece::InlineBox { node, style_node: node, width: w, height: h });
+            out.push(InlinePiece::InlineBox { node, width: w, height: h });
             let _ = kind;
             return;
         }
-        if style.display == Display::InlineBlock {
+        // Inline elements that carry their own box decoration (background,
+        // border, padding) are laid out as inline-block boxes so the
+        // decoration is painted instead of being silently dropped. Plain inline
+        // elements (`<b>`, `<span>` with only text styles) stay inline runs.
+        let fs = style.font_size;
+        let has_padding = (0..4).any(|i| {
+            resolve(style.padding[i], Some(avail_w), fs, self.vw, self.vh).unwrap_or(0.0) > 0.01
+        });
+        let has_border = style.border_visible.iter().any(|v| *v);
+        let decorated = style.display == Display::InlineBlock
+            || has_padding
+            || has_border
+            || style.background_color.is_visible()
+            || style.background_image.is_some();
+        if decorated {
             let bc = BoxConstraints {
                 cb: clamp_rect(0.0, 0.0, avail_w, 0.0),
                 cb_h,
@@ -875,7 +1040,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             };
             // Estimate the shrink-to-fit size without committing a box.
             let (w, h) = self.estimate_inline_block(node, &style, &bc, avail_w);
-            out.push(InlinePiece::InlineBox { node, style_node: node, width: w, height: h });
+            out.push(InlinePiece::InlineBox { node, width: w, height: h });
             return;
         }
         if matches!(style.position, Position::Absolute | Position::Fixed) {
@@ -922,8 +1087,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         let inner_w = (w - hpad).max(0.0);
         let natural_line = line_height_px(style);
         let lines = if inner_w > 0.0 && intrinsic_w > hpad {
-            let text_w = intrinsic_w - hpad;
-            ((text_w / inner_w).ceil() as f32).max(1.0)
+            wrapped_line_count(&collapsed, &spec, inner_w) as f32
         } else {
             1.0
         };
@@ -951,39 +1115,46 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         }
         let wrap = container_style.white_space == WhiteSpace::Normal;
         let max_w = content.width().max(1.0);
-        // Break pieces into lines.
+        // Break pieces into lines. A Space piece becomes a real separator only
+        // when the next piece stays on the same line.
+        let space_width = |idx: usize| -> f32 {
+            match &pieces[idx] {
+                InlinePiece::Space { width, .. } => *width,
+                _ => 0.0,
+            }
+        };
         let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
         let mut line_w = 0.0f32;
-        let mut prev_was_word = false;
+        let mut pending_space: Option<usize> = None;
         for (i, piece) in pieces.iter().enumerate() {
             match piece {
                 InlinePiece::ForcedBreak => {
+                    pending_space = None;
                     if !lines.last().map(|l| l.is_empty()).unwrap_or(true) {
                         lines.push(Vec::new());
                         line_w = 0.0;
-                        prev_was_word = false;
                     }
                 }
-                InlinePiece::Word { width, space, .. } => {
-                    let sep = if prev_was_word { *space } else { 0.0 };
-                    if wrap && !lines.last().unwrap().is_empty() && line_w + sep + *width > max_w + 0.5 {
-                        lines.push(Vec::new());
-                        line_w = 0.0;
-                        prev_was_word = false;
+                InlinePiece::Space { .. } => {
+                    if !lines.last().map(|l| l.is_empty()).unwrap_or(true) {
+                        pending_space = Some(i);
                     }
-                    let sep = if prev_was_word { *space } else { 0.0 };
-                    lines.last_mut().unwrap().push(i);
-                    line_w += sep + *width;
-                    prev_was_word = true;
                 }
-                InlinePiece::InlineBox { width, .. } => {
-                    if wrap && !lines.last().unwrap().is_empty() && line_w + *width > max_w + 0.5 {
+                InlinePiece::Word { width, .. } | InlinePiece::InlineBox { width, .. } => {
+                    let sep = pending_space.map(space_width).unwrap_or(0.0);
+                    if wrap
+                        && !lines.last().map(|l| l.is_empty()).unwrap_or(true)
+                        && line_w + sep + *width > max_w + 0.5
+                    {
                         lines.push(Vec::new());
                         line_w = 0.0;
+                        pending_space = None;
+                    } else if let Some(si) = pending_space.take() {
+                        lines.last_mut().unwrap().push(si);
+                        line_w += sep;
                     }
                     lines.last_mut().unwrap().push(i);
                     line_w += *width;
-                    prev_was_word = false;
                 }
             }
         }
@@ -996,21 +1167,18 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             }
             let mut total_w = 0.0f32;
             let mut natural_h = 0.0f32;
-            let mut prev_was_word = false;
             for &pi in &line {
                 match &pieces[pi] {
-                    InlinePiece::Word { width, ascent, descent, space, .. } => {
-                        if prev_was_word {
-                            total_w += *space;
-                        }
+                    InlinePiece::Word { width, ascent, descent, .. } => {
                         total_w += *width;
                         natural_h = natural_h.max(ascent + descent);
-                        prev_was_word = true;
+                    }
+                    InlinePiece::Space { width, .. } => {
+                        total_w += *width;
                     }
                     InlinePiece::InlineBox { width, height, .. } => {
                         total_w += *width;
                         natural_h = natural_h.max(*height);
-                        prev_was_word = false;
                     }
                     InlinePiece::ForcedBreak => {}
                 }
@@ -1032,37 +1200,39 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             let mut text = String::new();
             let mut runs: Vec<TextRun> = Vec::new();
             let mut current_run: Option<usize> = None;
-            let mut prev_was_word = false;
             for &pi in &line {
                 match &pieces[pi] {
-                    InlinePiece::Word { text: word, style_node, width, space, .. } => {
+                    InlinePiece::Space { width, style_node } => {
+                        // Merge the space into the current run when the style is
+                        // continuous; otherwise advance the pen by the space.
+                        match current_run {
+                            Some(ri) if runs[ri].style_node == *style_node => {
+                                text.push(' ');
+                                runs[ri].len += 1;
+                            }
+                            _ => x += *width,
+                        }
+                    }
+                    InlinePiece::Word { text: word, style_node, width, .. } => {
                         let style = self.style(*style_node);
                         let spec = text_spec(style);
                         let (ascent, descent, _) = fonts::line_metrics(&spec);
                         let baseline = line_top + (line_h - (ascent + descent)) / 2.0 + ascent;
-                        let mut start_new = true;
-                        if prev_was_word {
-                            match current_run {
-                                Some(ri) if runs[ri].style_node == *style_node => {
-                                    // Same style: add the word separator to the run.
-                                    text.push(' ');
-                                    runs[ri].len += 1;
-                                    start_new = false;
-                                }
-                                _ => x += *space,
+                        let join = current_run
+                            .map(|ri| runs[ri].style_node == *style_node)
+                            .unwrap_or(false);
+                        if join {
+                            if let Some(ri) = current_run {
+                                text.push_str(word);
+                                runs[ri].len += word.len();
                             }
-                        }
-                        if start_new {
+                        } else {
                             let start = text.len();
                             text.push_str(word);
                             runs.push(TextRun { start, len: word.len(), x, baseline, style_node: *style_node });
                             current_run = Some(runs.len() - 1);
-                        } else if let Some(ri) = current_run {
-                            text.push_str(word);
-                            runs[ri].len += word.len();
                         }
                         x += *width;
-                        prev_was_word = true;
                     }
                     InlinePiece::InlineBox { node, width, height, .. } => {
                         let y = line_top + (line_h - height).max(0.0);
@@ -1079,7 +1249,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                             self.boxes[parent_idx].children.push(child_idx);
                         }
                         x += *width;
-                        prev_was_word = false;
                         current_run = None;
                     }
                     InlinePiece::ForcedBreak => {}
@@ -1098,7 +1267,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                     is_text: true,
                     border: clamp_rect(0.0, 0.0, 0.0, 0.0),
                     content: clamp_rect(0.0, 0.0, 0.0, 0.0),
-                    padding: [0.0; 4],
                     border_w: [0.0; 4],
                     text: Some(TextBox { text, runs }),
                     replaced: None,
@@ -1208,19 +1376,30 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             base.push(base_size.max(0.0));
             grow.push(st.flex_grow.max(0.0));
         }
+        let shrink: Vec<f32> = items.iter().map(|(_, st)| st.flex_shrink.max(0.0)).collect();
         let used: f32 = base.iter().sum::<f32>() + total_gap;
-        let free = if is_row { main_size - used } else { 0.0 };
-        if is_row && free > 0.0 {
+        // Rows always have a definite main size (the content width). Columns
+        // only have one when the container has a definite height.
+        let free = if is_row || cb_h.is_some() { main_size - used } else { 0.0 };
+        if free > 0.0 {
             let total_grow: f32 = grow.iter().sum();
             if total_grow > 0.0 {
                 for i in 0..n {
                     base[i] += free * (grow[i] / total_grow);
                 }
             }
+        } else if free < 0.0 {
+            // Shrink proportionally to flex-shrink * base size.
+            let weighted: f32 = (0..n).map(|i| shrink[i] * base[i]).sum();
+            if weighted > 0.0 {
+                for i in 0..n {
+                    base[i] = (base[i] + free * (shrink[i] * base[i]) / weighted).max(0.0);
+                }
+            }
         }
         // Compute cross size for non-stretch items and container height.
         let mut cross_heights: Vec<Option<f32>> = Vec::with_capacity(n);
-        for (node, st) in &items {
+        for (_node, st) in &items {
             let spec = if is_row {
                 st.height.and_then(|l| resolve(l, cb_h, st.font_size, self.vw, self.vh))
             } else {
@@ -1247,6 +1426,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         // Determine the flex line's cross size.
         let cross_size = if is_row {
             let max_item = cross_heights.iter().enumerate().map(|(i, h)| match h {
+                // (cross height for a row item)
                 Some(v) => *v,
                 None => {
                     let st = &items[i].1;
@@ -1266,7 +1446,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         let total_main = base.iter().sum::<f32>() + total_gap;
         let inner_main = if is_row { content.width() } else { cb_h.unwrap_or(total_main) };
         let leftover = (inner_main - total_main).max(0.0);
-        let (mut start, extra_gap) = match style.justify {
+        let (start, extra_gap) = match style.justify {
             Justify::Start => (0.0, 0.0),
             Justify::Center => (leftover / 2.0, 0.0),
             Justify::End => (leftover, 0.0),
@@ -1311,16 +1491,37 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                 };
                 (content.left() + cursor, y, main, item_h.unwrap_or(0.0))
             } else {
-                let x = content.left();
-                let item_w = match st.width.and_then(|l| resolve(l, Some(content.width()), st.font_size, self.vw, self.vh)) {
+                // Column: align each item on the cross (horizontal) axis.
+                let align = st.align_self_or(style.align_items);
+                let p = |i: usize| resolve(st.padding[i], Some(content.width()), st.font_size, self.vw, self.vh).unwrap_or(0.0);
+                let b = |i: usize| if st.border_visible[i] { st.border_width[i] } else { 0.0 };
+                let hpad = p(1) + p(3) + b(1) + b(3);
+                let explicit = st.width.and_then(|l| resolve(l, Some(content.width()), st.font_size, self.vw, self.vh));
+                let item_w = match explicit {
                     Some(w) => {
                         if st.box_sizing == crate::css::BoxSizing::BorderBox {
-                            w
+                            w.max(0.0)
                         } else {
-                            w
+                            (w + hpad).max(0.0)
                         }
                     }
-                    None => content.width(),
+                    None if align == AlignItems::Stretch => content.width(),
+                    None => {
+                        // Shrink-to-fit for non-stretching column items.
+                        let natural = if self.is_replaced(*node).is_some() {
+                            self.replaced_size(*node, st, content.width(), cb_h).0
+                        } else {
+                            let text = self.ctx.dom.text_content(*node);
+                            let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                            fonts::measure(&collapsed, &text_spec(st)) + hpad
+                        };
+                        natural.clamp(hpad, content.width().max(hpad))
+                    }
+                };
+                let x = match align {
+                    AlignItems::Center => content.left() + ((content.width() - item_w) / 2.0).max(0.0),
+                    AlignItems::End => content.left() + (content.width() - item_w).max(0.0),
+                    _ => content.left(),
                 };
                 (x, content.top() + cursor, item_w, main)
             };
@@ -1328,8 +1529,8 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                 cb: clamp_rect(content.left(), content.top(), content.width(), 0.0),
                 cb_h,
                 pos: Some((x, y)),
-                width: if is_row || cross.is_some() { Some(w) } else { None },
-                height: if !is_row || cross.is_some() { Some(h) } else if is_row { cross } else { None },
+                width: Some(w),
+                height: if !is_row || cross.is_some() { Some(h) } else { cross },
                 margin: Some([0.0; 4]),
             };
             let idx = match &self.ctx.dom.nodes[*node].kind {
@@ -1524,8 +1725,7 @@ fn intersect_opt(a: Option<Rect>, b: Rect) -> Option<Rect> {
 
 /// Renders the current DOM to a new RGBA pixmap (premultiplied).
 pub fn render_page(ctx: &RenderCtx<'_>) -> Pixmap {
-    let vw = ctx.viewport.0.max(1);
-    let vh = ctx.viewport.1.max(1);
+    let (vw, vh) = viewport_size(ctx);
     let mut pixmap = Pixmap::new(vw, vh).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
     // Page background: html, then body, then white (browser default).
     let html_style = ctx.style(ctx.dom.html);
@@ -1546,11 +1746,54 @@ pub fn render_page(ctx: &RenderCtx<'_>) -> Pixmap {
         return pixmap;
     }
     let propagated_body = engine.propagated_body_bg;
-    paint_box(&mut pixmap, ctx, &boxes, 0, 0, propagated_body);
+    let mut masks = HashMap::new();
+    paint_box(&mut pixmap, ctx, &boxes, 0, 0, propagated_body, &mut masks);
     pixmap
 }
 
-/// Returns the laid-out border boxes of DOM nodes in paint order.
+/// Viewport size clamped to a sane maximum so a bogus viewport cannot force
+/// gigabyte allocations or overflow the clip mask arithmetic.
+fn viewport_size(ctx: &RenderCtx<'_>) -> (u32, u32) {
+    const MAX_DIM: u32 = 8192;
+    (ctx.viewport.0.clamp(1, MAX_DIM), ctx.viewport.1.clamp(1, MAX_DIM))
+}
+
+/// Bounding box of a laid-out box after applying its accumulated transform.
+fn box_bounds(b: &BoxLayout) -> (f32, f32, f32, f32) {
+    let r = b.border;
+    if b.abs_transform.is_identity() {
+        return (r.left(), r.top(), r.width(), r.height());
+    }
+    let pts = [
+        (r.left(), r.top()),
+        (r.right(), r.top()),
+        (r.right(), r.bottom()),
+        (r.left(), r.bottom()),
+    ];
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for (px, py) in pts {
+        let mut p = Point::from_xy(px, py);
+        b.abs_transform.map_point(&mut p);
+        if p.x.is_finite() && p.y.is_finite() {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+    }
+    if x0.is_finite() && y0.is_finite() && x1 >= x0 && y1 >= y0 {
+        (x0, y0, x1 - x0, y1 - y0)
+    } else {
+        (r.left(), r.top(), r.width(), r.height())
+    }
+}
+
+/// Returns the laid-out border boxes of DOM nodes in paint order, with CSS
+/// transforms applied (so `translate(-50%, -50%)` is reflected in
+/// `getBoundingClientRect` and hit testing).
 pub fn layout_rects(ctx: &RenderCtx<'_>) -> Vec<(NodeId, (f32, f32, f32, f32))> {
     let mut engine = LayoutEngine::new(ctx);
     let boxes = engine.layout();
@@ -1563,12 +1806,13 @@ pub fn layout_rects(ctx: &RenderCtx<'_>) -> Vec<(NodeId, (f32, f32, f32, f32))> 
         if r.width() <= 0.0 && r.height() <= 0.0 {
             continue;
         }
-        out.push((b.node, (r.left(), r.top(), r.width(), r.height())));
+        out.push((b.node, box_bounds(b)));
     }
     out
 }
 
 /// Returns the topmost element node at a viewport point.
+#[cfg(test)]
 pub fn hit_test(ctx: &RenderCtx<'_>, x: f32, y: f32) -> Option<NodeId> {
     let rects = layout_rects(ctx);
     for (node, (rx, ry, rw, rh)) in rects.iter().rev() {
@@ -1582,6 +1826,7 @@ pub fn hit_test(ctx: &RenderCtx<'_>, x: f32, y: f32) -> Option<NodeId> {
 }
 
 /// Returns the bounding rectangle of all boxes generated by one DOM node.
+#[cfg(test)]
 pub fn node_rect(ctx: &RenderCtx<'_>, node: NodeId) -> Option<(f32, f32, f32, f32)> {
     let mut engine = LayoutEngine::new(ctx);
     let boxes = engine.layout();
@@ -1590,8 +1835,8 @@ pub fn node_rect(ctx: &RenderCtx<'_>, node: NodeId) -> Option<(f32, f32, f32, f3
         if b.node != node || b.is_text {
             continue;
         }
-        let r = b.border;
-        let (x0, y0, x1, y1) = (r.left(), r.top(), r.right(), r.bottom());
+        let (x, y, w, h) = box_bounds(b);
+        let (x0, y0, x1, y1) = (x, y, x + w, y + h);
         bounds = Some(match bounds {
             Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
             None => (x0, y0, x1, y1),
@@ -1600,33 +1845,37 @@ pub fn node_rect(ctx: &RenderCtx<'_>, node: NodeId) -> Option<(f32, f32, f32, f3
     bounds.map(|(x0, y0, x1, y1)| (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)))
 }
 
-/// True when a clip rectangle covers no pixels of the viewport.
-fn clip_is_empty(ctx: &RenderCtx<'_>, clip: Rect) -> bool {
-    let vw = ctx.viewport.0.max(1);
-    let vh = ctx.viewport.1.max(1);
+/// Pixel bounds of a clip rectangle inside the viewport.
+fn clip_pixel_bounds(ctx: &RenderCtx<'_>, clip: Rect) -> (u32, u32, u32, u32) {
+    let (vw, vh) = viewport_size(ctx);
+    // `as u32` saturates on overflow and maps NaN to 0, so extreme clip
+    // rectangles stay safe.
     let x0 = clip.left().floor().max(0.0) as u32;
     let y0 = clip.top().floor().max(0.0) as u32;
     let x1 = (clip.right().ceil().max(0.0) as u32).min(vw);
     let y1 = (clip.bottom().ceil().max(0.0) as u32).min(vh);
+    (x0.min(vw), y0.min(vh), x1, y1)
+}
+
+/// True when a clip rectangle covers no pixels of the viewport.
+fn clip_is_empty(ctx: &RenderCtx<'_>, clip: Rect) -> bool {
+    let (x0, y0, x1, y1) = clip_pixel_bounds(ctx, clip);
     x0 >= x1 || y0 >= y1
 }
 
 fn clip_mask(ctx: &RenderCtx<'_>, clip: Rect) -> Option<Mask> {
-    let vw = ctx.viewport.0.max(1);
-    let vh = ctx.viewport.1.max(1);
-    let x0 = clip.left().floor().max(0.0) as u32;
-    let y0 = clip.top().floor().max(0.0) as u32;
-    let x1 = (clip.right().ceil().max(0.0) as u32).min(vw);
-    let y1 = (clip.bottom().ceil().max(0.0) as u32).min(vh);
+    let (vw, vh) = viewport_size(ctx);
+    let (x0, y0, x1, y1) = clip_pixel_bounds(ctx, clip);
     if x0 >= x1 || y0 >= y1 {
         return Mask::new(1, 1);
     }
     if x0 == 0 && y0 == 0 && x1 == vw && y1 == vh {
         return None;
     }
-    let mut data = vec![0u8; (vw * vh) as usize];
+    let total = (vw as usize).saturating_mul(vh as usize);
+    let mut data = vec![0u8; total];
     for y in y0..y1 {
-        let row = (y * vw) as usize;
+        let row = (y as usize) * (vw as usize);
         for x in x0..x1 {
             data[row + x as usize] = 255;
         }
@@ -1769,6 +2018,17 @@ fn paint_background_image(
                     (clamp_rect(ox, oy, iw, ih), Transform::from_row(1.0, 0.0, 0.0, 1.0, ox, oy))
                 }
             };
+            // Never paint the background image outside the element's box: the
+            // Auto/Contain/Explicit branches used to draw an oversized image
+            // over adjacent elements.
+            let Some(fill_area) = Rect::from_ltrb(
+                fill_area.left().max(rect.left()),
+                fill_area.top().max(rect.top()),
+                fill_area.right().min(rect.right()),
+                fill_area.bottom().min(rect.bottom()),
+            ) else {
+                return;
+            };
             let pattern = Pattern::new(
                 asset.pixmap.as_ref(),
                 SpreadMode::Pad,
@@ -1893,20 +2153,63 @@ fn paint_replaced(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, box_layout: &BoxLayo
     pixmap.fill_rect(scaled_rect, &paint, box_layout.abs_transform, mask);
 }
 
-fn paint_box(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, boxes: &[BoxLayout], idx: usize, depth: usize, propagated_body: bool) {
+/// Product of the CSS `opacity` values from `run_node` up to (excluding)
+/// `stop_node`. Used so inline runs inside a box get their own opacity without
+/// multiplying the box's already-accumulated opacity a second time.
+fn inline_opacity(ctx: &RenderCtx<'_>, run_node: NodeId, stop_node: NodeId) -> f32 {
+    if run_node == stop_node {
+        return 1.0;
+    }
+    let mut op = 1.0f32;
+    let mut cur = Some(run_node);
+    let mut guard = 0usize;
+    while let Some(n) = cur {
+        if n == stop_node {
+            return op;
+        }
+        op *= ctx.style(n).opacity.clamp(0.0, 1.0);
+        cur = ctx.dom.nodes.get(n).and_then(|x| x.parent);
+        guard += 1;
+        if guard > 512 {
+            break;
+        }
+    }
+    op
+}
+
+type MaskCache = HashMap<(u32, u32, u32, u32), Option<std::rc::Rc<Mask>>>;
+
+/// Cached clip mask lookup: many boxes share the same clip rectangle (for
+/// example every clipped descendant of an `overflow: hidden` container).
+fn cached_mask(ctx: &RenderCtx<'_>, clip: Rect, cache: &mut MaskCache) -> Option<std::rc::Rc<Mask>> {
+    let key = clip_pixel_bounds(ctx, clip);
+    cache
+        .entry(key)
+        .or_insert_with(|| clip_mask(ctx, clip).map(std::rc::Rc::new))
+        .clone()
+}
+
+fn paint_box(
+    pixmap: &mut Pixmap,
+    ctx: &RenderCtx<'_>,
+    boxes: &[BoxLayout],
+    idx: usize,
+    depth: usize,
+    propagated_body: bool,
+    masks: &mut MaskCache,
+) {
     if depth > 256 {
         return;
     }
     let b = &boxes[idx];
     if b.is_text {
         let Some(text_box) = &b.text else { return };
-        if let Some(clip) = b.abs_clip {
-            if clip_is_empty(ctx, clip) {
-                return;
-            }
-        }
-        let mask = b.abs_clip.and_then(|clip| clip_mask(ctx, clip));
-        let mask_ref = mask.as_ref();
+        let mask_owned = match b.abs_clip {
+            Some(clip) if clip_is_empty(ctx, clip) => return,
+            Some(clip) => cached_mask(ctx, clip, masks),
+            None => None,
+        };
+        let mask_ref: Option<&Mask> = mask_owned.as_deref();
         for run in &text_box.runs {
             let end = (run.start + run.len).min(text_box.text.len());
             if run.start >= end {
@@ -1917,14 +2220,20 @@ fn paint_box(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, boxes: &[BoxLayout], idx:
                 continue;
             }
             let style = ctx.style(run.style_node);
+            if style.visibility == Visibility::Hidden {
+                continue;
+            }
             let spec = text_spec(style);
+            // `b.abs_opacity` already contains the opacity of the box chain up
+            // to the owning element; only inline descendants add their own.
+            let alpha = b.abs_opacity * inline_opacity(ctx, run.style_node, b.style_node);
             fonts::draw_text(
                 pixmap,
                 text,
                 run.x,
                 run.baseline,
                 style.color,
-                b.abs_opacity * style.opacity,
+                alpha,
                 &spec,
                 b.abs_transform,
                 mask_ref,
@@ -1937,13 +2246,12 @@ fn paint_box(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, boxes: &[BoxLayout], idx:
         return;
     }
     let is_propagated_body = propagated_body && b.node == ctx.dom.body;
-    if let Some(clip) = b.abs_clip {
-        if clip_is_empty(ctx, clip) {
-            return;
-        }
-    }
-    let mask = b.abs_clip.and_then(|clip| clip_mask(ctx, clip));
-    let mask_ref = mask.as_ref();
+    let mask_owned = match b.abs_clip {
+        Some(clip) if clip_is_empty(ctx, clip) => return,
+        Some(clip) => cached_mask(ctx, clip, masks),
+        None => None,
+    };
+    let mask_ref: Option<&Mask> = mask_owned.as_deref();
     if idx != 0 {
         // Background color
         if !is_propagated_body && style.visibility == Visibility::Visible {
@@ -1960,14 +2268,27 @@ fn paint_box(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, boxes: &[BoxLayout], idx:
             }
         }
     }
-    for &child in &b.children {
-        // Children have their own accumulated clip; render them independently
-        // of this box's mask.
-        let child_clip = boxes[child].abs_clip;
-        if child_clip.is_none() && mask_ref.is_some() {
-            // Already merged at layout time; nothing extra to do.
-        }
-        paint_box(pixmap, ctx, boxes, child, depth + 1, propagated_body);
+    // Children have their own accumulated clip; render them independently of
+    // this box's mask. Paint in z-index order (stable) when any child uses it.
+    let children: Vec<usize> = if b.children.iter().any(|&c| {
+        let cb = &boxes[c];
+        !cb.is_text && ctx.style(cb.style_node).z_index != 0
+    }) {
+        let mut sorted = b.children.clone();
+        sorted.sort_by_key(|&c| {
+            let cb = &boxes[c];
+            if cb.is_text {
+                0
+            } else {
+                ctx.style(cb.style_node).z_index
+            }
+        });
+        sorted
+    } else {
+        b.children.clone()
+    };
+    for child in children {
+        paint_box(pixmap, ctx, boxes, child, depth + 1, propagated_body, masks);
     }
 }
 
@@ -2164,5 +2485,239 @@ mod tests {
         );
         assert!(px(&p, 30, 30)[0] > 200);
         assert!(px(&p, 1, 1)[0] < 80);
+    }
+
+    #[test]
+    fn child_boxes_do_not_inherit_parent_background_or_size() {
+        // #p is 20x20 red; the default block child #c has no size or colour of
+        // its own. If it inherited the parent's background/width it would
+        // paint red below the parent's box.
+        let p = render(
+            "<body style='margin:0'><div id='p'><div id='c'>x</div></div></body>",
+            "#p { width: 20px; height: 20px; background: #f00 } #c { }",
+            (60, 60),
+        );
+        assert!(opaque_at(&p, 5, 5, [255, 0, 0]));
+        assert!(
+            opaque_at(&p, 5, 30, [255, 255, 255]),
+            "child must not paint the parent's background: {:?}",
+            px(&p, 5, 30)
+        );
+    }
+
+    #[test]
+    fn adjacent_inline_elements_do_not_gain_a_space() {
+        let spec = TextSpec { size: 20.0, weight: 400, mono: false, letter_spacing: 0.0 };
+        let ab = fonts::measure("A", &spec) + fonts::measure("B", &spec);
+        let space = fonts::measure(" ", &spec);
+        assert!(space > 1.0);
+        let count_below = |p: &Pixmap| -> usize {
+            (40..100)
+                .flat_map(|y| (0..100).map(move |x| (x, y)))
+                .filter(|&(x, y)| px(p, x, y)[0] > 120 && px(p, x, y)[1] > 120)
+                .count()
+        };
+        // `<span>` directly after `A`: no space in the source, so `AB` stays on
+        // one line when the container is exactly wide enough for AB.
+        let html = "<body style='margin:0;background:#000'><div id='t'>A<span>B</span></div></body>";
+        let css = format!("#t {{ width: {:.2}px; color: #fff; font-size: 20px; }}", ab + 0.5);
+        let p = render(html, &css, (100, 100));
+        assert_eq!(count_below(&p), 0, "A<span>B</span> wrapped: a space was inserted between the runs");
+        // With a real space in the source, the same container forces a wrap.
+        let html = "<body style='margin:0;background:#000'><div id='t'>A <span>B</span></div></body>";
+        let css = format!("#t {{ width: {:.2}px; color: #fff; font-size: 20px; }}", ab + space * 0.5);
+        let p = render(html, &css, (100, 100));
+        assert!(count_below(&p) > 0, "a real space must separate the words and force the wrap");
+    }
+
+    #[test]
+    fn auto_margins_center_a_block() {
+        let p = render(
+            "<body style='margin:0'><div id='c'></div></body>",
+            "#c { width: 40px; height: 10px; margin: 0 auto; background: #f00 }",
+            (100, 30),
+        );
+        assert!(opaque_at(&p, 32, 5, [255, 0, 0]), "{:?}", px(&p, 32, 5));
+        assert!(opaque_at(&p, 68, 5, [255, 0, 0]));
+        assert!(opaque_at(&p, 10, 5, [255, 255, 255]));
+        assert!(opaque_at(&p, 90, 5, [255, 255, 255]));
+    }
+
+    #[test]
+    fn transform_origin_and_viewport_units_are_respected() {
+        // scale(2) about the top-left corner: a 20x10 box covers 40x20 from (0,0).
+        let p = render(
+            "<body style='margin:0'><div id='r'></div></body>",
+            "#r { position: absolute; left: 0; top: 0; width: 20px; height: 10px; background: #f00; transform-origin: 0 0; transform: scale(2) }",
+            (100, 100),
+        );
+        assert!(opaque_at(&p, 35, 18, [255, 0, 0]), "top-left origin ignored: {:?}", px(&p, 35, 18));
+        // Default origin is the centre: the scaled box spans x -10..30, y -5..15.
+        let p = render(
+            "<body style='margin:0'><div id='r'></div></body>",
+            "#r { position: absolute; left: 0; top: 0; width: 20px; height: 10px; background: #f00; transform: scale(2) }",
+            (100, 100),
+        );
+        assert!(opaque_at(&p, 35, 18, [255, 255, 255]), "default centre origin should not reach (35,18)");
+        // 50vw is half the viewport (50px), not half of the 10px box.
+        let p = render(
+            "<body style='margin:0'><div id='r'></div></body>",
+            "#r { position: absolute; left: 0; top: 0; width: 10px; height: 10px; background: #f00; transform: translateX(50vw) }",
+            (100, 40),
+        );
+        assert!(opaque_at(&p, 55, 5, [255, 0, 0]), "vw resolved against the box: {:?}", px(&p, 55, 5));
+        assert!(opaque_at(&p, 7, 5, [255, 255, 255]));
+    }
+
+    #[test]
+    fn background_image_is_clipped_to_its_element() {
+        let dom = Dom::parse("<body style='margin:0;background:#fff'><div id='a'></div><div id='b'></div></body>");
+        let sheets = parse_stylesheet("#a { width: 10px; height: 10px; background: url(pic.png) left top } #b { height: 20px }", (60.0, 60.0));
+        let styles = compute_styles(&dom, &sheets, (60, 60));
+        let default_style = ComputedStyle::default();
+        let mut images = HashMap::new();
+        let mut img = Pixmap::new(20, 20).unwrap();
+        img.fill(SkColor::from_rgba8(0, 200, 0, 255));
+        images.insert(1u32, ImageAsset { pixmap: img });
+        let mut resolved = HashMap::new();
+        resolved.insert("pic.png".to_string(), 1u32);
+        let node_canvas = HashMap::new();
+        let canvases = HashMap::new();
+        let ctx = RenderCtx {
+            dom: &dom,
+            styles: &styles,
+            default_style: &default_style,
+            viewport: (60, 60),
+            images: &images,
+            resolved_images: &resolved,
+            node_canvas: &node_canvas,
+            canvases: &canvases,
+        };
+        let p = render_page(&ctx);
+        assert!(opaque_at(&p, 2, 2, [0, 200, 0]), "image drawn inside element: {:?}", px(&p, 2, 2));
+        assert!(
+            opaque_at(&p, 16, 16, [255, 255, 255]),
+            "oversized auto background leaked outside its box: {:?}",
+            px(&p, 16, 16)
+        );
+    }
+
+    #[test]
+    fn text_opacity_is_not_applied_twice() {
+        let p = render(
+            "<body style='margin:0;background:#000'><div id='t'>IIII</div></body>",
+            "#t { color: #fff; font-size: 28px; opacity: 0.5; padding: 4px }",
+            (120, 60),
+        );
+        let max = p.data().chunks(4).map(|c| c[0]).max().unwrap_or(0);
+        assert!(max > 100 && max < 160, "50% white text should peak near 128, got {max}");
+    }
+
+    #[test]
+    fn replaced_content_box_border_is_included_in_layout() {
+        let dom = Dom::parse("<body style='margin:0'><img id='i' src='pic.png'></body>");
+        let sheets = parse_stylesheet("#i { width: 20px; height: 20px; border: 5px solid #f00; box-sizing: content-box }", (100.0, 100.0));
+        let styles = compute_styles(&dom, &sheets, (100, 100));
+        let default_style = ComputedStyle::default();
+        let mut images = HashMap::new();
+        let mut img = Pixmap::new(4, 4).unwrap();
+        img.fill(SkColor::from_rgba8(0, 0, 255, 255));
+        images.insert(1u32, ImageAsset { pixmap: img });
+        let mut resolved = HashMap::new();
+        resolved.insert("pic.png".to_string(), 1u32);
+        let node_canvas = HashMap::new();
+        let canvases = HashMap::new();
+        let ctx = RenderCtx {
+            dom: &dom,
+            styles: &styles,
+            default_style: &default_style,
+            viewport: (100, 100),
+            images: &images,
+            resolved_images: &resolved,
+            node_canvas: &node_canvas,
+            canvases: &canvases,
+        };
+        let p = render_page(&ctx);
+        // Border box is 30x30: 5px red frame, then the blue image.
+        assert!(opaque_at(&p, 2, 2, [255, 0, 0]), "border pixel: {:?}", px(&p, 2, 2));
+        assert!(opaque_at(&p, 15, 15, [0, 0, 255]), "image pixel: {:?}", px(&p, 15, 15));
+        assert!(opaque_at(&p, 27, 27, [255, 0, 0]), "bottom-right border: {:?}", px(&p, 27, 27));
+        assert!(opaque_at(&p, 33, 15, [255, 255, 255]));
+    }
+
+    #[test]
+    fn layout_rects_include_transforms() {
+        let dom = Dom::parse("<body style='margin:0'><div id='c'></div></body>");
+        let sheets = parse_stylesheet("#c { position: absolute; left: 50px; top: 50px; width: 20px; height: 10px; background: #00f; transform: translate(-50%, -50%); }", (100.0, 100.0));
+        let styles = compute_styles(&dom, &sheets, (100, 100));
+        let default_style = ComputedStyle::default();
+        let images = HashMap::new();
+        let resolved = HashMap::new();
+        let node_canvas = HashMap::new();
+        let canvases = HashMap::new();
+        let ctx = RenderCtx {
+            dom: &dom,
+            styles: &styles,
+            default_style: &default_style,
+            viewport: (100, 100),
+            images: &images,
+            resolved_images: &resolved,
+            node_canvas: &node_canvas,
+            canvases: &canvases,
+        };
+        let rects = layout_rects(&ctx);
+        let c = dom.get_element_by_id("c").unwrap();
+        let r = rects.iter().find(|(n, _)| *n == c).map(|(_, r)| *r).unwrap();
+        assert!((r.0 - 40.0).abs() < 0.01 && (r.1 - 45.0).abs() < 0.01, "transform not applied to rect: {r:?}");
+        assert!((r.2 - 20.0).abs() < 0.01 && (r.3 - 10.0).abs() < 0.01, "{r:?}");
+        assert_eq!(hit_test(&ctx, 45.0, 50.0), Some(c));
+        assert_ne!(hit_test(&ctx, 20.0, 20.0), Some(c));
+        let b = node_rect(&ctx, c).unwrap();
+        assert!((b.0 - 40.0).abs() < 0.01 && (b.1 - 45.0).abs() < 0.01, "node_rect: {b:?}");
+    }
+
+    #[test]
+    fn realistic_wallpaper_page_renders_expected_layers() {
+        let html = "<body><div id='root'><div class='card'></div><div id='label'>HI</div></div></body>";
+        let css = r#"
+            html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+            #root { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 10px; background: linear-gradient(180deg, #000080, #000000); }
+            .card { width: 60px; height: 20px; background: #ff6b3d; border-radius: 6px; margin: 0 auto; }
+            #label { color: #fff; font-size: 14px; text-align: center; }
+        "#;
+        let p = render(html, css, (100, 80));
+        // Top of the gradient is navy.
+        let top = px(&p, 5, 4);
+        assert!(top[2] > 60 && top[0] < 40, "gradient top: {top:?}");
+        // The card is centred in the 80px column: 60x20 around y ~16..36.
+        assert!(opaque_at(&p, 50, 26, [255, 107, 61]), "card: {:?}", px(&p, 50, 26));
+        assert!(!opaque_at(&p, 5, 26, [255, 107, 61]), "card must not span the full row");
+        // White label pixels appear below the card.
+        let white_below = (44..80)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let v = px(&p, x, y);
+                v[0] > 150 && v[1] > 150 && v[2] > 150
+            })
+            .count();
+        assert!(white_below > 10, "label text missing ({white_below} white pixels)");
+    }
+
+    #[test]
+    fn decorated_inline_elements_paint_their_box() {
+        let p = render(
+            "<body style='margin:0;background:#000'><div id='t'>A <span id='s'>B</span> C</div></body>",
+            "#t { color: #fff; font-size: 14px } #s { background: #ffff00; color: #000; padding: 2px 4px }",
+            (100, 30),
+        );
+        let yellow = p.data().chunks(4).filter(|c| c[0] > 200 && c[1] > 200 && c[2] < 60).count();
+        assert!(yellow > 10, "decorated inline span background missing ({yellow} yellow pixels)");
+    }
+
+    #[test]
+    fn deeply_nested_markup_renders_without_overflowing() {
+        let html = format!("<body>{}x{}</body>", "<div>".repeat(1200), "</div>".repeat(1200));
+        let p = render(&html, "body { margin: 0; background: #000 } div { color: #fff; font-size: 12px }", (80, 60));
+        assert_eq!(p.width(), 80);
     }
 }

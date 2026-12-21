@@ -10,10 +10,21 @@ use image::RgbaImage;
 #[cfg(test)]
 use image::Rgba;
 
-use crate::model::{LayerKind, SceneDocument, SceneLayer};
+use crate::model::{read_text_limited, LayerKind, SceneDocument, SceneLayer};
 use crate::SceneError;
 
 pub const MAX_PREVIEW_DIMENSION: u32 = 8192;
+/// Maximum total pixels of one CPU preview canvas (bounds the 16-byte-per-pixel
+/// floating point canvas).
+pub const MAX_PREVIEW_PIXELS: u64 = 16_000_000;
+/// Largest decoded texture side accepted from a scene source.
+pub const MAX_TEXTURE_DIMENSION: u32 = 8192;
+/// Largest compressed texture file read into memory.
+pub const MAX_TEXTURE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Largest RGBA memory taken by a single decoded texture.
+pub const MAX_SINGLE_TEXTURE_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest RGBA memory taken by all decoded textures of one scene.
+pub const MAX_TOTAL_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 /// Output-pixel parallax amplitude at full layer parallax factor.
 pub const PARALLAX_AMPLITUDE: f32 = 3.0;
 /// Parallax sway rate for X and Y. Chosen so sway is zero at `time = 0`.
@@ -37,17 +48,42 @@ enum Source {
 }
 
 impl Source {
-    fn read(&self, relative: &str) -> Option<Vec<u8>> {
+    /// Reads a scene-relative file. Folder sources resolve symlinks and refuse
+    /// anything that escapes the scene folder; package sources enforce an entry
+    /// size cap before allocating.
+    fn read(&self, relative: &str) -> Result<Vec<u8>, String> {
         match self {
-            Source::Package(pkg) => pkg.read_entry(relative).ok(),
-            Source::Folder(dir) => std::fs::read(dir.join(relative)).ok(),
-        }
-    }
-
-    fn exists(&self, relative: &str) -> bool {
-        match self {
-            Source::Package(pkg) => pkg.contains(relative),
-            Source::Folder(dir) => dir.join(relative).is_file(),
+            Source::Package(pkg) => {
+                let entry = pkg
+                    .resolve_path(relative)
+                    .ok_or_else(|| "not found".to_string())?;
+                if entry.size > MAX_TEXTURE_FILE_BYTES {
+                    return Err(format!(
+                        "texture file is too large ({} bytes, limit {MAX_TEXTURE_FILE_BYTES})",
+                        entry.size
+                    ));
+                }
+                pkg.read_entry(relative).map_err(|e| e.to_string())
+            }
+            Source::Folder(dir) => {
+                let candidate = dir.join(relative);
+                let resolved = std::fs::canonicalize(&candidate)
+                    .map_err(|_| "not found".to_string())?;
+                if !resolved.starts_with(dir) {
+                    return Err("texture path escapes the scene folder".to_string());
+                }
+                let meta = std::fs::metadata(&resolved).map_err(|_| "not found".to_string())?;
+                if !meta.is_file() {
+                    return Err("not found".to_string());
+                }
+                if meta.len() > MAX_TEXTURE_FILE_BYTES {
+                    return Err(format!(
+                        "texture file is too large ({} bytes, limit {MAX_TEXTURE_FILE_BYTES})",
+                        meta.len()
+                    ));
+                }
+                std::fs::read(&resolved).map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -92,7 +128,38 @@ fn texture_candidates(raw: &str) -> Vec<String> {
     out
 }
 
+/// Reads only the image header and enforces size and memory caps before any
+/// pixel buffer is allocated.
+fn probe_image(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 {
+        return Err("image has zero size".to_string());
+    }
+    if w > MAX_TEXTURE_DIMENSION || h > MAX_TEXTURE_DIMENSION {
+        return Err(format!(
+            "image {w}x{h} is larger than {MAX_TEXTURE_DIMENSION} pixels per side"
+        ));
+    }
+    if texture_bytes(w, h) > MAX_SINGLE_TEXTURE_BYTES {
+        return Err(format!(
+            "image {w}x{h} needs more than {} MiB of memory",
+            MAX_SINGLE_TEXTURE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((w, h))
+}
+
+fn texture_bytes(w: u32, h: u32) -> u64 {
+    (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(4)
+}
+
 fn decode_image(bytes: &[u8]) -> Result<RgbaImage, String> {
+    probe_image(bytes)?;
     let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
     Ok(img.to_rgba8())
 }
@@ -102,21 +169,21 @@ impl SceneRuntime {
     /// `.pkg` file, a `scene.json` file, or a directory containing either.
     pub(crate) fn load(content: &Path) -> Result<Self, SceneError> {
         let (document, source) = if content.is_dir() {
-            let pkg_path = content.join("scene.pkg");
+            let root = content.canonicalize().map_err(SceneError::Io)?;
+            let pkg_path = root.join("scene.pkg");
             if pkg_path.is_file() {
                 let pkg = fe_pkg::Package::open(&pkg_path)?;
                 let doc = SceneDocument::from_pkg(&pkg)?;
                 (doc, Source::Package(pkg))
             } else {
-                let json_path = content.join("scene.json");
-                let text = std::fs::read_to_string(&json_path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
+                let json_path = root.join("scene.json");
+                let text = read_text_limited(&json_path).map_err(|e| match e {
+                    SceneError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
                         SceneError::MissingEntry(json_path.display().to_string())
-                    } else {
-                        SceneError::Io(e)
                     }
+                    other => other,
                 })?;
-                (SceneDocument::from_json_str(&text)?, Source::Folder(content.to_path_buf()))
+                (SceneDocument::from_json_str(&text)?, Source::Folder(root))
             }
         } else {
             let is_pkg = content
@@ -129,13 +196,14 @@ impl SceneRuntime {
                 let doc = SceneDocument::from_pkg(&pkg)?;
                 (doc, Source::Package(pkg))
             } else {
-                let text = std::fs::read_to_string(content)?;
+                let text = read_text_limited(content)?;
                 let doc = SceneDocument::from_json_str(&text)?;
-                let dir = content
+                let parent = content
                     .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                (doc, Source::Folder(dir))
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let root = parent.canonicalize().map_err(SceneError::Io)?;
+                (doc, Source::Folder(root))
             }
         };
 
@@ -145,6 +213,7 @@ impl SceneRuntime {
         let mut runtime_warnings: Vec<String> = Vec::new();
         let mut textures: Vec<Option<Arc<RgbaImage>>> = Vec::with_capacity(document.layers.len());
         let mut drawable_layers = 0usize;
+        let mut total_texture_bytes = 0u64;
 
         for layer in &document.layers {
             if layer.kind != LayerKind::Image {
@@ -188,21 +257,45 @@ impl SceneRuntime {
             }
 
             let mut loaded: Option<Arc<RgbaImage>> = None;
-            let mut last_error: Option<String> = None;
+            let mut missing_error: Option<String> = None;
+            let mut decode_error: Option<String> = None;
             for candidate in &candidates {
-                if !source.exists(candidate) {
-                    continue;
-                }
-                let Some(bytes) = source.read(candidate) else {
-                    continue;
+                let bytes = match source.read(candidate) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if err == "not found" {
+                            missing_error.get_or_insert(err);
+                        } else {
+                            decode_error.get_or_insert(err);
+                        }
+                        continue;
+                    }
                 };
-                match decode_image(&bytes) {
-                    Ok(img) => {
-                        loaded = Some(Arc::new(img));
-                        break;
+                match probe_image(&bytes) {
+                    Ok((w, h)) => {
+                        let need = texture_bytes(w, h);
+                        if total_texture_bytes.saturating_add(need) > MAX_TOTAL_TEXTURE_BYTES {
+                            decode_error.get_or_insert_with(|| {
+                                format!(
+                                    "scene texture memory limit ({} MiB) reached",
+                                    MAX_TOTAL_TEXTURE_BYTES / (1024 * 1024)
+                                )
+                            });
+                            continue;
+                        }
+                        match decode_image(&bytes) {
+                            Ok(img) => {
+                                total_texture_bytes = total_texture_bytes.saturating_add(need);
+                                loaded = Some(Arc::new(img));
+                                break;
+                            }
+                            Err(err) => {
+                                decode_error.get_or_insert(err);
+                            }
+                        }
                     }
                     Err(err) => {
-                        last_error = Some(err);
+                        decode_error.get_or_insert(err);
                     }
                 }
             }
@@ -217,7 +310,9 @@ impl SceneRuntime {
                     textures.push(img);
                 }
                 None => {
-                    let why = last_error.unwrap_or_else(|| "not found".to_string());
+                    let why = decode_error
+                        .or(missing_error)
+                        .unwrap_or_else(|| "not found".to_string());
                     runtime_warnings.push(format!(
                         "{label}: texture '{image_ref}' was skipped ({why})"
                     ));
@@ -251,10 +346,15 @@ impl SceneRuntime {
 /// Offsets in output pixels that move a layer for mouse parallax.
 /// Deterministic function of `time` and the layer parallax factor; zero at `time = 0`.
 pub fn parallax_offset(parallax: [f32; 2], time: f32) -> [f32; 2] {
+    if !time.is_finite() {
+        return [0.0, 0.0];
+    }
+    let px = if parallax[0].is_finite() { parallax[0] } else { 0.0 };
+    let py = if parallax[1].is_finite() { parallax[1] } else { 0.0 };
     let phase = time * PARALLAX_RATE_X;
     [
-        parallax[0] * PARALLAX_AMPLITUDE * phase.sin(),
-        parallax[1] * PARALLAX_AMPLITUDE * (time * PARALLAX_RATE_Y).sin(),
+        px * PARALLAX_AMPLITUDE * phase.sin(),
+        py * PARALLAX_AMPLITUDE * (time * PARALLAX_RATE_Y).sin(),
     ]
 }
 
@@ -299,9 +399,23 @@ fn texel_bilinear(img: &RgbaImage, u: f32, v: f32) -> TexSample {
 
 /// Maps a scene-space point (in scene pixels) to output pixels.
 pub(crate) fn scene_projection(doc: &SceneDocument, out_w: u32, out_h: u32) -> (f32, f32, f32) {
-    let fit = (out_w as f32 / doc.width.max(1.0)).max(out_h as f32 / doc.height.max(1.0));
-    let off_x = (out_w as f32 - doc.width * fit) * 0.5;
-    let off_y = (out_h as f32 - doc.height * fit) * 0.5;
+    // Guard against hand-built documents with zero, negative or non-finite
+    // projection sizes so callers never divide by zero or overflow to infinity.
+    let dw = if doc.width.is_finite() && doc.width >= 1.0 {
+        doc.width
+    } else {
+        1920.0
+    };
+    let dh = if doc.height.is_finite() && doc.height >= 1.0 {
+        doc.height
+    } else {
+        1080.0
+    };
+    let ow = out_w.max(1) as f32;
+    let oh = out_h.max(1) as f32;
+    let fit = (ow / dw).max(oh / dh);
+    let off_x = (ow - dw * fit) * 0.5;
+    let off_y = (oh - dh * fit) * 0.5;
     (fit, off_x, off_y)
 }
 
@@ -322,19 +436,28 @@ pub(crate) fn render_runtime(
             "preview size {width}x{height} is larger than {MAX_PREVIEW_DIMENSION} pixels"
         )));
     }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels > MAX_PREVIEW_PIXELS {
+        return Err(SceneError::InvalidScene(format!(
+            "preview size {width}x{height} has more than {MAX_PREVIEW_PIXELS} pixels"
+        )));
+    }
     let doc = &runtime.document;
     let (fit, off_x, off_y) = scene_projection(doc, width, height);
 
     // Clear over black: an opaque canvas. Alpha in clear_color fades toward black.
     let clear = doc.clear_color;
-    let clear_a = clear[3].clamp(0.0, 1.0);
-    let cr = ((clear[0] * clear_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-    let cg = ((clear[1] * clear_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-    let cb = ((clear[2] * clear_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mut canvas: Vec<[f32; 4]> = vec![
-        [cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0, 1.0];
-        width as usize * height as usize
-    ];
+    let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let clear_a = unit(clear[3]);
+    let cr = ((unit(clear[0]) * clear_a) * 255.0).round() as u8;
+    let cg = ((unit(clear[1]) * clear_a) * 255.0).round() as u8;
+    let cb = ((unit(clear[2]) * clear_a) * 255.0).round() as u8;
+    let background = [cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0, 1.0];
+    let mut canvas: Vec<[f32; 4]> = Vec::new();
+    canvas
+        .try_reserve_exact(pixels as usize)
+        .map_err(|_| SceneError::Render("could not allocate preview canvas".into()))?;
+    canvas.resize(pixels as usize, background);
 
     for (layer, texture) in doc.layers.iter().zip(runtime.textures.iter()) {
         let Some(texture) = texture.as_deref() else {
@@ -373,6 +496,25 @@ fn composite_layer(
 ) {
     let (tw, th) = (texture.width() as f32, texture.height() as f32);
     if tw <= 0.0 || th <= 0.0 {
+        return;
+    }
+    if !fit.is_finite() || fit <= 0.0 {
+        return;
+    }
+    if !layer.origin[0].is_finite()
+        || !layer.origin[1].is_finite()
+        || !layer.scale[0].is_finite()
+        || !layer.scale[1].is_finite()
+        || !layer.angles_deg[2].is_finite()
+    {
+        return;
+    }
+    let opacity = if layer.alpha.is_finite() {
+        layer.alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if opacity <= 0.0 {
         return;
     }
     // Natural texture size multiplied by layer scale, in output pixels.
@@ -418,11 +560,10 @@ fn composite_layer(
     }
 
     let tint = [
-        layer.color[0].clamp(0.0, 4.0),
-        layer.color[1].clamp(0.0, 4.0),
-        layer.color[2].clamp(0.0, 4.0),
+        if layer.color[0].is_finite() { layer.color[0].clamp(0.0, 4.0) } else { 0.0 },
+        if layer.color[1].is_finite() { layer.color[1].clamp(0.0, 4.0) } else { 0.0 },
+        if layer.color[2].is_finite() { layer.color[2].clamp(0.0, 4.0) } else { 0.0 },
     ];
-    let opacity = layer.alpha.clamp(0.0, 1.0);
 
     for y in y_start..y_end {
         let py = y as f32 + 0.5 - cy;

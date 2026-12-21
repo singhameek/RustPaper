@@ -26,10 +26,10 @@ RustPaper is an independent project. It reads the common `project.json` wallpape
 - **Library window** — custom-painted dark interface (egui/eframe) with Space Grotesk and JetBrains Mono, procedural artwork for sample wallpapers, real preview-image loading, hover actions, live badges, search, type filters, per-monitor inspector and keyboard shortcuts.
 - **Video wallpapers** — MP4/WebM/MOV/M4V/AVI/WMV where the system's Media Foundation codecs are available, presented with wgpu, paced by frame timestamps, looping, pause-aware with an FPS cap.
 - **Image wallpapers** — PNG/JPEG/WebP/BMP stills, cover-fit and presented with wgpu.
-- **Web wallpapers** — local HTML/CSS/JavaScript rendered by a built-in pure-Rust web engine (Boa JS engine, tiny-skia 2D canvas, fontdue text, wgpu presenter on Windows). No WebView2 or system browser is needed. It has a Wallpaper Engine-style bridge (`wallpaperPropertyListener`, `wallpaperRegisterAudioListener`, a 128-bin audio spectrum, mouse position) and all file access stays inside the wallpaper folder.
+- **Web wallpapers** — local HTML/CSS/JavaScript rendered by a built-in pure-Rust web engine (Boa JS engine, tiny-skia 2D canvas, fontdue text, wgpu presenter on Windows). No WebView2 or system browser is needed. It has a Wallpaper Engine-style bridge (`wallpaperPropertyListener`, `wallpaperRegisterAudioListener`, a 128-bin audio spectrum, mouse position), CSS layout (block, inline, flexbox, absolute/fixed, transforms, gradients, shadows), a Canvas 2D API and DOM/event APIs, and all file access stays inside the wallpaper folder.
 - **Scene wallpapers** — a `PKGV` package reader/writer, tolerant `scene.json` parser, CPU reference compositor and a wgpu runner that draws textured layers; `.pkg` files can be listed, validated, packed and extracted from the CLI.
 - **Audio reactivity** — WASAPI loopback capture with a Hann-windowed FFT producing 128 log-spaced spectrum bins, shared with web and scene engines.
-- **Windows desktop host** — parents wallpaper windows to `WorkerW` behind `SHELLDLL_DefView`, falls back to `Progman` and then to a bottom-most layered tool window, runs one worker per monitor, reloads `config.json` about twice per second, rebuilds after Explorer restarts, and pauses for fullscreen apps, the lock screen, battery or manual pause.
+- **Windows desktop host** — parents wallpaper windows to `WorkerW` behind `SHELLDLL_DefView`, falls back to `Progman` and then to a bottom-most layered tool window, runs one worker per monitor with the engine on the window's owning thread, reloads `config.json` when it changes (and at least twice per second), rescans the library and reloads a running wallpaper when its files change, retries failed wallpapers with backoff, rebuilds after Explorer restarts, and pauses for fullscreen apps, the lock screen, battery or manual pause. Host liveness uses Windows kernel objects, so a crashed host is never mistaken for a running one.
 - **CLI** — `rustpaper` manages imports, validation, assignments, package packing/extraction, and launches the UI or host.
 - **Local only** — no network code in the app, no analytics, no account.
 
@@ -127,7 +127,7 @@ ui [ARGS...]                          Launch the library window (same as no argu
 run                                   Run the wallpaper host daemon
 ```
 
-Top-level flags: `--daemon` (host only), `--no-host` (window without the in-process host), `--snapshot <DIR>` (headless UI screenshots), `--live` (use the real config and library outside Windows) and `--config <FILE>`.
+Top-level flags: `--daemon` (host only), `--no-host` (window without the in-process host), `--snapshot <DIR>` (headless UI screenshots), `--live` (use the real config and library outside Windows) and `--config <FILE>` (used by the window, its in-process host and every CLI command).
 
 Examples:
 
@@ -207,15 +207,17 @@ cargo check --target x86_64-pc-windows-gnu -p fe-audio -p fe-video -p fe-web -p 
 
 What was checked for this release:
 
-- **Linux unit tests** pass for all nine crates, covering `project.json` parsing and validation, `config.json`, library import/scan, `PKGV` reading/writing and path safety, FFT/spectrum math, pacing helpers, scene parsing/CPU rendering, web bridge scripts, pause logic, UI state/reducer and rasterizer, and CLI argument handling/commands.
+- **Linux unit tests** pass for all nine crates (230 library tests plus 13 CLI tests), covering `project.json` parsing and validation, `config.json`, library import/scan, `PKGV` reading/writing and path safety, FFT/spectrum math, pacing helpers, scene parsing/CPU rendering, HTML/CSS parsing, layout and painting, web runtime/DOM/canvas/bridge behaviour, pause and retry logic, UI state/reducer, layout helpers and rasterizer, and CLI argument handling/commands.
 - **Linux `cargo build --release -p fe-cli`** succeeds and the release binary was smoke-tested (`import`, `list`, `validate`, `set`, `export`, `pkg list`, `pkg extract`, `run` refusal).
-- **Screenshots** in `docs/` were rendered by the real egui UI code through `rustpaper --snapshot`, and were opened and visually reviewed.
-- **Windows compile checks** pass for all Windows-relevant crates (`fe-audio`, `fe-video`, `fe-web`, `fe-scene`, `fe-host`, `fe-ui`, `fe-cli`) with both `x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`. Only warnings remain; nothing was linked or run.
+- **Windows executable** cross-built as `target/x86_64-pc-windows-gnu/release/rustpaper.exe` with llvm-mingw (a real PE32+ link, not just a check).
+- **Screenshots** in `docs/` were rendered by the real egui UI code through `rustpaper --snapshot` and visually reviewed.
+- **Built-in web engine** rendered a full 1280×720 audio-reactive Canvas 2D + HTML overlay demo page with zero script errors; the PNG was opened and reviewed.
+- **Windows compile checks** pass for all Windows-relevant crates (`fe-audio`, `fe-video`, `fe-web`, `fe-scene`, `fe-host`, `fe-ui`, `fe-cli`) with `x86_64-pc-windows-gnu` with no warnings (`x86_64-pc-windows-msvc` checked in earlier passes).
 
 What was **not** checked:
 
 - RustPaper has **not been executed on Windows** in this environment. The WorkerW/Progman/Explorer-restart host logic, layered-window fallback, fullscreen/lock/battery probes, the built-in web engine's Win32 window and wgpu presentation, Media Foundation decoding of real video files, WASAPI loopback capture, wgpu presentation on a real GPU, DPI-scaled multi-monitor layouts and the in-process daemon have only been compile-checked.
-- The built-in web engine was tested on Linux with synthetic pages and unit tests (HTML/CSS parsing, layout, JS runtime, canvas, images, timers and the bridge). It is a focused engine, not a full browser: no WebGL, no network access, no `<video>`/`<audio>` elements, no web fonts and no JavaScript DOM APIs beyond the implemented subset.
+- The built-in web engine was tested on Linux with synthetic pages and unit tests (HTML/CSS parsing, layout, JS runtime, canvas, images, timers and the bridge). It is a focused engine, not a full browser: no WebGL, no network access, no `<video>`/`<audio>` elements, no web fonts, no CSS `@keyframes`/`transition`/`calc()`/grid and no JavaScript DOM APIs beyond the implemented subset. Detached DOM nodes are not freed; the node arena is capped at 262,144 nodes, and `textContent` updates reuse the existing text node.
 - The native Linux window was not launched (the build environment has no display server); its layout code is the same code used by the snapshot renderer.
 - No installer, code signing, auto-update or crash reporting is included.
 

@@ -40,17 +40,29 @@ impl AudioBus {
         Self::default()
     }
 
+    /// Publishes a spectrum. Non-finite values become zero and every value is
+    /// clamped to 0..=1 so consumers never see NaN or infinities.
     pub fn publish(&self, spectrum: Spectrum) {
+        let mut clean = [0.0f32; SPECTRUM_BINS];
+        for (dst, src) in clean.iter_mut().zip(spectrum.iter()) {
+            *dst = if src.is_finite() { src.clamp(0.0, 1.0) } else { 0.0 };
+        }
         if let Ok(mut guard) = self.inner.lock() {
-            *guard = spectrum;
+            *guard = clean;
         }
     }
 
     pub fn snapshot(&self) -> Spectrum {
-        self.inner
+        let raw = self
+            .inner
             .lock()
             .map(|guard| *guard)
-            .unwrap_or([0.0; SPECTRUM_BINS])
+            .unwrap_or([0.0; SPECTRUM_BINS]);
+        let mut out = [0.0f32; SPECTRUM_BINS];
+        for (dst, src) in out.iter_mut().zip(raw.iter()) {
+            *dst = if src.is_finite() { src.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        out
     }
 }
 
@@ -120,13 +132,17 @@ pub fn max_frequency(sample_rate: u32) -> f32 {
     (sample_rate as f32 / 2.0).min(20_000.0)
 }
 
-/// Log-spaced bin index for a frequency, clamped to 0..SPECTRUM_BINS.
+/// Log-spaced bin index for a frequency between 20 Hz and `max_hz`,
+/// clamped to 0..SPECTRUM_BINS.
 pub fn frequency_to_bin(freq_hz: f32) -> usize {
-    let fmax = 20_000.0f32;
-    if freq_hz <= 20.0 {
+    frequency_to_bin_with_max(freq_hz, 20_000.0)
+}
+
+fn frequency_to_bin_with_max(freq_hz: f32, max_hz: f32) -> usize {
+    if !(freq_hz.is_finite() && max_hz.is_finite()) || freq_hz <= 20.0 || max_hz <= 20.0 {
         return 0;
     }
-    let t = (freq_hz / 20.0).ln() / (fmax / 20.0).ln();
+    let t = (freq_hz.min(max_hz) / 20.0).ln() / (max_hz / 20.0).ln();
     (t * (SPECTRUM_BINS - 1) as f32).round().clamp(0.0, (SPECTRUM_BINS - 1) as f32) as usize
 }
 
@@ -163,13 +179,16 @@ pub fn spectrum_from_samples(samples: &[f32], sample_rate: u32) -> Spectrum {
     fft_in_place(&mut re, &mut im);
 
     let fmax = max_frequency(sample_rate);
+    if fmax <= 20.0 {
+        return out;
+    }
     let log_span = (fmax / 20.0).ln();
     // 2/N for the single-sided spectrum, times 2 for the Hann coherent gain.
     let norm = 4.0 / n as f32;
     let half = n / 2;
     for k in 1..=half {
         let freq = k as f32 * sample_rate as f32 / n as f32;
-        if freq < 20.0 || freq > fmax {
+        if !freq.is_finite() || freq < 20.0 || freq > fmax {
             continue;
         }
         let t = (freq / 20.0).ln() / log_span;
@@ -177,7 +196,7 @@ pub fn spectrum_from_samples(samples: &[f32], sample_rate: u32) -> Spectrum {
             .round()
             .clamp(0.0, (SPECTRUM_BINS - 1) as f32) as usize;
         let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * norm;
-        if mag > out[bin] {
+        if mag.is_finite() && mag > out[bin] {
             out[bin] = mag;
         }
     }
@@ -309,23 +328,57 @@ mod platform {
         running: &Arc<AtomicBool>,
         ready: &std::sync::mpsc::Sender<Result<(), String>>,
     ) -> Result<(), String> {
+        // Reports the failure to `start()` as well as the log, so callers get
+        // the real cause instead of a generic thread-exit message.
+        macro_rules! fail {
+            ($($arg:tt)*) => {{
+                let msg = format!($($arg)*);
+                let _ = ready.send(Err(msg.clone()));
+                return Err(msg);
+            }};
+        }
+        // KSDATAFORMAT_SUBTYPE_* GUIDs in their in-memory byte layout.
+        const SUBTYPE_PCM: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+            0x71,
+        ];
+        const SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+            0x71,
+        ];
         unsafe {
             let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| format!("no audio device enumerator: {e}"))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("no default playback device: {e}"))?;
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("cannot open playback device: {e}"))?;
-            let mix_format: *mut WAVEFORMATEX = client
-                .GetMixFormat()
-                .map_err(|e| format!("cannot read mix format: {e}"))?;
+                match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                    Ok(e) => e,
+                    Err(e) => fail!("no audio device enumerator: {e}"),
+                };
+            let device = match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                Ok(d) => d,
+                Err(e) => fail!("no default playback device: {e}"),
+            };
+            let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
+                Ok(c) => c,
+                Err(e) => fail!("cannot open playback device: {e}"),
+            };
+            let mix_format: *mut WAVEFORMATEX = match client.GetMixFormat() {
+                Ok(f) => f,
+                Err(e) => fail!("cannot read mix format: {e}"),
+            };
             if mix_format.is_null() {
-                return Err("audio device returned no mix format".into());
+                fail!("audio device returned no mix format");
             }
             let fmt = *mix_format;
+            // WAVEFORMATEXTENSIBLE stores its real sample format in a
+            // sub-format GUID after the base WAVEFORMATEX (18 bytes), a
+            // 2-byte sample union and a 4-byte channel mask. Read it before
+            // the mix format is freed.
+            let mut subformat: Option<[u8; 16]> = None;
+            if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+                let raw = std::slice::from_raw_parts(mix_format as *const u8, 40);
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(&raw[24..40]);
+                subformat = Some(guid);
+            }
             let init = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -335,33 +388,38 @@ mod platform {
                 None,
             );
             CoTaskMemFree(Some(mix_format as *const c_void));
-            init.map_err(|e| {
-                ready
-                    .send(Err(format!("cannot start loopback stream: {e}")))
-                    .ok();
-                format!("cannot start loopback stream: {e}")
-            })?;
-            let capture: IAudioCaptureClient = client
-                .GetService()
-                .map_err(|e| format!("cannot get capture client: {e}"))?;
-            client.Start().map_err(|e| format!("cannot start audio client: {e}"))?;
+            if let Err(e) = init {
+                fail!("cannot start loopback stream: {e}");
+            }
+            let capture: IAudioCaptureClient = match client.GetService() {
+                Ok(c) => c,
+                Err(e) => fail!("cannot get capture client: {e}"),
+            };
+            if let Err(e) = client.Start() {
+                fail!("cannot start audio client: {e}");
+            }
 
             let channels = fmt.nChannels.max(1) as usize;
             let rate = fmt.nSamplesPerSec;
             let bits = fmt.wBitsPerSample;
             let block_align = fmt.nBlockAlign.max(1) as usize;
             let tag = fmt.wFormatTag;
-            let is_float = tag == WAVE_FORMAT_IEEE_FLOAT
-                || (tag == WAVE_FORMAT_EXTENSIBLE && bits == 32);
-            let is_pcm16 = tag == WAVE_FORMAT_PCM && bits == 16;
+            let (is_float, is_pcm16) = match tag {
+                WAVE_FORMAT_IEEE_FLOAT => (bits == 32, false),
+                WAVE_FORMAT_PCM => (false, bits == 16),
+                WAVE_FORMAT_EXTENSIBLE => match subformat {
+                    Some(guid) if guid == SUBTYPE_IEEE_FLOAT => (bits == 32, false),
+                    Some(guid) if guid == SUBTYPE_PCM => (false, bits == 16),
+                    _ => (false, false),
+                },
+                _ => (false, false),
+            };
             if !is_float && !is_pcm16 {
-                let msg = format!("unsupported audio mix format (tag {tag}, {bits} bits)");
-                ready.send(Err(msg.clone())).ok();
-                return Err(msg);
+                fail!("unsupported audio mix format (tag {tag}, {bits} bits)");
             }
 
             running.store(true, Ordering::Relaxed);
-            ready.send(Ok(())).ok();
+            let _ = ready.send(Ok(()));
 
             let mut mono: Vec<f32> = Vec::with_capacity(8192);
             let mut smooth = [0.0f32; SPECTRUM_BINS];
@@ -540,5 +598,63 @@ mod tests {
                 Err(AudioError::UnsupportedPlatform)
             ));
         }
+    }
+
+    #[test]
+    fn bus_sanitizes_non_finite_and_out_of_range_values() {
+        let bus = AudioBus::new();
+        let mut dirty = [0.0f32; SPECTRUM_BINS];
+        dirty[0] = f32::NAN;
+        dirty[1] = f32::INFINITY;
+        dirty[2] = f32::NEG_INFINITY;
+        dirty[3] = 7.5;
+        dirty[4] = -2.0;
+        dirty[5] = 0.25;
+        bus.publish(dirty);
+        let snap = bus.snapshot();
+        assert!(snap.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert_eq!(snap[0], 0.0);
+        assert_eq!(snap[1], 0.0);
+        assert_eq!(snap[2], 0.0);
+        assert_eq!(snap[3], 1.0);
+        assert_eq!(snap[4], 0.0);
+        assert_eq!(snap[5], 0.25);
+    }
+
+    #[test]
+    fn low_sample_rate_uses_its_own_nyquist_log_span() {
+        let sr = 8000u32;
+        let samples: Vec<f32> = (0..2048)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin() * 0.8)
+            .collect();
+        let s = spectrum_from_samples(&samples, sr);
+        let peak = peak_bin(&s);
+        // 20 Hz..4 kHz log span, 128 bins.
+        let t = (1000.0f32 / 20.0).ln() / (4000.0f32 / 20.0).ln();
+        let expected = (t * (SPECTRUM_BINS - 1) as f32).round() as usize;
+        assert!(
+            peak.abs_diff(expected) <= 1,
+            "peak {peak}, expected {expected} (fixed 20 kHz mapping would say {})",
+            frequency_to_bin(1000.0)
+        );
+        assert!(s[peak] > 0.35);
+    }
+
+    #[test]
+    fn extreme_rates_and_non_finite_bins_are_safe() {
+        let sine: Vec<f32> = (0..2048)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        for rate in [0u32, 1, 20, 30, 39, 40, 41, u32::MAX] {
+            let s = spectrum_from_samples(&sine, rate);
+            assert!(s.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        }
+        // Only 30 Hz..nyquist(15 Hz) exists: nothing can be mapped.
+        assert_eq!(spectrum_from_samples(&sine, 30), [0.0; SPECTRUM_BINS]);
+        assert_eq!(frequency_to_bin(f32::NAN), 0);
+        assert_eq!(frequency_to_bin(f32::INFINITY), 0);
+        assert_eq!(frequency_to_bin(-5.0), 0);
+        assert_eq!(frequency_to_bin(1.0e9), SPECTRUM_BINS - 1);
+        let _ = max_frequency(0);
     }
 }

@@ -11,7 +11,8 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_SWITCHDESKTOP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 
 fn class_name(hwnd: HWND) -> String {
@@ -37,13 +38,27 @@ fn is_desktop_class(class: &str) -> bool {
     ) || class.starts_with("RustPaper")
 }
 
+/// True when `hwnd` belongs to this process (the UI window, a host window or
+/// any other RustPaper window must never pause wallpapers).
+fn is_own_process_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: plain out-parameter query; a null out-pointer is allowed too.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    thread != 0 && pid == std::process::id()
+}
+
 /// True when the foreground window completely covers `monitor`.
-/// Desktop, shell and RustPaper windows never count as fullscreen apps.
+/// Desktop, shell, minimized and RustPaper windows never count as fullscreen
+/// apps. The caller only passes the monitor this probe is for, so a
+/// fullscreen app on another monitor does not pause this one.
 pub fn fullscreen_on_monitor(monitor: &MonitorInfo, own_hwnd: HWND) -> bool {
     // SAFETY: all calls are read-only queries on handles returned by Windows.
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || fg == own_hwnd {
+        if fg.0.is_null() || fg == own_hwnd || is_own_process_window(fg) {
+            return false;
+        }
+        if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
             return false;
         }
         let class = class_name(fg);

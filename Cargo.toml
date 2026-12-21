@@ -32,7 +32,10 @@ wgpu = "0.20"
 raw-window-handle = "0.6"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.3"
-wry = "0.48"
+boa_engine = { version = "0.19", default-features = false, features = ["annex-b"] }
+boa_gc = "0.19"
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+fontdue = { version = "0.9", default-features = false, features = ["std"] }
 windows = "0.58"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
@@ -45,6 +48,7 @@ panic = "abort"
 strip = true
 debug = false
 incremental = false
+overflow-checks = false
 
 [profile.dev]
 debug = 1

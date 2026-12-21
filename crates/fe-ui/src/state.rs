@@ -497,7 +497,7 @@ impl UiState {
                 let kind = e.wallpaper_type.clone();
                 let meta_suffix = match kind {
                     WallpaperType::Video => "Media Foundation".to_string(),
-                    WallpaperType::Web => "WebView2".to_string(),
+                    WallpaperType::Web => "Built-in web engine".to_string(),
                     WallpaperType::Scene => "Scene package".to_string(),
                     WallpaperType::Image => {
                         let dims = e

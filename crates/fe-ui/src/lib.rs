@@ -6,7 +6,10 @@
 //!
 //! The window is drawn with custom-painted egui widgets in `pages` and
 //! `widgets`. `snapshot` renders the same UI to PNG without a display server.
+//! The unified `rustpaper` executable calls [`app::run`] for both the window
+//! and `--snapshot` modes; this crate builds no binaries of its own.
 
+pub mod app;
 pub mod art;
 pub mod pages;
 pub mod snapshot;

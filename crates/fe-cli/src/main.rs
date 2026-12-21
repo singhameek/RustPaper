@@ -1,11 +1,14 @@
-//! `rustpaper` command line: import, validate, list, assign, pack and inspect
-//! scene packages, launch the UI or run the Windows host daemon.
+//! `rustpaper`: the single RustPaper executable. With no arguments it opens
+//! the library window; subcommands import, validate, list, assign, pack and
+//! inspect scene packages; flags launch the window, render headless snapshots
+//! or run the Windows host daemon.
 
 use std::path::{Component, Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use fe_core::{Config, Library, Project, ValidationReport, WallpaperType};
 use fe_pkg::Package;
+use fe_ui::app::{self, UiOptions};
 use serde_json::json;
 
 type AnyError = Box<dyn std::error::Error>;
@@ -14,18 +17,36 @@ type AnyError = Box<dyn std::error::Error>;
 #[command(
     name = "rustpaper",
     version,
-    about = "RustPaper: free, local live wallpapers for Windows 10/11"
+    about = "RustPaper: free, local live wallpapers for Windows 10/11",
+    long_about = "RustPaper opens the wallpaper library window when run without a command.\n\nUse a subcommand for scripted library, assignment and scene package tasks, or the top-level flags to control the host daemon and headless snapshots.",
+    after_help = "Run with no arguments to open the library window.\n\nExamples:\n  rustpaper                              Open the RustPaper window\n  rustpaper --snapshot docs/screenshots  Render UI screenshots headlessly\n  rustpaper --daemon                     Run only the wallpaper host\n  rustpaper import .\\MyScene\n  rustpaper list\n  rustpaper set aurora --monitor \\\\.\\DISPLAY1"
 )]
 struct Cli {
     /// Path to config.json (defaults to the RustPaper data folder)
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Run only the wallpaper host daemon (Windows 10/11 only)
+    #[arg(long)]
+    daemon: bool,
+
+    /// Use the real config/library even outside Windows
+    #[arg(long)]
+    live: bool,
+
+    /// Do not start the in-process wallpaper host with the window
+    #[arg(long)]
+    no_host: bool,
+
+    /// Render library.png, monitors.png and settings.png into DIR (headless)
+    #[arg(long, value_name = "DIR")]
+    snapshot: Option<PathBuf>,
+
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum Command {
     /// Import a wallpaper folder, video or image into the local library
     Import {
@@ -72,9 +93,9 @@ enum Command {
         #[command(subcommand)]
         command: PkgCommand,
     },
-    /// Launch the RustPaper window (rustpaper-ui)
+    /// Launch the RustPaper window (same as running rustpaper with no command)
     Ui {
-        /// Extra arguments passed to rustpaper-ui
+        /// Window options: --snapshot DIR, --live, --no-host
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -82,7 +103,7 @@ enum Command {
     Run,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum PkgCommand {
     /// List files inside a .pkg
     List {
@@ -109,10 +130,32 @@ fn main() {
 }
 
 fn run() -> Result<i32, AnyError> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // `try_init` keeps repeated initialisation harmless (for example when the
+    // window launches the host in-process).
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .try_init();
     let cli = Cli::parse();
     let cfg_path = cli.config.clone().unwrap_or_else(fe_core::config_path);
-    match cli.command {
+
+    let Some(command) = cli.command.clone() else {
+        // No subcommand: the executable behaves as the desktop app.
+        if cli.daemon && cli.snapshot.is_some() {
+            return Err("--daemon and --snapshot cannot be used together".into());
+        }
+        if cli.daemon {
+            return cmd_run(&cfg_path);
+        }
+        return cmd_ui(ui_options_from_cli(&cli));
+    };
+
+    if cli.daemon || cli.snapshot.is_some() || cli.live || cli.no_host {
+        return Err(
+            "app flags (--daemon, --snapshot, --live, --no-host) cannot be combined with a subcommand; use `rustpaper ui ...` for window flags"
+                .into(),
+        );
+    }
+
+    match command {
         Command::Import { path } => cmd_import(&cfg_path, &path),
         Command::Validate { path, json } => cmd_validate(&path, json),
         Command::List { json } => cmd_list(&cfg_path, json),
@@ -133,9 +176,55 @@ fn run() -> Result<i32, AnyError> {
             PkgCommand::List { package, json } => cmd_pkg_list(&package, json),
             PkgCommand::Extract { package, out } => cmd_pkg_extract(&package, &out),
         },
-        Command::Ui { args } => cmd_ui(&args),
+        Command::Ui { args } => run_ui_command(&args),
         Command::Run => cmd_run(&cfg_path),
     }
+}
+
+/// Top-level window flags, used when no subcommand is given.
+fn ui_options_from_cli(cli: &Cli) -> UiOptions {
+    UiOptions {
+        live: cli.live,
+        no_host: cli.no_host,
+        snapshot: cli.snapshot.clone(),
+    }
+}
+
+/// Parses the trailing arguments of `rustpaper ui [ARGS...]`.
+fn parse_ui_args(args: &[String]) -> Result<UiOptions, String> {
+    let mut options = UiOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--live" => options.live = true,
+            "--no-host" => options.no_host = true,
+            "--snapshot" => {
+                index += 1;
+                let Some(dir) = args.get(index) else {
+                    return Err("--snapshot needs an output directory".into());
+                };
+                options.snapshot = Some(PathBuf::from(dir));
+            }
+            other => {
+                return Err(format!("unknown window argument: {other}"));
+            }
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn run_ui_command(args: &[String]) -> Result<i32, AnyError> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        app::print_help("rustpaper ui");
+        return Ok(0);
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        app::print_version();
+        return Ok(0);
+    }
+    let options = parse_ui_args(args)?;
+    cmd_ui(options)
 }
 
 // ---------------------------------------------------------------------------
@@ -498,33 +587,10 @@ fn safe_join(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn cmd_ui(args: &[String]) -> Result<i32, AnyError> {
-    let exe = std::env::current_exe().ok();
-    let mut candidate: Option<PathBuf> = None;
-    if let Some(dir) = exe.as_ref().and_then(|p| p.parent()) {
-        let names: &[&str] = if cfg!(windows) {
-            &["rustpaper-ui.exe", "rustpaper-ui"]
-        } else {
-            &["rustpaper-ui"]
-        };
-        for name in names {
-            let path = dir.join(name);
-            if path.is_file() {
-                candidate = Some(path);
-                break;
-            }
-        }
-    }
-    let program = candidate.unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "rustpaper-ui.exe" } else { "rustpaper-ui" }));
-    let status = std::process::Command::new(&program)
-        .args(args)
-        .status()
-        .map_err(|err| {
-            format!(
-                "could not launch rustpaper-ui ({err}). Build it with: cargo build -p fe-ui --bin rustpaper-ui"
-            )
-        })?;
-    Ok(status.code().unwrap_or(1))
+fn cmd_ui(options: UiOptions) -> Result<i32, AnyError> {
+    // The window runs in this same process; there is no second executable.
+    app::run(options)?;
+    Ok(0)
 }
 
 fn cmd_run(cfg_path: &Path) -> Result<i32, AnyError> {
@@ -575,11 +641,11 @@ mod tests {
     fn parses_all_subcommands() {
         let cli = Cli::try_parse_from(["rustpaper", "--config", "c.json", "list", "--json"]).unwrap();
         assert_eq!(cli.config, Some(PathBuf::from("c.json")));
-        assert!(matches!(cli.command, Command::List { json: true }));
+        assert!(matches!(cli.command, Some(Command::List { json: true })));
 
         let cli = Cli::try_parse_from(["rustpaper", "set", "aurora", "--monitor", "D1"]).unwrap();
         match cli.command {
-            Command::Set { wallpaper, monitor, all, clear } => {
+            Some(Command::Set { wallpaper, monitor, all, clear }) => {
                 assert_eq!(wallpaper.as_deref(), Some("aurora"));
                 assert_eq!(monitor.as_deref(), Some("D1"));
                 assert!(!all && !clear);
@@ -588,20 +654,85 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from(["rustpaper", "set", "--clear", "--all"]).unwrap();
-        assert!(matches!(cli.command, Command::Set { clear: true, all: true, .. }));
+        assert!(matches!(cli.command, Some(Command::Set { clear: true, all: true, .. })));
 
         let cli = Cli::try_parse_from(["rustpaper", "export", "scene", "-o", "out.pkg"]).unwrap();
-        assert!(matches!(cli.command, Command::Export { .. }));
+        assert!(matches!(cli.command, Some(Command::Export { .. })));
 
         let cli = Cli::try_parse_from(["rustpaper", "pkg", "extract", "a.pkg", "out"]).unwrap();
-        assert!(matches!(cli.command, Command::Pkg { command: PkgCommand::Extract { .. } }));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Pkg { command: PkgCommand::Extract { .. } })
+        ));
 
         let cli = Cli::try_parse_from(["rustpaper", "validate", "x", "--json"]).unwrap();
-        assert!(matches!(cli.command, Command::Validate { json: true, .. }));
+        assert!(matches!(cli.command, Some(Command::Validate { json: true, .. })));
 
         assert!(Cli::try_parse_from(["rustpaper", "import"]).is_err());
         assert!(Cli::try_parse_from(["rustpaper", "set", "a", "--monitor", "x", "--all"]).is_err());
         assert!(Cli::try_parse_from(["rustpaper", "nonsense"]).is_err());
+    }
+
+    #[test]
+    fn no_arguments_selects_the_window_mode() {
+        let cli = Cli::try_parse_from(["rustpaper"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(!cli.daemon && !cli.live && !cli.no_host);
+        assert!(cli.snapshot.is_none());
+        assert_eq!(ui_options_from_cli(&cli), UiOptions::default());
+    }
+
+    #[test]
+    fn top_level_app_flags_parse_without_a_subcommand() {
+        let cli = Cli::try_parse_from([
+            "rustpaper",
+            "--daemon",
+        ])
+        .unwrap();
+        assert!(cli.daemon);
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "rustpaper",
+            "--snapshot",
+            "out",
+            "--live",
+            "--no-host",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        let options = ui_options_from_cli(&cli);
+        assert_eq!(options.snapshot, Some(PathBuf::from("out")));
+        assert!(options.live && options.no_host);
+
+        // `--config` stays global and works in front of window flags.
+        let cli = Cli::try_parse_from(["rustpaper", "--config", "c.json", "--snapshot", "o"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("c.json")));
+        assert!(matches!(cli.snapshot, Some(ref p) if p == Path::new("o")));
+    }
+
+    #[test]
+    fn ui_subcommand_takes_window_flags_in_process() {
+        let cli = Cli::try_parse_from([
+            "rustpaper",
+            "ui",
+            "--live",
+            "--no-host",
+            "--snapshot",
+            "shots",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Ui { args }) => {
+                let options = parse_ui_args(&args).unwrap();
+                assert!(options.live && options.no_host);
+                assert_eq!(options.snapshot, Some(PathBuf::from("shots")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert_eq!(parse_ui_args(&[]).unwrap(), UiOptions::default());
+        assert!(parse_ui_args(&["--snapshot".to_string()]).is_err());
+        assert!(parse_ui_args(&["--bogus".to_string()]).is_err());
     }
 
     fn sample_library() -> (tempfile::TempDir, Library) {

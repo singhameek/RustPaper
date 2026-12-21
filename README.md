@@ -11,7 +11,7 @@ RustPaper puts video, web, image and scene wallpapers behind your desktop icons,
   <img src="docs/screenshots/settings.png" alt="RustPaper Settings page" width="49%">
 </p>
 
-The screenshots above are rendered at 1440×900 from the real egui UI code by the headless `rustpaper-snapshot` renderer in this repository.
+The screenshots above are rendered at 1440×900 from the real egui UI code by the headless `rustpaper --snapshot` renderer in this repository.
 
 ## Status
 
@@ -26,7 +26,7 @@ RustPaper is an independent project. It reads the common `project.json` wallpape
 - **Library window** — custom-painted dark interface (egui/eframe) with Space Grotesk and JetBrains Mono, procedural artwork for sample wallpapers, real preview-image loading, hover actions, live badges, search, type filters, per-monitor inspector and keyboard shortcuts.
 - **Video wallpapers** — MP4/WebM/MOV/M4V/AVI/WMV where the system's Media Foundation codecs are available, presented with wgpu, paced by frame timestamps, looping, pause-aware with an FPS cap.
 - **Image wallpapers** — PNG/JPEG/WebP/BMP stills, cover-fit and presented with wgpu.
-- **Web wallpapers** — local HTML/JS/CSS in a WebView2 child window (wry) with a Wallpaper Engine-style bridge (`wallpaperPropertyListener`, `wallpaperRegisterAudioListener`, a 128-bin audio spectrum, mouse position) and navigation locked to the wallpaper folder.
+- **Web wallpapers** — local HTML/CSS/JavaScript rendered by a built-in pure-Rust web engine (Boa JS engine, tiny-skia 2D canvas, fontdue text, wgpu presenter on Windows). No WebView2 or system browser is needed. It has a Wallpaper Engine-style bridge (`wallpaperPropertyListener`, `wallpaperRegisterAudioListener`, a 128-bin audio spectrum, mouse position) and all file access stays inside the wallpaper folder.
 - **Scene wallpapers** — a `PKGV` package reader/writer, tolerant `scene.json` parser, CPU reference compositor and a wgpu runner that draws textured layers; `.pkg` files can be listed, validated, packed and extracted from the CLI.
 - **Audio reactivity** — WASAPI loopback capture with a Hann-windowed FFT producing 128 log-spaced spectrum bins, shared with web and scene engines.
 - **Windows desktop host** — parents wallpaper windows to `WorkerW` behind `SHELLDLL_DefView`, falls back to `Progman` and then to a bottom-most layered tool window, runs one worker per monitor, reloads `config.json` about twice per second, rebuilds after Explorer restarts, and pauses for fullscreen apps, the lock screen, battery or manual pause.
@@ -39,26 +39,25 @@ Requirements:
 
 - Windows 10 or 11, x64
 - [Rust](https://rustup.rs) 1.80 or newer with the MSVC toolchain (`rustup default stable-msvc`)
-- WebView2 Runtime for web wallpapers (included in Windows 11 and current Windows 10; install the Evergreen Runtime if missing)
 - A GPU/driver that supports DirectX 12 or Vulkan for wgpu presentation
 
 ```powershell
 git clone https://github.com/singhameek/RustPaper.git
 cd RustPaper
 
-cargo build --release -p fe-ui --bin rustpaper-ui
 cargo build --release -p fe-cli
 
 # Opens the library window. A host daemon starts in-process unless one is already running.
-.\target\release\rustpaper-ui.exe
+.\target\release\rustpaper.exe
 ```
 
 Useful variants:
 
 ```powershell
-rustpaper-ui.exe --no-host     # window only, does not start the wallpaper host
-rustpaper-ui.exe --daemon      # headless host only (no window)
-rustpaper-ui.exe --snapshot out # render the three UI pages to PNG without a display
+rustpaper.exe ui                # same as running rustpaper with no arguments
+rustpaper.exe --no-host        # window only, does not start the wallpaper host
+rustpaper.exe --daemon         # headless host only (no window)
+rustpaper.exe --snapshot out   # render the three UI pages to PNG without a display
 ```
 
 Data lives in `%APPDATA%\RustPaper\`:
@@ -94,7 +93,7 @@ A wallpaper is a folder with a `project.json` (the same idea as a Wallpaper Engi
 | --- | --- | --- |
 | `video` | `file`: mp4, webm, mov, m4v, avi or wmv | Media Foundation + wgpu |
 | `image` | `file`: png, jpg/jpeg, webp or bmp | `image` + wgpu |
-| `web` | `file`: html or htm with local assets | WebView2 (wry) with JS bridge |
+| `web` | `file`: html or htm with local assets | Built-in web engine (Boa JS, tiny-skia canvas) + wgpu |
 | `scene` | `scene.pkg` next to `project.json` (or `scene.json` inside the package) | PKGV reader + scene renderer |
 | `application` | — | rejected by design |
 | unknown/missing | — | rejected |
@@ -124,9 +123,11 @@ set --clear                           Clear all assignments
 export <DIR> -o <OUT.pkg>             Pack a directory into a scene.pkg
 pkg list <PKG> [--json]               List files in a package
 pkg extract <PKG> <OUT_DIR>           Extract a package safely
-ui [ARGS...]                          Launch rustpaper-ui
+ui [ARGS...]                          Launch the library window (same as no arguments)
 run                                   Run the wallpaper host daemon
 ```
+
+Top-level flags: `--daemon` (host only), `--no-host` (window without the in-process host), `--snapshot <DIR>` (headless UI screenshots), `--live` (use the real config and library outside Windows) and `--config <FILE>`.
 
 Examples:
 
@@ -140,7 +141,7 @@ rustpaper pkg extract .\scene.pkg .\scene-out
 rustpaper validate .\MyScene --json
 ```
 
-`ui` and `run` behave like their `rustpaper-ui` counterparts. On non-Windows systems `run` exits with an explanation.
+Running `rustpaper` with no arguments, or with `ui`, opens the library window. `run` and `--daemon` start the host; on non-Windows systems they exit with an explanation.
 
 ## Configuration
 
@@ -174,24 +175,24 @@ rustpaper validate .\MyScene --json
 | `fe-pkg` | `PKGV` package reader/builder, safe entry paths, directory packing | pure Rust |
 | `fe-audio` | WASAPI loopback capture, FFT, 128-bin spectrum, `AudioBus` | Windows + pure DSP |
 | `fe-video` | Media Foundation video + image decoding, wgpu presenter | Windows (`image` fallback helpers on all) |
-| `fe-web` | JS bridge scripts, WebView2 host (wry) | Windows + pure scripts |
+| `fe-web` | Built-in web engine: HTML/CSS parser and layout, Boa JavaScript runtime, 2D canvas, text, JS bridge, wgpu presenter | all (presenter Windows only) |
 | `fe-scene` | Scene model, compatibility report, CPU compositor, wgpu runner | wgpu on Windows, CPU everywhere |
 | `fe-host` | WorkerW/Progman/layered host windows, daemon loop, pause probes, engine dispatch | Windows + pure pause logic |
-| `fe-ui` | Library app (`rustpaper-ui`), procedural art, theme, headless snapshot (`rustpaper-snapshot`) | all (live host Windows only) |
-| `fe-cli` | `rustpaper` command line | all (host commands Windows only) |
+| `fe-ui` | Library app library (linked into `rustpaper`), procedural art, theme, headless snapshot renderer | all (live host Windows only) |
+| `fe-cli` | `rustpaper`: the single executable (window, CLI and host daemon) | all (host commands Windows only) |
 
 The release profile uses fat LTO, one codegen unit, abort-on-panic and stripping. No GitHub Actions workflows are included in 0.1.0.
 
 ## Building and testing on Linux
 
-The library window and CLI build on Linux for development. The live desktop host only runs on Windows; on Linux `rustpaper-ui` opens with built-in demo data (unless `--live` is passed).
+The single `rustpaper` executable builds on Linux for development. The live desktop host only runs on Windows; on Linux the window opens with built-in demo data (unless `--live` is passed).
 
 ```bash
 cargo test -p fe-core -p fe-pkg -p fe-audio -p fe-video -p fe-scene -p fe-web -p fe-host -p fe-ui -p fe-cli
 cargo build --release -p fe-cli
 
 # Regenerate the README screenshots with real egui layout + software rasterizer
-cargo run -p fe-ui --bin rustpaper-snapshot -- docs/screenshots
+cargo run -p fe-cli -- --snapshot docs/screenshots
 ```
 
 Cross-check the Windows code without a Windows machine:
@@ -208,12 +209,13 @@ What was checked for this release:
 
 - **Linux unit tests** pass for all nine crates, covering `project.json` parsing and validation, `config.json`, library import/scan, `PKGV` reading/writing and path safety, FFT/spectrum math, pacing helpers, scene parsing/CPU rendering, web bridge scripts, pause logic, UI state/reducer and rasterizer, and CLI argument handling/commands.
 - **Linux `cargo build --release -p fe-cli`** succeeds and the release binary was smoke-tested (`import`, `list`, `validate`, `set`, `export`, `pkg list`, `pkg extract`, `run` refusal).
-- **Screenshots** in `docs/` were rendered by the real egui UI code through `rustpaper-snapshot`, and were opened and visually reviewed.
+- **Screenshots** in `docs/` were rendered by the real egui UI code through `rustpaper --snapshot`, and were opened and visually reviewed.
 - **Windows compile checks** pass for all Windows-relevant crates (`fe-audio`, `fe-video`, `fe-web`, `fe-scene`, `fe-host`, `fe-ui`, `fe-cli`) with both `x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`. Only warnings remain; nothing was linked or run.
 
 What was **not** checked:
 
-- RustPaper has **not been executed on Windows** in this environment. The WorkerW/Progman/Explorer-restart host logic, layered-window fallback, fullscreen/lock/battery probes, WebView2 embedding, Media Foundation decoding of real video files, WASAPI loopback capture, wgpu presentation on a real GPU, DPI-scaled multi-monitor layouts and the in-process daemon have only been compile-checked.
+- RustPaper has **not been executed on Windows** in this environment. The WorkerW/Progman/Explorer-restart host logic, layered-window fallback, fullscreen/lock/battery probes, the built-in web engine's Win32 window and wgpu presentation, Media Foundation decoding of real video files, WASAPI loopback capture, wgpu presentation on a real GPU, DPI-scaled multi-monitor layouts and the in-process daemon have only been compile-checked.
+- The built-in web engine was tested on Linux with synthetic pages and unit tests (HTML/CSS parsing, layout, JS runtime, canvas, images, timers and the bridge). It is a focused engine, not a full browser: no WebGL, no network access, no `<video>`/`<audio>` elements, no web fonts and no JavaScript DOM APIs beyond the implemented subset.
 - The native Linux window was not launched (the build environment has no display server); its layout code is the same code used by the snapshot renderer.
 - No installer, code signing, auto-update or crash reporting is included.
 
@@ -221,7 +223,8 @@ What was **not** checked:
 
 See [docs/PLAN_DEVIATIONS.md](docs/PLAN_DEVIATIONS.md) for the full list and the reasons. Highlights:
 
-- No system tray icon and no close-to-tray behaviour yet. Closing the window exits the app and its in-process host; run `rustpaper-ui --daemon` separately if you want the host to stay alive.
+- No system tray icon and no close-to-tray behaviour yet. Closing the window exits the app and its in-process host; run `rustpaper --daemon` separately if you want the host to stay alive.
+- The built-in web engine supports a practical subset of HTML/CSS, Canvas 2D and JavaScript. Complex sites that rely on WebGL, web fonts, media elements, modules or uncommon DOM APIs will not render fully.
 - `.tex` scene textures, animated GIFs and video audio playback are not implemented.
 - Scene rendering is a layered textured-quad renderer skeleton: no particle systems, text layers or shader effects.
 - Application wallpapers are deliberately unsupported.

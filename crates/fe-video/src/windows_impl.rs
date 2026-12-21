@@ -3,27 +3,33 @@
 //! Image: `image` decodes the file, wgpu presents it once and then idles.
 //! Video: Media Foundation's `IMFSourceReader` decodes to RGB32, frames are
 //! converted to RGBA and presented through the same wgpu [`Presenter`].
+//!
+//! Both runners are called on the thread that owns the desktop host window,
+//! so they pump that thread's Win32 message queue while they run.
 
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fe_core::PlaybackControl;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
-use windows::core::{GUID, HSTRING};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaType, IMFSourceReader, MFCreateMediaType, MFCreateSourceReaderFromURL,
-    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
+    IMFAttributes, IMFMediaType, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_LITE, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
+};
 
 use crate::presenter::Presenter;
 use crate::{FramePacer, ImageOptions, VideoError, VideoOptions};
@@ -43,11 +49,52 @@ fn api_err(context: &str, err: windows::core::Error) -> VideoError {
     VideoError::Decode(format!("{context}: {err}"))
 }
 
+/// Drains the Win32 message queue of the calling thread (which owns the host
+/// window). Returns true when a `WM_QUIT` message arrived.
+fn pump_messages() -> bool {
+    let mut msg = MSG::default();
+    let mut quit = false;
+    // SAFETY: standard message pump on the thread that owns the window.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                quit = true;
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    quit
+}
+
+/// Sleeps for `duration` while keeping the window's message queue pumped and
+/// waking early when playback is stopped. Paused playback keeps pumping too.
+fn sleep_pumped(control: &PlaybackControl, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if pump_messages() {
+            return false;
+        }
+        if control.is_stopped() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(Duration::from_millis(10));
+        std::thread::sleep(step);
+    }
+}
+
 /// RAII guard for per-thread COM initialisation.
 struct ComGuard;
 
 impl ComGuard {
     fn new() -> Result<Self, VideoError> {
+        // SAFETY: balanced by CoUninitialize in Drop. S_FALSE (already
+        // initialised) is a success for `windows::core::Result`.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .map_err(|err| VideoError::Gpu(format!("COM initialisation failed: {err}")))?;
@@ -57,7 +104,9 @@ impl ComGuard {
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        unsafe {
+            CoUninitialize();
+        }
     }
 }
 
@@ -183,16 +232,22 @@ pub(crate) fn run_image(
 
     let mut needs_redraw = true;
     let mut was_paused = false;
+    // A wallpaper that is already paused when it starts still paints one frame
+    // so the monitor never stays blank while the frozen image waits.
+    let mut painted_once = false;
     loop {
-        if control.is_stopped() {
+        if pump_messages() || control.is_stopped() {
             break;
         }
-        if control.is_paused() {
+        if control.is_paused() && painted_once {
             if !was_paused {
                 log::debug!("fe-video: image wallpaper paused");
                 was_paused = true;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            // Keep pumping while paused so the window stays responsive.
+            if !sleep_pumped(&control, Duration::from_millis(30)) {
+                break;
+            }
             continue;
         }
         if was_paused {
@@ -208,8 +263,11 @@ pub(crate) fn run_image(
         if needs_redraw {
             render_with_recovery(&mut presenter, hwnd)?;
             needs_redraw = false;
+            painted_once = true;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if !sleep_pumped(&control, Duration::from_millis(25)) {
+            break;
+        }
     }
     Ok(())
 }
@@ -232,40 +290,69 @@ struct VideoReader {
     reader: IMFSourceReader,
     width: u32,
     height: u32,
-    /// Positive stride means bottom-up rows (MFVideoFormat_RGB32 default).
+    /// Stride in bytes from one row to the next. Positive means top-down
+    /// rows, negative means bottom-up rows (Media Foundation convention).
     stride: i32,
     first_timestamp: Option<i64>,
     last_timestamp: i64,
 }
 
-fn describe_media_type(media_type: &IMFMediaType) -> Result<(u32, u32, i32), VideoError> {
-    let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE) }
-        .map_err(|err| api_err("could not read video frame size", err))?;
+/// Reads width, height and stride from an RGB32 media type. A missing or
+/// inconsistent stride falls back to a tightly packed top-down image, which is
+/// what the Media Foundation video processor produces.
+///
+/// SAFETY: `media_type` must be a valid interface pointer.
+unsafe fn media_type_dims(media_type: &IMFMediaType) -> windows::core::Result<(u32, u32, i32)> {
+    let packed = media_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
     let width = (packed >> 32) as u32;
     let height = (packed & 0xFFFF_FFFF) as u32;
     if width == 0 || height == 0 {
-        return Err(VideoError::Decode(format!(
-            "decoder reported an invalid frame size {width}x{height}"
-        )));
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
     }
-    let min_stride = (width as i64 * 4) as i32;
-    let mut stride = unsafe { media_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+    let Some(min_stride_i64) = (width as i64).checked_mul(4) else {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    };
+    let min_stride = min_stride_i64 as i32;
+    let mut stride = media_type
+        .GetUINT32(&MF_MT_DEFAULT_STRIDE)
         .map(|raw| raw as i32)
         .unwrap_or(min_stride);
-    if stride == 0 || stride.abs() < min_stride {
+    if stride == 0 || stride.unsigned_abs() < min_stride.unsigned_abs() {
         stride = min_stride;
     }
     Ok((width, height, stride))
+}
+
+fn ensure_rgb32(media_type: &IMFMediaType) -> windows::core::Result<()> {
+    // SAFETY: valid interface pointer owned by this reader.
+    let subtype = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }?;
+    if subtype == MFVideoFormat_RGB32 {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    }
 }
 
 impl VideoReader {
     fn open(path: &Path) -> Result<Self, VideoError> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let url = HSTRING::from(canonical.to_string_lossy().as_ref());
-        let reader = unsafe { MFCreateSourceReaderFromURL(&url, None::<&IMFAttributes>) }
+
+        // Enable the source reader's video processor so codecs that output
+        // YUV only can still deliver RGB32 frames to us.
+        let mut attributes: Option<IMFAttributes> = None;
+        unsafe {
+            MFCreateAttributes(&mut attributes, 2)
+                .map_err(|err| api_err("could not create Media Foundation attributes", err))?;
+            if let Some(attrs) = attributes.as_ref() {
+                let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            }
+        }
+
+        let reader = unsafe { MFCreateSourceReaderFromURL(&url, attributes.as_ref()) }
             .map_err(|err| decode_err(&format!("could not open {}", path.display()), err))?;
 
-        let result: windows::core::Result<(u32, u32, i32)> = (|| unsafe {
+        let result: windows::core::Result<()> = (|| unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, BOOL(0))?;
             reader.SetStreamSelection(VIDEO_STREAM_INDEX, BOOL(1))?;
 
@@ -273,29 +360,32 @@ impl VideoReader {
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(VIDEO_STREAM_INDEX, None, &wanted)?;
-
-            let actual = reader.GetCurrentMediaType(VIDEO_STREAM_INDEX)?;
-            let packed = actual.GetUINT64(&MF_MT_FRAME_SIZE)?;
-            let width = (packed >> 32) as u32;
-            let height = (packed & 0xFFFF_FFFF) as u32;
-            if width == 0 || height == 0 {
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
-            }
-            let min_stride = (width as i64 * 4) as i32;
-            let mut stride = actual
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .map(|raw| raw as i32)
-                .unwrap_or(min_stride);
-            if stride == 0 || stride.abs() < min_stride {
-                stride = min_stride;
-            }
-            Ok((width, height, stride))
+            Ok(())
         })();
 
         let (width, height, stride) = match result {
-            Ok(values) => values,
+            Ok(()) => match unsafe {
+                reader
+                    .GetCurrentMediaType(VIDEO_STREAM_INDEX)
+                    .and_then(|actual| {
+                        ensure_rgb32(&actual)?;
+                        media_type_dims(&actual)
+                    })
+            } {
+                Ok(values) => values,
+                Err(err) => {
+                    // The decoder refused RGB32 or produced something else
+                    // (for example YUY2); refuse to draw misinterpreted bytes.
+                    return Err(decode_err(
+                        &format!(
+                            "no decodable RGB32 video stream in {} (codec installed?)",
+                            path.display()
+                        ),
+                        err,
+                    ));
+                }
+            },
             Err(err) => {
-                // A missing video stream or an unsupported codec ends up here.
                 return Err(decode_err(
                     &format!(
                         "no decodable RGB32 video stream in {} (codec installed?)",
@@ -321,24 +411,12 @@ impl VideoReader {
     }
 
     fn refresh_media_type(&mut self) {
-        let result: windows::core::Result<(u32, u32, i32)> = (|| unsafe {
-            let actual = self.reader.GetCurrentMediaType(VIDEO_STREAM_INDEX)?;
-            let packed = actual.GetUINT64(&MF_MT_FRAME_SIZE)?;
-            let width = (packed >> 32) as u32;
-            let height = (packed & 0xFFFF_FFFF) as u32;
-            if width == 0 || height == 0 {
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
-            }
-            let min_stride = (width as i64 * 4) as i32;
-            let mut stride = actual
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .map(|raw| raw as i32)
-                .unwrap_or(min_stride);
-            if stride == 0 || stride.abs() < min_stride {
-                stride = min_stride;
-            }
-            Ok((width, height, stride))
-        })();
+        let result = unsafe {
+            self.reader.GetCurrentMediaType(VIDEO_STREAM_INDEX).and_then(|actual| {
+                ensure_rgb32(&actual)?;
+                media_type_dims(&actual)
+            })
+        };
         if let Ok((width, height, stride)) = result {
             self.width = width;
             self.height = height;
@@ -377,18 +455,21 @@ impl VideoReader {
         let height = self.height;
         let stride = self.stride;
         let abs_stride = stride.unsigned_abs() as usize;
-        if abs_stride < width as usize * 4 {
+        let row_bytes = (width as usize).saturating_mul(4);
+        if width == 0 || height == 0 || abs_stride < row_bytes {
             return Err(VideoError::Decode(
-                "decoder returned an invalid row stride".to_string(),
+                "decoder returned an invalid frame size".to_string(),
             ));
         }
-        let required = (height as usize - 1) * abs_stride + width as usize * 4;
+        let required = (height as usize - 1)
+            .saturating_mul(abs_stride)
+            .saturating_add(row_bytes);
 
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }
             .map_err(|err| api_err("could not access decoded video buffer", err))?;
         let mut data_ptr: *mut u8 = std::ptr::null_mut();
         let mut current_len: u32 = 0;
-        let locked = unsafe { buffer.Lock(&mut data_ptr, None, Some(&mut current_len)) }
+        unsafe { buffer.Lock(&mut data_ptr, None, Some(&mut current_len)) }
             .map_err(|err| api_err("could not lock decoded video buffer", err))?;
 
         let copy_result: Result<Vec<u8>, VideoError> = (|| {
@@ -407,12 +488,15 @@ impl VideoReader {
                     "decoded frame is too small: {length} bytes, need {required}"
                 )));
             }
-            let mut rgba = vec![0u8; width as usize * height as usize * 4];
-            let bottom_up = stride > 0;
+            let frame_bytes = row_bytes.saturating_mul(height as usize);
+            let mut rgba = vec![0u8; frame_bytes];
+            // Media Foundation: positive stride = top-down rows, negative =
+            // bottom-up rows.
+            let bottom_up = stride < 0;
             for y in 0..height as usize {
                 let src_row_index = if bottom_up { height as usize - 1 - y } else { y };
                 let src_row = unsafe { data_ptr.add(src_row_index * abs_stride) };
-                let dst_row = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+                let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
                 for x in 0..width as usize {
                     // RGB32 is B, G, R, X in memory.
                     let src = unsafe { src_row.add(x * 4) };
@@ -485,16 +569,22 @@ pub(crate) fn run_video(
     let mut play_start: Option<Instant> = None;
     let mut paused_at: Option<Instant> = None;
     let mut paused_total = Duration::ZERO;
+    // A wallpaper that is already paused when it starts still paints its first
+    // frame, then freezes until playback resumes.
+    let mut painted_once = false;
 
     'outer: loop {
-        if control.is_stopped() {
+        if pump_messages() || control.is_stopped() {
             break;
         }
-        if control.is_paused() {
+        if control.is_paused() && painted_once {
             if paused_at.is_none() {
                 paused_at = Some(Instant::now());
             }
-            std::thread::sleep(Duration::from_millis(8));
+            // Keep pumping while paused so the window stays responsive.
+            if !sleep_pumped(&control, Duration::from_millis(10)) {
+                break;
+            }
             continue;
         }
         if let Some(paused) = paused_at.take() {
@@ -522,7 +612,9 @@ pub(crate) fn run_video(
                     break;
                 }
                 ReadOutcome::Skipped => {
-                    std::thread::sleep(Duration::from_millis(1));
+                    if !sleep_pumped(&control, Duration::from_millis(1)) {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -532,43 +624,51 @@ pub(crate) fn run_video(
             continue;
         };
 
-        // Hold the pending frame until its presentation time. Pauses extend the
-        // deadline so playback resumes exactly where it stopped.
-        loop {
-            if control.is_stopped() {
-                break 'outer;
-            }
-            if control.is_paused() {
-                if paused_at.is_none() {
-                    paused_at = Some(Instant::now());
+        // The very first frame bypasses pacing and pause so a wallpaper that
+        // starts paused is still visible (frozen) instead of blank.
+        let show_first = !painted_once && control.is_paused();
+        if !show_first {
+            // Hold the pending frame until its presentation time. Pauses extend
+            // the deadline so playback resumes exactly where it stopped.
+            loop {
+                if pump_messages() || control.is_stopped() {
+                    break 'outer;
                 }
-                std::thread::sleep(Duration::from_millis(8));
-                continue;
+                if control.is_paused() {
+                    if paused_at.is_none() {
+                        paused_at = Some(Instant::now());
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+                if let Some(paused) = paused_at.take() {
+                    paused_total += paused.elapsed();
+                }
+                let origin = play_start.unwrap_or_else(Instant::now);
+                let deadline = origin + media_time + paused_total;
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline - now;
+                if remaining > Duration::from_millis(3) {
+                    std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    std::thread::sleep(remaining);
+                }
             }
-            if let Some(paused) = paused_at.take() {
-                paused_total += paused.elapsed();
-            }
-            let origin = play_start.unwrap_or_else(Instant::now);
-            let deadline = origin + media_time + paused_total;
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let remaining = deadline - now;
-            if remaining > Duration::from_millis(3) {
-                std::thread::sleep(Duration::from_millis(2));
-            } else {
-                std::thread::sleep(remaining);
-            }
-        }
 
-        // Enforce the per-monitor FPS cap. If this returns false because of a
-        // pause or stop, keep the pending frame for the next iteration.
-        if !pacer.wait(&control) {
-            if control.is_stopped() {
+            // Enforce the per-monitor FPS cap. If this returns false because of
+            // a pause or stop, keep the pending frame for the next iteration.
+            if !pacer.wait(&control) {
+                if control.is_stopped() {
+                    break;
+                }
+                continue 'outer;
+            }
+            if pump_messages() {
                 break;
             }
-            continue 'outer;
         }
 
         let Some(frame) = pending.take() else {
@@ -577,6 +677,7 @@ pub(crate) fn run_video(
         let (width, height) = reader.dimensions();
         presenter.set_texture(width, height, &frame.rgba)?;
         render_with_recovery(&mut presenter, hwnd)?;
+        painted_once = true;
     }
 
     Ok(())

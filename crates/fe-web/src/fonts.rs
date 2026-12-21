@@ -116,7 +116,9 @@ type GlyphKey = (u8, char, u32);
 fn glyph(font_id: u8, ch: char, size: f32) -> Glyph {
     static CACHE: OnceLock<Mutex<HashMap<GlyphKey, Glyph>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let size_q = ((size * 4.0).round().max(4.0)) as u32;
+    // Cap the raster size (1024 px) and quantise to 1/4 px. Huge CSS font
+    // sizes therefore cannot allocate gigabyte glyph bitmaps.
+    let size_q = ((size * 4.0).round().clamp(4.0, 4096.0)) as u32;
     let key = (font_id, ch, size_q);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(g) = guard.get(&key) {
@@ -132,7 +134,9 @@ fn glyph(font_id: u8, ch: char, size: f32) -> Glyph {
         _ => &set.mono_medium,
     };
     let (metrics, bitmap) = font.rasterize(ch, size_q as f32 / 4.0);
-    if guard.len() > 8192 {
+    // Bound the cache: clear it when it has too many entries or holds more
+    // than ~24 MiB of glyph bitmaps.
+    if guard.len() > 2048 || guard.values().map(|g| g.1.len()).sum::<usize>() > 24 * 1024 * 1024 {
         guard.clear();
     }
     let glyph: Glyph = Arc::new((metrics, bitmap));
@@ -194,17 +198,25 @@ fn draw_direct(
         if !ch.is_whitespace() {
             let glyph = glyph(font_id, ch, size);
             let (metrics, bitmap) = glyph.as_ref();
-            let gx = x.round() as i32 + metrics.xmin;
-            let gy = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
-            if metrics.width > 0 && metrics.height > 0 {
+            // Saturating arithmetic: text positioned at extreme coordinates
+            // must not overflow i32 (which panics in debug builds).
+            let gx = (x.round() as i32).saturating_add(metrics.xmin);
+            let gy = (baseline.round() as i32)
+                .saturating_sub(metrics.ymin)
+                .saturating_sub(metrics.height as i32);
+            let on_screen = gx < pw
+                && gy < ph
+                && gx.saturating_add(metrics.width as i32) > 0
+                && gy.saturating_add(metrics.height as i32) > 0;
+            if metrics.width > 0 && metrics.height > 0 && on_screen {
                 for row in 0..metrics.height {
-                    let py = gy + row as i32;
+                    let py = gy.saturating_add(row as i32);
                     if py < 0 || py >= ph {
                         continue;
                     }
                     let row_start = row * metrics.width;
                     for col in 0..metrics.width {
-                        let px = gx + col as i32;
+                        let px = gx.saturating_add(col as i32);
                         if px < 0 || px >= pw {
                             continue;
                         }
@@ -234,13 +246,19 @@ fn draw_direct(
 }
 
 fn render_layer(text: &str, spec: &TextSpec, color: Color, alpha: f32) -> Option<(Pixmap, f32, f32)> {
+    // Bound the off-screen layer: transformed text is laid out into a pixmap
+    // first, so a long string at a huge font size would otherwise allocate
+    // hundreds of megabytes.
+    const MAX_LAYER_W: u32 = 4096;
+    const MAX_LAYER_H: u32 = 1024;
+    let spec = &TextSpec { size: spec.size.max(0.1).min(1024.0), ..*spec };
     let (font, font_id) = pick(spec.weight, spec.mono);
-    let size = spec.size.max(0.1);
+    let size = spec.size;
     let width = measure(text, spec).ceil() + spec.size.ceil() + 4.0;
     let (ascent, descent, _) = line_metrics(spec);
     let height = (ascent + descent).ceil() + 4.0;
-    let w = (width.max(1.0) as u32).min(8192);
-    let h = (height.max(1.0) as u32).min(8192);
+    let w = width.max(1.0).min(MAX_LAYER_W as f32) as u32;
+    let h = height.max(1.0).min(MAX_LAYER_H as f32) as u32;
     let mut layer = Pixmap::new(w, h)?;
     let baseline = ascent + 2.0;
     let sr = color.r * 255.0;
@@ -262,15 +280,26 @@ fn render_layer(text: &str, spec: &TextSpec, color: Color, alpha: f32) -> Option
         if !ch.is_whitespace() {
             let glyph = glyph(font_id, ch, size);
             let (metrics, bitmap) = glyph.as_ref();
-            let gx = x.round() as i32 + metrics.xmin;
-            let gy = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
+            let gx = (x.round() as i32).saturating_add(metrics.xmin);
+            let gy = (baseline.round() as i32)
+                .saturating_sub(metrics.ymin)
+                .saturating_sub(metrics.height as i32);
+            let on_screen = gx < pw
+                && gy < ph
+                && gx.saturating_add(metrics.width as i32) > 0
+                && gy.saturating_add(metrics.height as i32) > 0;
+            if !on_screen {
+                x += adv + spec.letter_spacing;
+                prev = Some(ch);
+                continue;
+            }
             for row in 0..metrics.height {
-                let py = gy + row as i32;
+                let py = gy.saturating_add(row as i32);
                 if py < 0 || py >= ph {
                     continue;
                 }
                 for col in 0..metrics.width {
-                    let px = gx + col as i32;
+                    let px = gx.saturating_add(col as i32);
                     if px < 0 || px >= pw {
                         continue;
                     }
@@ -355,6 +384,25 @@ mod tests {
         draw_text(&mut blank, "", 0.0, 20.0, Color::WHITE, 1.0, &spec, Transform::identity(), None);
         draw_text(&mut blank, "x", 0.0, 20.0, Color::TRANSPARENT, 1.0, &spec, Transform::identity(), None);
         assert!(blank.data().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn extreme_coordinates_and_huge_sizes_do_not_panic() {
+        let mut pixmap = Pixmap::new(64, 32).unwrap();
+        let spec = TextSpec { size: 16.0, weight: 400, mono: false, letter_spacing: 0.0 };
+        draw_text(&mut pixmap, "Hi", 1.0e30, 1.0e30, Color::WHITE, 1.0, &spec, Transform::identity(), None);
+        draw_text(&mut pixmap, "Hi", -1.0e30, -1.0e30, Color::WHITE, 1.0, &spec, Transform::identity(), None);
+        assert!(pixmap.data().iter().all(|&b| b == 0));
+        // Huge font sizes are clamped when rasterising and when building the
+        // transformed layer, so they never allocate giant buffers.
+        let huge = TextSpec { size: 100_000.0, weight: 700, mono: false, letter_spacing: 0.0 };
+        draw_text(&mut pixmap, "M", 2.0, 30.0, Color::WHITE, 1.0, &huge, Transform::identity(), None);
+        let rotated = Transform::from_rotate_at(20.0, 10.0, 10.0);
+        draw_text(&mut pixmap, "MMMMMMMM", 0.0, 10.0, Color::WHITE, 1.0, &huge, rotated, None);
+        assert!(measure("wide", &huge).is_finite());
+        let nan = TextSpec { size: f32::NAN, weight: 400, mono: false, letter_spacing: 0.0 };
+        draw_text(&mut pixmap, "ok", 0.0, 10.0, Color::WHITE, 1.0, &nan, Transform::identity(), None);
+        assert!(measure("ok", &nan).is_finite());
     }
 
     #[test]

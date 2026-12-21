@@ -1,10 +1,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::project::is_safe_relative_path;
+use crate::project::resolve_contained_file;
 use crate::{
     library_dir, Config, CoreError, Project, ValidationReport, WallpaperType,
 };
+
+/// Deepest folder nesting accepted while copying a wallpaper into the library.
+const MAX_COPY_DEPTH: usize = 64;
+/// Upper bound for the generated folder name (leaves room for a `-N` suffix).
+const MAX_SLUG_LEN: usize = 64;
+/// How many `-N` suffixes are tried before giving up.
+const MAX_ID_ATTEMPTS: u32 = 100_000;
 
 /// A wallpaper found in a library folder.
 #[derive(Debug, Clone)]
@@ -42,7 +49,10 @@ impl Library {
         let mut used_ids: HashSet<String> = HashSet::new();
 
         for dir in dirs {
-            if !seen_dirs.insert(dir.clone()) {
+            // Dedup roots by their canonical path so `library` and `library/`
+            // (or a relative alias) are not scanned twice.
+            let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            if !seen_dirs.insert(key) {
                 continue;
             }
             let Ok(read_dir) = std::fs::read_dir(dir) else {
@@ -114,6 +124,10 @@ fn build_entry(folder: PathBuf, id: String, project: Project) -> LibraryEntry {
     let description = project.description.clone().unwrap_or_default();
     let wallpaper_type = project.wallpaper_type.clone();
 
+    // Preview candidates in order: explicit `preview`, `thumbnail`, then the
+    // conventional names Wallpaper Engine exports use. Every candidate must
+    // resolve to a regular file inside the wallpaper folder (symlinks that
+    // escape the folder are ignored).
     let mut preview = None;
     let mut candidates: Vec<&str> = Vec::new();
     if let Some(rel) = project.preview.as_deref() {
@@ -122,32 +136,32 @@ fn build_entry(folder: PathBuf, id: String, project: Project) -> LibraryEntry {
     if let Some(rel) = project.thumbnail.as_deref() {
         candidates.push(rel);
     }
-    candidates.extend(["preview.jpg", "preview.jpeg", "preview.png", "preview.webp"]);
+    candidates.extend([
+        "preview.jpg",
+        "preview.jpeg",
+        "preview.png",
+        "preview.webp",
+        "preview.gif",
+        "preview.bmp",
+    ]);
     for rel in candidates {
-        if is_safe_relative_path(rel) {
-            let path = folder.join(rel);
-            if path.is_file() {
-                preview = Some(path);
-                break;
-            }
+        if let Some(path) = resolve_contained_file(&folder, rel) {
+            preview = Some(path);
+            break;
         }
     }
 
     let mut content_file = None;
     if wallpaper_type.is_supported() {
         if wallpaper_type == WallpaperType::Scene {
-            let pkg = folder.join("scene.pkg");
-            if pkg.is_file() {
+            if let Some(pkg) = resolve_contained_file(&folder, "scene.pkg") {
                 content_file = Some(pkg);
             }
         }
         if content_file.is_none() {
             if let Some(file) = project.file.as_deref() {
-                if is_safe_relative_path(file) {
-                    let path = folder.join(file);
-                    if path.is_file() {
-                        content_file = Some(path);
-                    }
+                if let Some(path) = resolve_contained_file(&folder, file) {
+                    content_file = Some(path);
                 }
             }
         }
@@ -185,52 +199,121 @@ pub fn slugify(input: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn unique_destination(root: &Path, slug: &str) -> PathBuf {
+/// Bounded, filesystem-safe version of a slug for use as a folder name.
+fn safe_folder_slug(slug: &str) -> String {
     let base = if slug.is_empty() { "wallpaper" } else { slug };
-    let mut n = 1;
-    loop {
-        let name = if n == 1 {
-            base.to_string()
-        } else {
-            format!("{base}-{n}")
-        };
-        let candidate = root.join(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-        n += 1;
+    let mut cut = base.len().min(MAX_SLUG_LEN);
+    while cut > 0 && !base.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let trimmed = base[..cut].trim_end_matches('-');
+    if trimmed.is_empty() {
+        "wallpaper".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
-fn copy_regular_files(src: &Path, dst: &Path) -> Result<(), CoreError> {
+/// Atomically creates a fresh folder `root/<slug>[-N]`. `create_dir` fails with
+/// `AlreadyExists` for existing folders, files and symlinks, so two imports can
+/// never pick the same destination.
+fn create_unique_destination(root: &Path, slug: &str) -> Result<PathBuf, CoreError> {
+    let base = safe_folder_slug(slug);
+    for n in 1..=MAX_ID_ATTEMPTS {
+        let name = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        let candidate = root.join(&name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(CoreError::InvalidInput(
+        "could not find a free folder name in the library".into(),
+    ))
+}
+
+/// State shared by the recursive copy so cycles and escaping links cannot
+/// loop forever or pull in files from outside the source folder.
+struct CopyState {
+    /// Canonical path of the folder being imported.
+    root: PathBuf,
+    /// Canonical directories currently on the recursion stack.
+    active: HashSet<PathBuf>,
+    depth: usize,
+}
+
+fn copy_dir_contents(src: &Path, dst: &Path, state: &mut CopyState) -> Result<(), CoreError> {
+    if state.depth > MAX_COPY_DEPTH {
+        return Err(CoreError::InvalidInput(
+            "wallpaper folder is nested too deeply".into(),
+        ));
+    }
     std::fs::create_dir_all(dst)?;
-    let mut children: Vec<PathBuf> = std::fs::read_dir(src)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(src)? {
+        children.push(entry?.path());
+    }
     children.sort();
     for child in children {
         let meta = std::fs::symlink_metadata(&child)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let name = child
-                .file_name()
-                .ok_or_else(|| CoreError::InvalidInput("invalid folder entry".into()))?;
-            copy_regular_files(&child, &dst.join(name))?;
-        } else if meta.is_file() {
-            let name = child
-                .file_name()
-                .ok_or_else(|| CoreError::InvalidInput("invalid file entry".into()))?;
-            std::fs::copy(&child, dst.join(name))?;
+        let name = child
+            .file_name()
+            .ok_or_else(|| CoreError::InvalidInput("invalid folder entry".into()))?
+            .to_os_string();
+        let target = dst.join(&name);
+
+        // Follow symlinks only when they stay inside the imported folder, so
+        // a link to C:\Windows or a junction cannot leak files into the
+        // library. Special files (pipes, sockets, devices) are skipped.
+        let real = if meta.file_type().is_symlink() {
+            match std::fs::canonicalize(&child) {
+                Ok(real) if real.starts_with(&state.root) => real,
+                _ => continue,
+            }
+        } else {
+            child.clone()
+        };
+        let real_meta = if real == child {
+            meta
+        } else {
+            match std::fs::metadata(&real) {
+                Ok(m) => m,
+                Err(_) => continue,
+            }
+        };
+
+        if real_meta.is_dir() {
+            let canonical = std::fs::canonicalize(&real)?;
+            if !canonical.starts_with(&state.root) || !state.active.insert(canonical.clone()) {
+                continue;
+            }
+            state.depth += 1;
+            let result = copy_dir_contents(&real, &target, state);
+            state.depth -= 1;
+            state.active.remove(&canonical);
+            result?;
+        } else if real_meta.is_file() {
+            std::fs::copy(&real, &target)?;
         }
     }
     Ok(())
 }
 
+fn validation_error(report: &ValidationReport) -> CoreError {
+    let messages: Vec<String> = report
+        .errors()
+        .map(|i| format!("{}: {}", i.code, i.message))
+        .collect();
+    CoreError::Validation(messages.join("; "))
+}
+
 /// Imports a wallpaper folder or a bare video/image file into the library.
-/// Existing folders are never overwritten.
+/// Existing folders are never overwritten; a failed import is rolled back.
 pub fn import_wallpaper(config: &mut Config, source: &Path) -> Result<LibraryEntry, CoreError> {
     let _ = config;
     let root = library_dir();
@@ -269,31 +352,48 @@ pub fn import_wallpaper(config: &mut Config, source: &Path) -> Result<LibraryEnt
             .and_then(|s| s.to_str())
             .ok_or_else(|| CoreError::InvalidInput("source file has no usable name".into()))?
             .to_string();
-        let slug = slugify(stem);
-        let dest = unique_destination(&root, &slug);
-        std::fs::create_dir_all(&dest)?;
-        std::fs::copy(source, dest.join(&file_name))?;
-        let project = Project {
-            title: Some(stem.to_string()),
-            wallpaper_type: kind.clone(),
-            file: Some(file_name.clone()),
-            preview: if kind == WallpaperType::Image {
-                Some(file_name)
-            } else {
-                None
-            },
-            ..Project::default()
-        };
-        std::fs::write(
-            dest.join("project.json"),
-            format!("{}\n", serde_json::to_string_pretty(&project)?),
-        )?;
+        let dest = create_unique_destination(&root, &slugify(stem))?;
+        let result: Result<(), CoreError> = (|| {
+            std::fs::copy(source, dest.join(&file_name))?;
+            let project = Project {
+                title: Some(stem.to_string()),
+                wallpaper_type: kind.clone(),
+                file: Some(file_name.clone()),
+                preview: if kind == WallpaperType::Image {
+                    Some(file_name.clone())
+                } else {
+                    None
+                },
+                ..Project::default()
+            };
+            std::fs::write(
+                dest.join("project.json"),
+                format!("{}\n", serde_json::to_string_pretty(&project)?),
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(err);
+        }
         let id = dest
             .file_name()
             .and_then(|n| n.to_str())
             .map(slugify)
             .unwrap_or_else(|| "wallpaper".into());
-        return Ok(build_entry(dest, id, project));
+        let project = match Project::load(&dest.join("project.json")) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(err);
+            }
+        };
+        let entry = build_entry(dest.clone(), id, project);
+        if !entry.valid {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(validation_error(&entry.report));
+        }
+        return Ok(entry);
     }
 
     if !meta.is_dir() {
@@ -313,25 +413,48 @@ pub fn import_wallpaper(config: &mut Config, source: &Path) -> Result<LibraryEnt
     let project = Project::load(&project_path)?;
     let report = project.validate(source);
     if !report.is_valid() {
-        let messages: Vec<String> = report
-            .errors()
-            .map(|i| format!("{}: {}", i.code, i.message))
-            .collect();
-        return Err(CoreError::Validation(messages.join("; ")));
+        return Err(validation_error(&report));
     }
 
+    let src_canon = std::fs::canonicalize(source)?;
     let folder_name = source
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("wallpaper");
-    let dest = unique_destination(&root, &slugify(folder_name));
-    copy_regular_files(source, &dest)?;
+    let dest = create_unique_destination(&root, &slugify(folder_name))?;
+    let dest_canon = std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+    // Importing a folder that contains the library itself (for example the
+    // user's home folder) would copy the new destination into itself forever.
+    if dest_canon.starts_with(&src_canon) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(CoreError::InvalidInput(format!(
+            "cannot import '{}': it contains the RustPaper library folder",
+            source.display()
+        )));
+    }
+    let mut state = CopyState {
+        root: src_canon.clone(),
+        active: HashSet::new(),
+        depth: 0,
+    };
+    state.active.insert(src_canon.clone());
+    if let Err(err) = copy_dir_contents(&src_canon, &dest_canon, &mut state) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(err);
+    }
     let id = dest
         .file_name()
         .and_then(|n| n.to_str())
         .map(slugify)
         .unwrap_or_else(|| "wallpaper".into());
-    Ok(build_entry(dest, id, project))
+    let entry = build_entry(dest.clone(), id, project);
+    if !entry.valid {
+        // The copy skipped something the source had (for example a symlinked
+        // content file); roll back rather than leaving a broken entry behind.
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(validation_error(&entry.report));
+    }
+    Ok(entry)
 }
 
 #[allow(dead_code)]
@@ -571,5 +694,128 @@ mod tests {
         // imported project.json is loadable
         let p = Project::load(&home.join("library/ocean-loop/project.json")).unwrap();
         assert_eq!(p.title.as_deref(), Some("Ocean Loop"));
+    }
+
+    #[test]
+    fn scan_dedups_equivalent_roots_and_picks_gif_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let wall = root.path().join("walls").join("gif-wall");
+        write_project(&wall, r#"{"title":"Gif Wall","type":"image","file":"art.png"}"#);
+        fs::write(wall.join("art.png"), "x").unwrap();
+        fs::write(wall.join("preview.gif"), "GIF89a").unwrap();
+        let walls = root.path().join("walls");
+        let lib = Library::scan_dirs(&[walls.clone(), walls.join("."), walls.clone()]);
+        assert_eq!(lib.entries.len(), 1);
+        assert_eq!(lib.entries[0].preview.as_deref(), Some(wall.join("preview.gif").as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_ignores_preview_and_content_links_outside_the_folder() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.png"), "x").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let wall = root.path().join("linked");
+        write_project(&wall, r#"{"title":"Linked","type":"image","file":"art.png"}"#);
+        fs::write(wall.join("art.png"), "x").unwrap();
+        symlink(outside.path().join("secret.png"), wall.join("preview.png")).unwrap();
+        let lib = Library::scan_dirs(&[root.path().to_path_buf()]);
+        let entry = lib.find("linked").unwrap();
+        assert!(entry.valid, "art.png is a real file; the preview link is ignored");
+        assert_eq!(entry.preview, None, "preview symlink outside the folder is never used");
+        assert_eq!(entry.content_file.as_deref(), Some(wall.join("art.png").as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_follows_internal_links_and_skips_escaping_or_cyclic_ones() {
+        use std::os::unix::fs::symlink;
+        let _lock = ENV_LOCK.lock().unwrap();
+        let (_guard, home) = HomeGuard::new();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        let src_root = tempfile::tempdir().unwrap();
+        let src = src_root.path().join("Links");
+        write_project(&src, r#"{"title":"Links","type":"web","file":"index.html"}"#);
+        fs::write(src.join("index.html"), "<html></html>").unwrap();
+        fs::write(src.join("app.js"), "console.log(1)").unwrap();
+        symlink(src.join("app.js"), src.join("alias.js")).unwrap();
+        symlink(outside.path().join("secret.txt"), src.join("escape.txt")).unwrap();
+        symlink(&src, src.join("loop")).unwrap();
+
+        let mut cfg = Config::default();
+        let entry = import_wallpaper(&mut cfg, &src).unwrap();
+        assert!(entry.valid, "{:?}", entry.report.issues);
+        let dest = home.join("library").join("links");
+        assert_eq!(fs::read_to_string(dest.join("alias.js")).unwrap(), "console.log(1)");
+        assert!(!dest.join("escape.txt").exists(), "escaping symlink is skipped");
+        assert!(!dest.join("loop").exists(), "cyclic symlink is skipped");
+        assert_eq!(fs::read_to_string(dest.join("index.html")).unwrap(), "<html></html>");
+    }
+
+    #[test]
+    fn import_rejects_a_folder_that_contains_the_library() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let (_guard, home) = HomeGuard::new();
+        // The source folder is the home folder itself; the library lives inside it.
+        write_project(&home, r#"{"title":"Whole Home","type":"web","file":"index.html"}"#);
+        fs::write(home.join("index.html"), "<html></html>").unwrap();
+        let mut cfg = Config::default();
+        let err = import_wallpaper(&mut cfg, &home).unwrap_err();
+        assert!(err.to_string().contains("contains the RustPaper library folder"), "{err}");
+        let leftovers: Vec<_> = fs::read_dir(home.join("library")).unwrap().collect();
+        assert!(leftovers.is_empty(), "no partial destination folder is left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_is_rolled_back() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1) == 0 {
+            return; // root ignores the permission bits used to force a failure
+        }
+        let _lock = ENV_LOCK.lock().unwrap();
+        let (_guard, home) = HomeGuard::new();
+        let src_root = tempfile::tempdir().unwrap();
+        let src = src_root.path().join("Locked");
+        write_project(&src, r#"{"title":"Locked","type":"web","file":"index.html"}"#);
+        fs::write(src.join("index.html"), "<html></html>").unwrap();
+        let locked = src.join("private");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("data.bin"), "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut cfg = Config::default();
+        let result = import_wallpaper(&mut cfg, &src);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "unreadable folder makes the import fail");
+        let leftovers: Vec<_> = fs::read_dir(home.join("library")).unwrap().collect();
+        assert!(leftovers.is_empty(), "partial copy is removed on failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_file_with_unsafe_name_is_rejected_and_rolled_back() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let (_guard, home) = HomeGuard::new();
+        let src_root = tempfile::tempdir().unwrap();
+        // "NUL.mp4" cannot exist on Windows; importing it on Linux must not
+        // produce an entry that Windows would resolve to a device or reject.
+        let hostile = src_root.path().join("NUL.mp4");
+        fs::write(&hostile, b"x").unwrap();
+        let mut cfg = Config::default();
+        let err = import_wallpaper(&mut cfg, &hostile).unwrap_err();
+        assert!(matches!(err, CoreError::Validation(_)), "{err:?}");
+        let leftovers: Vec<_> = fs::read_dir(home.join("library")).unwrap().collect();
+        assert!(leftovers.is_empty());
+
+        // A very long file name still produces a short, valid id.
+        let long = src_root.path().join(format!("{}.mp4", "a".repeat(180)));
+        fs::write(&long, b"x").unwrap();
+        let entry = import_wallpaper(&mut cfg, &long).unwrap();
+        assert!(entry.id.len() <= MAX_SLUG_LEN + 2);
+        assert!(entry.folder.is_dir());
+        assert!(entry.valid, "{:?}", entry.report.issues);
     }
 }

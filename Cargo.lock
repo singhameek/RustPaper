@@ -1054,7 +1054,6 @@ dependencies = [
 name = "fe-host"
 version = "0.1.0"
 dependencies = [
- "env_logger",
  "fe-audio",
  "fe-core",
  "fe-pkg",

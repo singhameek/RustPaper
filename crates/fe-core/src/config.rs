@@ -1,5 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +11,43 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_FPS_CAP: u32 = 60;
 pub const MIN_FPS_CAP: u32 = 10;
 pub const MAX_FPS_CAP: u32 = 240;
+
+/// Largest config file accepted from disk. A real `config.json` is a few KiB;
+/// the cap keeps a broken or hostile file from exhausting memory.
+const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LIBRARY_FOLDERS: usize = 256;
+const MAX_ASSIGNMENTS: usize = 4096;
+const MAX_PRESETS: usize = 256;
+const MAX_KEY_LEN: usize = 512;
+const MAX_VALUE_LEN: usize = 256;
+
+/// Monitor ids, preset names and wallpaper ids are short single-line strings.
+/// Empty or control-character entries are dropped instead of being persisted.
+fn valid_key(key: &str) -> bool {
+    !key.trim().is_empty() && key.len() <= MAX_KEY_LEN && !key.chars().any(|c| c.is_control())
+}
+
+fn valid_value(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_VALUE_LEN
+        && !value.chars().any(|c| c.is_control())
+}
+
+/// Keeps a deterministic subset of a `BTreeMap` when it grew past `limit`.
+fn truncate_map<V>(map: &mut BTreeMap<String, V>, limit: usize) {
+    if map.len() <= limit {
+        return;
+    }
+    let extra: Vec<String> = map.keys().skip(limit).cloned().collect();
+    for key in extra {
+        map.remove(&key);
+    }
+}
+
+fn truncate_assignments(map: &mut BTreeMap<String, String>) {
+    map.retain(|k, v| valid_key(k) && valid_value(v));
+    truncate_map(map, MAX_ASSIGNMENTS);
+}
 
 /// Rules that pause wallpapers automatically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,15 +97,46 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Loads a config file. A missing file gives the default config; broken
-    /// JSON is an error so callers can keep the previous config.
+    /// Loads a config file. A missing or empty file gives the default config;
+    /// broken JSON is an error so callers can keep the previous config.
     pub fn load(path: &Path) -> Result<Self, CoreError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err.into()),
         };
-        let mut config: Config = serde_json::from_str(&text)?;
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "config path {} is a directory",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "config file {} is too large ({} bytes, limit {} bytes)",
+                path.display(),
+                meta.len(),
+                MAX_CONFIG_BYTES
+            )));
+        }
+        // Read with a hard cap so a file that grows while we read it cannot
+        // exhaust memory either.
+        let mut text = String::new();
+        file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "config file {} is too large (limit {} bytes)",
+                path.display(),
+                MAX_CONFIG_BYTES
+            )));
+        }
+        // Notepad and other Windows editors may prepend a UTF-8 byte order mark.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        let mut config: Config = serde_json::from_str(text)?;
         config.sanitize();
         Ok(config)
     }
@@ -75,31 +145,85 @@ impl Config {
         Self::load(&config_path())
     }
 
-    /// Saves atomically: write a temp file next to the target, then rename.
+    /// Saves atomically: write a uniquely named temp file next to the target,
+    /// flush it to disk, then rename it over the target. A failed save never
+    /// leaves a temp file behind and never truncates the previous config.
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
         let mut clean = self.clone();
         clean.sanitize();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "config path {} is a directory",
+                path.display()
+            )));
         }
         let json = serde_json::to_string_pretty(&clean)?;
         let file_name = path
             .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.json");
-        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        {
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "config.json".to_string());
+
+        // Create the temp file exclusively so two concurrent saves (or a
+        // leftover temp from a crashed process) never share a file.
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_file_name(format!(
+                ".{file_name}.{}.{}.{}.tmp",
+                std::process::id(),
+                nonce,
+                attempt
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let Some((tmp, mut file)) = created else {
+            return Err(CoreError::InvalidInput(format!(
+                "could not create a temporary file next to {}",
+                path.display()
+            )));
+        };
+
+        let write_result: std::io::Result<()> = (|| {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
             file.write_all(json.as_bytes())?;
             file.write_all(b"\n")?;
             file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
         }
         if let Err(err) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
+        }
+        // Best effort: flush the directory entry so the rename survives a
+        // sudden power loss. Not supported on Windows.
+        #[cfg(unix)]
+        if let Some(parent) = parent {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
         Ok(())
     }
@@ -108,9 +232,32 @@ impl Config {
         self.save(&config_path())
     }
 
+    /// Brings a loaded or about-to-be-saved config into a safe canonical shape:
+    /// clamps the FPS cap, drops malformed assignments and presets, and
+    /// removes duplicate or empty library folders.
     fn sanitize(&mut self) {
         self.version = CONFIG_VERSION;
         self.fps_cap = self.fps_cap.clamp(MIN_FPS_CAP, MAX_FPS_CAP);
+
+        let mut seen_folders: HashSet<PathBuf> = HashSet::new();
+        self.library_folders.retain(|folder| {
+            let usable = !folder.as_os_str().is_empty()
+                && !folder
+                    .to_string_lossy()
+                    .chars()
+                    .any(|c| c == '\0' || (c.is_control() && c != '\t'))
+                && seen_folders.insert(folder.clone());
+            usable
+        });
+        self.library_folders.truncate(MAX_LIBRARY_FOLDERS);
+
+        truncate_assignments(&mut self.assignments);
+
+        self.presets.retain(|name, _| valid_key(name));
+        for saved in self.presets.values_mut() {
+            truncate_assignments(saved);
+        }
+        truncate_map(&mut self.presets, MAX_PRESETS);
     }
 
     pub fn effective_fps_cap(&self) -> u32 {
@@ -139,14 +286,26 @@ impl Config {
             .map(String::as_str)
     }
 
-    /// Stores a copy of the current assignments under `name`.
+    /// Stores a copy of the current assignments under `name`. Blank or
+    /// oversized names are ignored.
     pub fn save_preset(&mut self, name: &str) {
-        self.presets.insert(name.to_string(), self.assignments.clone());
+        let name = name.trim();
+        if !valid_key(name) {
+            return;
+        }
+        let mut saved = self.assignments.clone();
+        truncate_assignments(&mut saved);
+        if !self.presets.contains_key(name) && self.presets.len() >= MAX_PRESETS {
+            return;
+        }
+        self.presets.insert(name.to_string(), saved);
     }
 
     /// Replaces the current assignments with a saved preset.
     pub fn apply_preset(&mut self, name: &str) -> bool {
-        if let Some(saved) = self.presets.get(name).cloned() {
+        if let Some(saved) = self.presets.get(name.trim()).cloned() {
+            let mut saved = saved;
+            truncate_assignments(&mut saved);
             self.assignments = saved;
             true
         } else {
@@ -308,6 +467,101 @@ mod tests {
         c.set_assignment("A", "changed");
         assert!(c.apply_preset("work"));
         assert_eq!(c.assignment_for("A"), Some("one"));
+        // Blank names are ignored.
+        c.save_preset("   ");
+        assert!(!c.presets.contains_key(""));
+        assert!(!c.apply_preset("  "));
+    }
+
+    #[test]
+    fn load_accepts_bom_empty_and_rejects_oversized_or_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        std::fs::write(&path, "\u{feff}{\"fps_cap\": 90}").unwrap();
+        assert_eq!(Config::load(&path).unwrap().fps_cap, 90);
+
+        std::fs::write(&path, "  \n\t").unwrap();
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+
+        // A directory is reported instead of being read as an empty config.
+        assert!(Config::load(dir.path()).is_err());
+
+        // Files over the 8 MiB cap are rejected before parsing.
+        let big = dir.path().join("big.json");
+        let mut data = Vec::new();
+        data.resize(MAX_CONFIG_BYTES as usize + 1, b' ');
+        std::fs::write(&big, &data).unwrap();
+        assert!(matches!(Config::load(&big), Err(CoreError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn sanitize_drops_malformed_entries_and_dedups_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let json = r#"{
+            "library_folders": ["/walls", "", "/walls", "/more"],
+            "assignments": {"": "x", "D1": "  ", "D2": "ok", "bad\u0000key": "x"},
+            "presets": {"  ": {"D1": "x"}, "night": {"D1": "ok", "D2": ""}},
+            "fps_cap": 1000
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(
+            c.library_folders,
+            vec![PathBuf::from("/walls"), PathBuf::from("/more")]
+        );
+        assert_eq!(c.assignments.len(), 1);
+        assert_eq!(c.assignments.get("D2").map(String::as_str), Some("ok"));
+        assert!(!c.presets.contains_key("  "));
+        assert_eq!(c.presets.len(), 1);
+        assert_eq!(c.presets["night"].len(), 1);
+        assert_eq!(c.fps_cap, MAX_FPS_CAP);
+        // Saving writes the same sanitized form.
+        c.save(&path).unwrap();
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded, c);
+    }
+
+    #[test]
+    fn concurrent_saves_never_leave_temp_files_or_corrupt_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut handles = Vec::new();
+        for n in 0..8u32 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..10u32 {
+                    let mut c = Config::default();
+                    c.fps_cap = 30 + (n + round) % 60;
+                    c.set_assignment("D1", &format!("wall-{n}-{round}"));
+                    c.save(&path).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let loaded = Config::load(&path).unwrap();
+        assert!((30..=89).contains(&loaded.fps_cap));
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.json"]);
+    }
+
+    #[test]
+    fn save_to_a_directory_path_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("is-a-dir");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(Config::default().save(&target).is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["is-a-dir"]);
     }
 
     #[test]

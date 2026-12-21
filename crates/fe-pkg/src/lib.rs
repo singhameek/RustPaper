@@ -13,9 +13,11 @@
 //! The reader is tolerant of newer `PKGV` versions but strict about bounds
 //! and unsafe paths.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const MAGIC_PREFIX: &str = "PKGV";
@@ -23,6 +25,12 @@ const DEFAULT_VERSION: &str = "PKGV0005";
 const MAX_ENTRIES: u32 = 1_000_000;
 const MAX_PATH_LEN: u32 = 4096;
 const MAX_VERSION_LEN: u32 = 64;
+/// Largest single entry read or packed into memory. Real scene packages hold
+/// textures and JSON, so this generous cap only stops hostile or corrupt
+/// packages from forcing multi-gigabyte allocations.
+const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+/// Deepest directory nesting `pack_directory` follows.
+const MAX_PACK_DEPTH: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PkgError {
@@ -135,12 +143,12 @@ impl Package {
     }
 
     pub fn read_entry(&self, path: &str) -> Result<Vec<u8>, PkgError> {
+        let key = normalize_lookup(path);
         let index = self
             .entries
             .iter()
-            .position(|e| e.path == normalize_lookup(path))
+            .position(|e| e.path == key)
             .or_else(|| {
-                let key = normalize_lookup(path);
                 self.entries
                     .iter()
                     .position(|e| e.path.eq_ignore_ascii_case(&key))
@@ -153,34 +161,43 @@ impl Package {
         let entry = self
             .entries
             .get(index)
-            .ok_or(PkgError::InvalidIndex(index))?
-            .clone();
+            .ok_or(PkgError::InvalidIndex(index))?;
         self.read_range(entry.offset, entry.size)
     }
 
     fn read_range(&self, offset: u64, size: u64) -> Result<Vec<u8>, PkgError> {
+        if size > MAX_ENTRY_BYTES {
+            return Err(PkgError::InvalidData(format!(
+                "entry is too large to read ({size} bytes, limit {MAX_ENTRY_BYTES})"
+            )));
+        }
         let size_usize = usize::try_from(size)
             .map_err(|_| PkgError::InvalidData("entry is too large for this machine".into()))?;
-        let mut out = vec![0u8; size_usize];
+        let start = self
+            .data_start
+            .checked_add(offset)
+            .ok_or(PkgError::EntryOutOfBounds)?;
+        let end = start.checked_add(size).ok_or(PkgError::EntryOutOfBounds)?;
         match &self.backing {
             Backing::Bytes(bytes) => {
-                let start = usize::try_from(self.data_start + offset)
-                    .map_err(|_| PkgError::EntryOutOfBounds)?;
-                let end = start.checked_add(size_usize).ok_or(PkgError::EntryOutOfBounds)?;
-                if end > bytes.len() {
+                if end > bytes.len() as u64 {
                     return Err(PkgError::EntryOutOfBounds);
                 }
-                out.copy_from_slice(&bytes[start..end]);
+                let start = usize::try_from(start).map_err(|_| PkgError::EntryOutOfBounds)?;
+                let end = usize::try_from(end).map_err(|_| PkgError::EntryOutOfBounds)?;
+                Ok(bytes[start..end].to_vec())
             }
             Backing::File { path, len } => {
-                let start = self
-                    .data_start
-                    .checked_add(offset)
-                    .ok_or(PkgError::EntryOutOfBounds)?;
-                let end = start.checked_add(size).ok_or(PkgError::EntryOutOfBounds)?;
                 if end > *len {
                     return Err(PkgError::EntryOutOfBounds);
                 }
+                // Fallible allocation: a sparse or growing file must not abort
+                // the process through an infallible `vec![0; n]`.
+                let mut out = Vec::new();
+                out.try_reserve_exact(size_usize).map_err(|_| {
+                    PkgError::InvalidData("not enough memory to read entry".into())
+                })?;
+                out.resize(size_usize, 0);
                 let mut file = File::open(path)?;
                 file.seek(SeekFrom::Start(start))?;
                 file.read_exact(&mut out).map_err(|e| {
@@ -190,9 +207,9 @@ impl Package {
                         PkgError::Io(e)
                     }
                 })?;
+                Ok(out)
             }
         }
-        Ok(out)
     }
 }
 
@@ -242,6 +259,7 @@ fn parse_header<R: Read>(
     }
 
     let mut entries: Vec<PackageEntry> = Vec::with_capacity(count as usize);
+    let mut seen: HashSet<String> = HashSet::with_capacity(count as usize);
     for _ in 0..count {
         let path_len = read_u32(reader)?;
         consumed += 4;
@@ -255,6 +273,12 @@ fn parse_header<R: Read>(
         consumed += u64::from(path_len);
         let raw = String::from_utf8(path_bytes).map_err(|_| PkgError::InvalidUtf8)?;
         let path = canonical_entry_path(&raw)?;
+        // Two entries whose names differ only by case would resolve to the same
+        // file when extracted on Windows; reject the package instead of picking
+        // one silently.
+        if !seen.insert(path.to_ascii_lowercase()) {
+            return Err(PkgError::DuplicateEntry(path));
+        }
         let offset = read_u32(reader)?;
         let size = read_u32(reader)?;
         consumed += 8;
@@ -277,12 +301,17 @@ fn parse_header<R: Read>(
 }
 
 /// Validates and normalizes a package entry path. Returns an error for empty,
-/// absolute, drive-prefixed, or parent-traversing paths.
+/// absolute, drive-prefixed, or parent-traversing paths, as well as for names
+/// that are ambiguous or dangerous on Windows (colons, control characters,
+/// reserved device names, trailing dots or spaces).
 pub fn canonical_entry_path(raw: &str) -> Result<String, PkgError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(PkgError::UnsafePath);
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(PkgError::UnsafePath);
+    }
+    if raw.chars().any(|c| c.is_control()) {
         return Err(PkgError::UnsafePath);
     }
     let bytes = raw.as_bytes();
@@ -294,13 +323,47 @@ pub fn canonical_entry_path(raw: &str) -> Result<String, PkgError> {
         match part {
             "" | "." => {}
             ".." => return Err(PkgError::UnsafePath),
-            other => parts.push(other),
+            other => {
+                // A colon creates an alternate data stream on Windows.
+                if other.contains(':') {
+                    return Err(PkgError::UnsafePath);
+                }
+                // Windows strips trailing dots/spaces, which aliases names.
+                if other.ends_with('.') || other.ends_with(' ') {
+                    return Err(PkgError::UnsafePath);
+                }
+                if is_reserved_windows_name(other) {
+                    return Err(PkgError::UnsafePath);
+                }
+                parts.push(other);
+            }
         }
     }
     if parts.is_empty() {
         return Err(PkgError::UnsafePath);
     }
-    Ok(parts.join("/"))
+    let joined = parts.join("/");
+    if joined.len() > MAX_PATH_LEN as usize {
+        return Err(PkgError::UnsafePath);
+    }
+    Ok(joined)
+}
+
+/// Windows device names (`CON`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, ...)
+/// are unusable as regular file names, with or without an extension.
+fn is_reserved_windows_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part);
+    let upper = stem.trim_end_matches(|c| c == ' ' || c == '.').to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
 }
 
 fn normalize_lookup(path: &str) -> String {
@@ -341,10 +404,20 @@ impl PkgBuilder {
 
     pub fn add_file(&mut self, path: &str, data: impl Into<Vec<u8>>) -> Result<(), PkgError> {
         let path = canonical_entry_path(path)?;
+        if self.entries.len() >= MAX_ENTRIES as usize {
+            return Err(PkgError::TooManyEntries);
+        }
         if self.entries.iter().any(|(p, _)| p.eq_ignore_ascii_case(&path)) {
             return Err(PkgError::DuplicateEntry(path));
         }
-        self.entries.push((path, data.into()));
+        let data = data.into();
+        if data.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(PkgError::InvalidData(format!(
+                "entry '{path}' is too large to pack ({} bytes, limit {MAX_ENTRY_BYTES})",
+                data.len()
+            )));
+        }
+        self.entries.push((path, data));
         Ok(())
     }
 
@@ -360,6 +433,7 @@ impl PkgBuilder {
         if !self.version.starts_with(MAGIC_PREFIX)
             || self.version.len() < MAGIC_PREFIX.len()
             || self.version.len() > MAX_VERSION_LEN as usize
+            || self.version.chars().any(|c| c.is_control())
         {
             return Err(PkgError::InvalidVersion(self.version.clone()));
         }
@@ -371,23 +445,48 @@ impl PkgBuilder {
         if self.entries.len() > MAX_ENTRIES as usize {
             return Err(PkgError::TooManyEntries);
         }
-        let mut out = Vec::new();
+        // Validate every entry and compute the final data size before
+        // allocating the output buffer, so an oversized package fails fast.
+        let mut data_size: u64 = 0;
+        let mut header_size: u64 = 8 + self.version.len() as u64;
+        for (path, data) in &self.entries {
+            if path.len() > MAX_PATH_LEN as usize {
+                return Err(PkgError::UnsafePath);
+            }
+            let size = u32::try_from(data.len())
+                .map_err(|_| PkgError::InvalidData(format!("entry '{path}' is larger than 4 GiB")))?;
+            if data.len() as u64 > MAX_ENTRY_BYTES {
+                return Err(PkgError::InvalidData(format!(
+                    "entry '{path}' is too large to pack"
+                )));
+            }
+            data_size = data_size
+                .checked_add(u64::from(size))
+                .ok_or_else(|| PkgError::InvalidData("package data exceeds 4 GiB".into()))?;
+            header_size = header_size
+                .checked_add(12 + path.len() as u64)
+                .ok_or_else(|| PkgError::InvalidData("package header is too large".into()))?;
+        }
+        let total = header_size
+            .checked_add(data_size)
+            .ok_or_else(|| PkgError::InvalidData("package is too large".into()))?;
+        if data_size > u64::from(u32::MAX) || total > u64::from(u32::MAX) {
+            return Err(PkgError::InvalidData("package is too large (4 GiB limit)".into()));
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(total as usize)
+            .map_err(|_| PkgError::InvalidData("not enough memory to build the package".into()))?;
         out.extend_from_slice(&(self.version.len() as u32).to_le_bytes());
         out.extend_from_slice(self.version.as_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         let mut offset: u32 = 0;
         for (path, data) in &self.entries {
-            let size = u32::try_from(data.len())
-                .map_err(|_| PkgError::InvalidData(format!("entry '{path}' is larger than 4 GiB")))?;
-            if path.len() > MAX_PATH_LEN as usize {
-                return Err(PkgError::UnsafePath);
-            }
             out.extend_from_slice(&(path.len() as u32).to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             out.extend_from_slice(&offset.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             offset = offset
-                .checked_add(size)
+                .checked_add(data.len() as u32)
                 .ok_or_else(|| PkgError::InvalidData("package data exceeds 4 GiB".into()))?;
         }
         for (_, data) in &self.entries {
@@ -396,40 +495,144 @@ impl PkgBuilder {
         Ok(out)
     }
 
+    /// Writes the package atomically: temp file next to `path`, sync, rename.
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), PkgError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let bytes = self.build_bytes()?;
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+        if path.is_dir() {
+            return Err(PkgError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is a directory", path.display()),
+            )));
+        }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "scene.pkg".to_string());
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(
+                ".{file_name}.{}.{}.{}.tmp",
+                std::process::id(),
+                nonce,
+                attempt
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => {
+                    created = Some((tmp, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
             }
         }
-        std::fs::write(path, bytes)?;
+        let Some((tmp, mut file)) = created else {
+            return Err(PkgError::InvalidData("could not create a temporary file".into()));
+        };
+        let write_result: std::io::Result<()> = (|| {
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 }
 
 /// Packs every regular file under `dir` into a PKGV0005 package at `out`.
-/// Returns the number of files packed. Symlinks are skipped.
+/// Returns the number of files packed. Symlinks and links that leave `dir`
+/// are skipped, and an output file inside `dir` is never packed into itself.
 pub fn pack_directory(dir: impl AsRef<Path>, out: impl AsRef<Path>) -> Result<usize, PkgError> {
     let dir = dir.as_ref();
+    let out = out.as_ref();
+    let root = std::fs::canonicalize(dir)?;
+    if !root.is_dir() {
+        return Err(PkgError::InvalidData(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    let exclude = canonical_target(out);
     let mut builder = PkgBuilder::new();
-    collect_into_builder(dir, "", &mut builder)?;
+    let mut state = CollectState {
+        root: root.clone(),
+        active: HashSet::new(),
+        exclude,
+        depth: 0,
+    };
+    state.active.insert(root.clone());
+    collect_into_builder(&root, "", &mut builder, &mut state)?;
     let count = builder.len();
     builder.write(out)?;
     Ok(count)
 }
 
-fn collect_into_builder(dir: &Path, prefix: &str, builder: &mut PkgBuilder) -> Result<(), PkgError> {
-    let mut children: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
+/// Best-effort canonical path for an output file that may not exist yet.
+fn canonical_target(out: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(out) {
+        return Some(canon);
+    }
+    let file = out.file_name()?;
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(std::fs::canonicalize(parent).ok()?.join(file))
+}
+
+struct CollectState {
+    root: PathBuf,
+    active: HashSet<PathBuf>,
+    exclude: Option<PathBuf>,
+    depth: usize,
+}
+
+fn collect_into_builder(
+    dir: &Path,
+    prefix: &str,
+    builder: &mut PkgBuilder,
+    state: &mut CollectState,
+) -> Result<(), PkgError> {
+    if state.depth > MAX_PACK_DEPTH {
+        return Err(PkgError::InvalidData(
+            "folder is nested too deeply to pack".into(),
+        ));
+    }
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        children.push(entry?.path());
+    }
     children.sort();
     for child in children {
         let meta = std::fs::symlink_metadata(&child)?;
         if meta.file_type().is_symlink() {
             continue;
+        }
+        if let Some(exclude) = &state.exclude {
+            let candidate = std::fs::canonicalize(&child).unwrap_or_else(|_| child.clone());
+            if &candidate == exclude {
+                continue;
+            }
         }
         let name = child
             .file_name()
@@ -441,9 +644,35 @@ fn collect_into_builder(dir: &Path, prefix: &str, builder: &mut PkgBuilder) -> R
             format!("{prefix}/{name}")
         };
         if meta.is_dir() {
-            collect_into_builder(&child, &rel, builder)?;
+            // Junctions and mount points are not symlinks, so check that the
+            // directory really lives under the folder being packed.
+            let canonical = std::fs::canonicalize(&child)?;
+            if !canonical.starts_with(&state.root) || !state.active.insert(canonical.clone()) {
+                continue;
+            }
+            state.depth += 1;
+            let result = collect_into_builder(&child, &rel, builder, state);
+            state.depth -= 1;
+            state.active.remove(&canonical);
+            result?;
         } else if meta.is_file() {
-            let data = std::fs::read(&child)?;
+            if meta.len() > MAX_ENTRY_BYTES {
+                return Err(PkgError::InvalidData(format!(
+                    "file '{rel}' is too large to pack ({} bytes, limit {MAX_ENTRY_BYTES})",
+                    meta.len()
+                )));
+            }
+            let file = File::open(&child)?;
+            let mut data = Vec::new();
+            (&file)
+                .take(MAX_ENTRY_BYTES + 1)
+                .read_to_end(&mut data)
+                .map_err(PkgError::Io)?;
+            if data.len() as u64 > MAX_ENTRY_BYTES {
+                return Err(PkgError::InvalidData(format!(
+                    "file '{rel}' is too large to pack"
+                )));
+            }
             builder.add_file(&rel, data)?;
         }
     }
@@ -703,5 +932,176 @@ mod tests {
         assert_eq!(pack_directory(&src, &out).unwrap(), 0);
         let pkg = Package::open(&out).unwrap();
         assert!(pkg.entries().is_empty());
+    }
+
+    #[test]
+    fn rejects_duplicate_entries() {
+        let raw = raw_pkg("PKGV0005", &[("a.txt", b"one"), ("a.txt", b"two")]);
+        assert!(matches!(
+            Package::from_bytes(raw),
+            Err(PkgError::DuplicateEntry(p)) if p == "a.txt"
+        ));
+        let raw = raw_pkg("PKGV0005", &[("Textures/Sky.PNG", b"one"), ("textures/sky.png", b"two")]);
+        assert!(matches!(Package::from_bytes(raw), Err(PkgError::DuplicateEntry(_))));
+        // Normalization happens before the duplicate check.
+        let raw = raw_pkg("PKGV0005", &[("a/b.txt", b"one"), (r"a\.\b.txt", b"two")]);
+        assert!(matches!(Package::from_bytes(raw), Err(PkgError::DuplicateEntry(_))));
+    }
+
+    #[test]
+    fn canonical_paths_reject_windows_ambiguous_names() {
+        for bad in [
+            "a:b",
+            "textures/a:b.png",
+            "dir./file.txt",
+            "file.txt ",
+            "a/.../b",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "lpt9.json",
+            "bad\u{1}name.txt",
+            "bad\u{7f}name.txt",
+        ] {
+            assert!(
+                matches!(canonical_entry_path(bad), Err(PkgError::UnsafePath)),
+                "{bad:?} should be rejected"
+            );
+        }
+        // COM0 is not a reserved device name.
+        assert!(canonical_entry_path("com0.txt").is_ok());
+        let long = "a".repeat(MAX_PATH_LEN as usize + 1);
+        assert!(matches!(canonical_entry_path(&long), Err(PkgError::UnsafePath)));
+        let mut b = PkgBuilder::new();
+        assert!(matches!(b.add_file(&long, Vec::new()), Err(PkgError::UnsafePath)));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn oversized_entries_are_rejected_without_allocating() {
+        // Hand-build a package header for one 600 MiB entry backed by a sparse
+        // file. Opening must succeed (the entry is in bounds), but reading it
+        // must fail cleanly instead of trying to allocate 600 MiB.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.pkg");
+        let size: u32 = 600 * 1024 * 1024;
+        let mut header = Vec::new();
+        header.extend_from_slice(&8u32.to_le_bytes());
+        header.extend_from_slice(b"PKGV0005");
+        header.extend_from_slice(&1u32.to_le_bytes());
+        header.extend_from_slice(&5u32.to_le_bytes());
+        header.extend_from_slice(b"a.bin");
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&size.to_le_bytes());
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&path).unwrap();
+            file.write_all(&header).unwrap();
+            file.set_len(header.len() as u64 + u64::from(size)).unwrap();
+        }
+        let pkg = Package::open(&path).unwrap();
+        assert_eq!(pkg.entries().len(), 1);
+        assert_eq!(pkg.entries()[0].size, u64::from(size));
+        assert!(matches!(pkg.read_entry("a.bin"), Err(PkgError::InvalidData(_))));
+        assert!(matches!(pkg.read_entry_by_index(0), Err(PkgError::InvalidData(_))));
+        // Metadata access stays cheap and safe for the oversized entry.
+        assert_eq!(pkg.resolve_path("a.bin").unwrap().size, u64::from(size));
+    }
+
+    #[test]
+    fn builder_rejects_control_characters_in_version() {
+        assert!(matches!(
+            PkgBuilder::with_version("PKGV0005\n").build_bytes(),
+            Err(PkgError::InvalidVersion(_))
+        ));
+        assert!(PkgBuilder::with_version("PKGV0005").build_bytes().is_ok());
+        // A 64-byte version is accepted; 65 bytes is not.
+        let v64 = format!("PKGV{}", "0".repeat(60));
+        assert_eq!(v64.len(), 64);
+        assert!(PkgBuilder::with_version(&v64).build_bytes().is_ok());
+        let v65 = format!("PKGV{}", "0".repeat(61));
+        assert!(matches!(
+            PkgBuilder::with_version(&v65).build_bytes(),
+            Err(PkgError::InvalidVersion(_))
+        ));
+    }
+
+    #[test]
+    fn pack_directory_never_packs_its_own_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("wall");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("scene.json"), b"{}").unwrap();
+        fs::write(src.join("tex.png"), b"png").unwrap();
+        let out = src.join("scene.pkg");
+        // First pack writes scene.pkg inside the source folder.
+        assert_eq!(pack_directory(&src, &out).unwrap(), 2);
+        // Re-packing to the same place must not include the previous output.
+        assert_eq!(pack_directory(&src, &out).unwrap(), 2);
+        let pkg = Package::open(&out).unwrap();
+        let paths: Vec<_> = pkg.entries().iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["scene.json", "tex.png"]);
+        assert!(!pkg.contains("scene.pkg"));
+        // No temp files remain in the source folder.
+        let names: Vec<_> = fs::read_dir(&src)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["scene.json", "scene.pkg", "tex.png"]);
+    }
+
+    #[test]
+    fn pack_directory_rejects_oversized_files_and_bad_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("wall");
+        fs::create_dir_all(&src).unwrap();
+        let huge = src.join("huge.bin");
+        {
+            let file = fs::File::create(&huge).unwrap();
+            file.set_len(MAX_ENTRY_BYTES + 1).unwrap();
+        }
+        let out = dir.path().join("out.pkg");
+        assert!(matches!(pack_directory(&src, &out), Err(PkgError::InvalidData(_))));
+        assert!(!out.exists());
+        assert!(!dir.path().join(".out.pkg.tmp").exists());
+        // A missing input directory and a directory as output are errors.
+        assert!(pack_directory(dir.path().join("missing"), &out).is_err());
+        let src2 = dir.path().join("ok");
+        fs::create_dir_all(&src2).unwrap();
+        fs::write(src2.join("a.txt"), b"a").unwrap();
+        assert!(pack_directory(&src2, dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_directory_skips_escaping_links_and_loops() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        let src = dir.path().join("wall");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        symlink(&outside, src.join("escape.txt")).unwrap();
+        symlink(&src, src.join("loop")).unwrap();
+        symlink(&src.join("sub"), src.join("sub-link")).unwrap();
+        let out = dir.path().join("wall.pkg");
+        assert_eq!(pack_directory(&src, &out).unwrap(), 1);
+        let pkg = Package::open(&out).unwrap();
+        assert_eq!(pkg.entries().len(), 1);
+        assert_eq!(pkg.entries()[0].path, "a.txt");
+    }
+
+    #[test]
+    fn clone_and_errors_are_well_behaved() {
+        let mut b = PkgBuilder::new();
+        b.add_file("a.txt", b"hello".to_vec()).unwrap();
+        let pkg = Package::from_bytes(b.build_bytes().unwrap()).unwrap();
+        let copy = pkg.clone();
+        assert_eq!(copy.read_entry("A.TXT").unwrap(), b"hello");
+        assert!(matches!(copy.read_entry_by_index(usize::MAX), Err(PkgError::InvalidIndex(_))));
+        assert!(copy.resolve_path("").is_none());
+        assert!(copy.resolve_path("../a.txt").is_none());
+        assert!(copy.resolve_path("a/../a.txt").is_none());
     }
 }

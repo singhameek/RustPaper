@@ -45,20 +45,47 @@ pub fn bridge_script() -> &'static str {
     }
   }
 
+  function cloneJson(v) {
+    try { return JSON.parse(JSON.stringify(v)); } catch (err) { return v; }
+  }
+
+  var propertyListener = undefined;
+  function deliverUser() {
+    var l = propertyListener;
+    if (l && state.user && typeof l.applyUserProperties === 'function') {
+      safeCall(l.applyUserProperties, cloneJson(state.user), l);
+    }
+  }
+  function deliverGeneral() {
+    var l = propertyListener;
+    if (l && state.general && typeof l.applyGeneralProperties === 'function') {
+      safeCall(l.applyGeneralProperties, cloneJson(state.general), l);
+    }
+  }
+  // Catch listeners that a page assigns after the first properties arrived.
+  try {
+    Object.defineProperty(window, 'wallpaperPropertyListener', {
+      configurable: true,
+      enumerable: true,
+      get: function () { return propertyListener; },
+      set: function (v) {
+        propertyListener = v;
+        if (v) {
+          deliverGeneral();
+          deliverUser();
+        }
+      }
+    });
+  } catch (err) { /* engines without configurable window properties */ }
+
   window.__rustpaperApplyUserProperties = function (props) {
     state.user = props || {};
-    var l = window.wallpaperPropertyListener;
-    if (l && typeof l.applyUserProperties === 'function') {
-      safeCall(l.applyUserProperties, props || {}, l);
-    }
+    deliverUser();
   };
 
   window.__rustpaperApplyGeneralProperties = function (props) {
     state.general = props || {};
-    var l = window.wallpaperPropertyListener;
-    if (l && typeof l.applyGeneralProperties === 'function') {
-      safeCall(l.applyGeneralProperties, props || {}, l);
-    }
+    deliverGeneral();
   };
 
   window.__rustpaperPushAudio = function (bins) {
@@ -114,7 +141,15 @@ pub fn bridge_script() -> &'static str {
     };
   }
 
+  var lastPointer = null;
   function onPointerMove(e) {
+    // The engine emits pointermove and mousemove for each host mouse move;
+    // ignore the second event of the pair so callbacks run once per move.
+    if (e.type === 'mousemove' && lastPointer && lastPointer.type === 'pointermove'
+        && lastPointer.x === e.clientX && lastPointer.y === e.clientY && lastPointer.t === e.timeStamp) {
+      return;
+    }
+    lastPointer = { type: e.type, x: e.clientX, y: e.clientY, t: e.timeStamp };
     var w = Math.max(1, window.innerWidth || 1);
     var h = Math.max(1, window.innerHeight || 1);
     var mouse = {

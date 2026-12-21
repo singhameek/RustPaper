@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::CoreError;
+
+/// Largest `project.json` accepted from disk. Real projects are a few KiB.
+const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Wallpaper kinds RustPaper understands. Unknown values from newer
 /// Wallpaper Engine releases are preserved, reported, and never crash a scan.
@@ -141,6 +145,7 @@ impl Default for Project {
 
 impl Project {
     pub fn from_json_str(json: &str) -> Result<Self, CoreError> {
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
         let value: serde_json::Value = serde_json::from_str(json)?;
         if !value.is_object() {
             return Err(CoreError::InvalidProject(
@@ -151,7 +156,25 @@ impl Project {
     }
 
     pub fn load(path: &Path) -> Result<Self, CoreError> {
-        let text = std::fs::read_to_string(path)?;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() > MAX_PROJECT_BYTES {
+            return Err(CoreError::InvalidProject(format!(
+                "{}: project.json is too large ({} bytes, limit {} bytes)",
+                path.display(),
+                meta.len(),
+                MAX_PROJECT_BYTES
+            )));
+        }
+        let mut text = String::new();
+        file.take(MAX_PROJECT_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_PROJECT_BYTES {
+            return Err(CoreError::InvalidProject(format!(
+                "{}: project.json is too large (limit {} bytes)",
+                path.display(),
+                MAX_PROJECT_BYTES
+            )));
+        }
         Self::from_json_str(&text).map_err(|err| match err {
             CoreError::Json(e) => CoreError::InvalidProject(format!("{}: {e}", path.display())),
             CoreError::InvalidProject(e) => CoreError::InvalidProject(format!("{}: {e}", path.display())),
@@ -213,8 +236,28 @@ impl ValidationReport {
     }
 }
 
+/// True for Windows device names (`CON`, `NUL`, `COM1`, `LPT1`, ...). Such a
+/// name (with or without an extension) cannot be created as a regular file on
+/// Windows and may resolve to a device instead.
+fn is_reserved_windows_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part);
+    let upper = stem.trim_end_matches(|c| c == ' ' || c == '.').to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
+}
+
 /// True if `path` is a non-empty relative path that cannot escape its folder
-/// on either Unix or Windows.
+/// on either Unix or Windows. Colons (drive prefixes, alternate data streams),
+/// control characters, reserved device names and Windows-ambiguous trailing
+/// dots/spaces are rejected.
 pub fn is_safe_relative_path(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -223,8 +266,7 @@ pub fn is_safe_relative_path(path: &str) -> bool {
     if trimmed.starts_with('/') || trimmed.starts_with('\\') {
         return false;
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
+    if trimmed.chars().any(|c| c == ':' || c.is_control()) {
         return false;
     }
     let mut has_normal = false;
@@ -232,14 +274,45 @@ pub fn is_safe_relative_path(path: &str) -> bool {
         match part {
             ".." => return false,
             "" | "." => {}
-            _ => has_normal = true,
+            other => {
+                // Windows strips trailing dots and spaces, so `a.mp4 ` and
+                // `dir./x` can alias other files or be silently rewritten.
+                if other.ends_with('.') || other.ends_with(' ') {
+                    return false;
+                }
+                if is_reserved_windows_name(other) {
+                    return false;
+                }
+                has_normal = true;
+            }
         }
     }
     has_normal
 }
 
+/// Resolves a project-relative file inside `dir`. Returns `None` when the path
+/// is unsafe, missing, not a regular file, or a symlink that points outside
+/// the wallpaper folder.
+pub(crate) fn resolve_contained_file(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim();
+    if !is_safe_relative_path(rel) {
+        return None;
+    }
+    let candidate = dir.join(rel);
+    if !candidate.is_file() {
+        return None;
+    }
+    let root = dir.canonicalize().ok()?;
+    let found = candidate.canonicalize().ok()?;
+    if found.is_file() && found.starts_with(&root) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 pub fn has_allowed_extension(kind: &WallpaperType, file: &str) -> bool {
-    let ext = Path::new(file)
+    let ext = Path::new(file.trim())
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
@@ -248,7 +321,7 @@ pub fn has_allowed_extension(kind: &WallpaperType, file: &str) -> bool {
         WallpaperType::Video => matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v" | "avi" | "wmv"),
         WallpaperType::Web => matches!(ext.as_str(), "html" | "htm"),
         WallpaperType::Image => matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"),
-        WallpaperType::Scene => ext == "json",
+        WallpaperType::Scene => matches!(ext.as_str(), "json" | "pkg"),
         WallpaperType::Application | WallpaperType::Unknown(_) => false,
     }
 }
@@ -278,10 +351,27 @@ pub fn validate_project(project: &Project, dir: &Path) -> ValidationReport {
         report.warning("missing_title", "project has no title; the folder name is used");
     }
 
-    match project.file.as_deref() {
-        None => report.error("missing_file", "project.json has no 'file' entry"),
-        Some(file) if file.trim().is_empty() => {
-            report.error("missing_file", "project.json has an empty 'file' entry")
+    // Scene packages are complete without a `file` entry (or with an empty or
+    // `scene.json` entry): `scene.pkg` next to project.json is the content.
+    let scene_pkg = if project.wallpaper_type == WallpaperType::Scene {
+        resolve_contained_file(dir, "scene.pkg")
+    } else {
+        None
+    };
+    let scene_pkg_present = scene_pkg.is_some();
+
+    match project.file.as_deref().map(str::trim) {
+        None | Some("") => {
+            if !scene_pkg_present {
+                report.error(
+                    "missing_file",
+                    if project.file.is_none() {
+                        "project.json has no 'file' entry"
+                    } else {
+                        "project.json has an empty 'file' entry"
+                    },
+                );
+            }
         }
         Some(file) if !is_safe_relative_path(file) => report.error(
             "path_escape",
@@ -297,31 +387,42 @@ pub fn validate_project(project: &Project, dir: &Path) -> ValidationReport {
                     ),
                 );
             }
-            let content = dir.join(file);
-            let exists = content.is_file()
-                || (project.wallpaper_type == WallpaperType::Scene
-                    && dir.join("scene.pkg").is_file());
-            if !exists {
-                report.error(
-                    "missing_file",
-                    format!("content file '{file}' was not found in {}", dir.display()),
-                );
+            if resolve_contained_file(dir, file).is_none() && !scene_pkg_present {
+                if dir.join(file).is_file() {
+                    report.error(
+                        "path_escape",
+                        format!("content file '{file}' links outside the wallpaper folder"),
+                    );
+                } else {
+                    report.error(
+                        "missing_file",
+                        format!("content file '{file}' was not found in {}", dir.display()),
+                    );
+                }
             }
         }
     }
 
     let preview_field = project.preview.as_deref().or(project.thumbnail.as_deref());
     if let Some(preview) = preview_field {
+        let preview = preview.trim();
         if !is_safe_relative_path(preview) {
             report.error(
                 "path_escape",
                 format!("preview '{preview}' must be a relative path inside the wallpaper folder"),
             );
-        } else if !dir.join(preview).is_file() {
-            report.warning(
-                "missing_preview",
-                format!("preview '{preview}' was not found; a generated card is used"),
-            );
+        } else if resolve_contained_file(dir, preview).is_none() {
+            if dir.join(preview).is_file() {
+                report.error(
+                    "path_escape",
+                    format!("preview '{preview}' links outside the wallpaper folder"),
+                );
+            } else {
+                report.warning(
+                    "missing_preview",
+                    format!("preview '{preview}' was not found; a generated card is used"),
+                );
+            }
         }
     } else {
         report.warning("missing_preview", "project has no preview image");
@@ -487,12 +588,132 @@ mod tests {
             (WallpaperType::Video, vec!["a.mp4", "a.webm", "a.mov", "a.m4v", "a.avi", "a.wmv"]),
             (WallpaperType::Web, vec!["a.html", "a.htm"]),
             (WallpaperType::Image, vec!["a.png", "a.jpg", "a.jpeg", "a.webp", "a.bmp", "a.gif"]),
-            (WallpaperType::Scene, vec!["scene.json"]),
+            (WallpaperType::Scene, vec!["scene.json", "scene.pkg"]),
         ] {
             for f in files {
                 assert!(has_allowed_extension(&kind, f), "{kind} {f}");
             }
             assert!(!has_allowed_extension(&kind, "a.exe"));
         }
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_windows_hostile_forms() {
+        for good in [
+            "index.html",
+            "textures\\sky.png",
+            "a/b/c.mp4",
+            "./scene.json",
+            "My Wall/video 1.mp4",
+            // Surrounding whitespace is trimmed by callers before use.
+            "  x.mp4  ",
+        ] {
+            assert!(is_safe_relative_path(good), "{good:?} should be safe");
+        }
+        for bad in [
+            "",
+            "   ",
+            "../x.mp4",
+            "a/../../b",
+            "/abs",
+            "\\abs",
+            "\\\\server\\share\\x.mp4",
+            "C:x.mp4",
+            "C:\\x.mp4",
+            "file.mp4:stream",
+            "a:b/c.mp4",
+            "dir./x.mp4",
+            "dir /x.mp4",
+            "a/.. ",
+            "nul",
+            "NUL.mp4",
+            "con.html",
+            "COM1",
+            "lpt9.json",
+            "bad\u{1}name.mp4",
+            "bad\u{7f}name.mp4",
+            "a\0b",
+            ".",
+            "./",
+        ] {
+            assert!(!is_safe_relative_path(bad), "{bad:?} should be unsafe");
+        }
+        // COM0/LPT0 are not reserved device names.
+        assert!(is_safe_relative_path("com0.txt"));
+        assert!(is_safe_relative_path("console.html"));
+    }
+
+    #[test]
+    fn scene_package_without_file_entry_is_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("scene.pkg"), b"PKGV").unwrap();
+        for json in [
+            r#"{"title":"Packed","type":"scene"}"#,
+            r#"{"title":"Packed","type":"scene","file":""}"#,
+            r#"{"title":"Packed","type":"scene","file":"scene.pkg"}"#,
+            r#"{"title":"Packed","type":"scene","file":"scene.json"}"#,
+        ] {
+            let p = Project::from_json_str(json).unwrap();
+            let r = p.validate(dir.path());
+            assert!(r.is_valid(), "{json}: {:?}", r.issues);
+        }
+        // Without scene.pkg a missing file entry is still an error.
+        let empty = tempfile::tempdir().unwrap();
+        let p = Project::from_json_str(r#"{"title":"Broken","type":"scene"}"#).unwrap();
+        assert!(p.validate(empty.path()).errors().any(|i| i.code == "missing_file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_that_escape_the_folder_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.mp4"), b"x").unwrap();
+        fs::write(outside.path().join("secret.png"), b"x").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        symlink(outside.path().join("secret.mp4"), dir.path().join("clip.mp4")).unwrap();
+        let p = Project::from_json_str(
+            r#"{"title":"Link","type":"video","file":"clip.mp4","preview":"preview.png"}"#,
+        )
+        .unwrap();
+        let r = p.validate(dir.path());
+        assert!(!r.is_valid());
+        assert!(r.errors().any(|i| i.code == "path_escape"), "{:?}", r.issues);
+
+        // Preview symlinks outside the folder are errors too.
+        let dir2 = tempfile::tempdir().unwrap();
+        fs::write(dir2.path().join("clip.mp4"), b"x").unwrap();
+        symlink(outside.path().join("secret.png"), dir2.path().join("preview.png")).unwrap();
+        let p2 = Project::from_json_str(
+            r#"{"title":"Link","type":"video","file":"clip.mp4","preview":"preview.png"}"#,
+        )
+        .unwrap();
+        let r2 = p2.validate(dir2.path());
+        assert!(!r2.is_valid());
+        assert!(r2.errors().any(|i| i.code == "path_escape"), "{:?}", r2.issues);
+
+        // A symlink that stays inside the folder is fine.
+        let dir3 = tempfile::tempdir().unwrap();
+        fs::write(dir3.path().join("real.mp4"), b"x").unwrap();
+        symlink(dir3.path().join("real.mp4"), dir3.path().join("clip.mp4")).unwrap();
+        let p3 = Project::from_json_str(r#"{"title":"Ok","type":"video","file":"clip.mp4"}"#).unwrap();
+        assert!(p3.validate(dir3.path()).is_valid());
+    }
+
+    #[test]
+    fn project_load_accepts_bom_and_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.json");
+        fs::write(&path, "\u{feff}{\"title\":\"Bom\",\"type\":\"web\",\"file\":\"index.html\"}").unwrap();
+        assert_eq!(Project::load(&path).unwrap().title.as_deref(), Some("Bom"));
+
+        let big = dir.path().join("big.json");
+        let mut data = vec![b' '; (MAX_PROJECT_BYTES + 1) as usize];
+        data[0] = b'{';
+        data[1] = b'}';
+        fs::write(&big, &data).unwrap();
+        assert!(matches!(Project::load(&big), Err(CoreError::InvalidProject(_))));
+        // A missing file stays an I/O error.
+        assert!(matches!(Project::load(&dir.path().join("missing.json")), Err(CoreError::Io(_))));
     }
 }

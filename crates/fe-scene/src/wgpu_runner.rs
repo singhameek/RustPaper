@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
@@ -89,8 +90,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
-    width: u32,
-    height: u32,
 }
 
 pub(crate) struct SceneRenderer {
@@ -102,6 +101,7 @@ pub(crate) struct SceneRenderer {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     textures: Vec<Option<GpuTexture>>,
+    max_dimension: u32,
 }
 
 impl SceneRenderer {
@@ -117,6 +117,20 @@ impl SceneRenderer {
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            }))
+        })
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+            }))
+        })
         .ok_or_else(|| SceneError::Gpu("no compatible graphics adapter".into()))?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
@@ -143,12 +157,17 @@ impl SceneRenderer {
         let max_dim = adapter.limits().max_texture_dimension_2d.max(1);
         let width = width.clamp(1, max_dim);
         let height = height.clamp(1, max_dim);
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Opaque),
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -262,12 +281,13 @@ impl SceneRenderer {
             vertex_buffer,
             vertex_capacity,
             textures,
+            max_dimension: max_dim,
         })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
+        let width = width.clamp(1, self.max_dimension);
+        let height = height.clamp(1, self.max_dimension);
         if width == self.config.width && height == self.config.height {
             return;
         }
@@ -298,13 +318,14 @@ impl SceneRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let vertices = build_layer_vertices(runtime, self.config.width, self.config.height, time, low_audio);
-        if vertices.len() > self.vertex_capacity {
-            return Err(SceneError::Render("vertex buffer overflow".into()));
-        }
-        if !vertices.is_empty() {
+        // The capacity is sized for the fixed layer list, so overflow means a
+        // runtime bug; draw what fits instead of failing the wallpaper.
+        let usable = vertices.len().min(self.vertex_capacity) / 6 * 6;
+        if usable > 0 {
             self.queue
-                .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+                .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices[..usable]));
         }
+        let drawn = (usable / 6) as u32;
 
         let clear = runtime.document.clear_color;
         let mut encoder = self
@@ -336,6 +357,9 @@ impl SceneRenderer {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             let mut base = 0u32;
             for (layer, texture) in runtime.document.layers.iter().zip(self.textures.iter()) {
+                if base >= drawn * 6 {
+                    break;
+                }
                 if let Some(gpu) = texture {
                     if crate::SceneDocument::is_renderable_image(layer) {
                         pass.set_bind_group(0, &gpu.bind_group, &[]);
@@ -484,7 +508,7 @@ fn upload_texture(
         ],
     });
     let _ = caps;
-    Ok(GpuTexture { bind_group, width, height })
+    Ok(GpuTexture { bind_group })
 }
 
 #[cfg(windows)]
@@ -535,6 +559,29 @@ fn create_surface(
         .map_err(|e| SceneError::Surface(format!("could not create surface: {e}")))
 }
 
+/// Drains the Win32 message queue of the calling thread (which owns the host
+/// window). Returns true when a `WM_QUIT` message arrived.
+#[cfg(windows)]
+fn pump_messages() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
+    };
+    let mut msg = MSG::default();
+    let mut quit = false;
+    // SAFETY: standard message pump on the thread that owns the host window.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                quit = true;
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    quit
+}
+
 #[cfg(windows)]
 pub(crate) fn run(
     hwnd: isize,
@@ -559,12 +606,18 @@ pub(crate) fn run(
     let mut last = Instant::now();
     let mut time = 0.0f32;
     let mut next_frame = Instant::now();
+    // A scene that starts paused still draws one frame, then freezes on it.
+    let mut painted_once = false;
 
     while !control.is_stopped() {
-        if control.is_paused() {
+        // Pump the window's messages on every pass, paused or not.
+        if pump_messages() {
+            break;
+        }
+        if control.is_paused() && painted_once {
             last = Instant::now();
             next_frame = last;
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(15));
             continue;
         }
         let fps = control.fps_cap().clamp(1, MAX_FPS);
@@ -586,7 +639,12 @@ pub(crate) fn run(
             match &audio {
                 Some(bus) => {
                     let spectrum = bus.snapshot();
-                    spectrum.iter().take(16).sum::<f32>() / 16.0
+                    let value = spectrum.iter().take(16).sum::<f32>() / 16.0;
+                    if value.is_finite() {
+                        value.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 }
                 None => 0.0,
             }
@@ -595,6 +653,7 @@ pub(crate) fn run(
         };
 
         renderer.render(&runtime, time, low_audio)?;
+        painted_once = true;
     }
     Ok(())
 }

@@ -5,12 +5,61 @@
 //! what it understands, records the rest in warnings and in the
 //! [`CompatibilityReport`], and lets the renderer draw the base layers.
 
+use std::io::Read;
 use std::path::Path;
 
 use fe_pkg::Package;
 use serde_json::Value;
 
 use crate::SceneError;
+
+/// Largest scene.json accepted from a package or folder. Real scenes are a
+/// few kilobytes to a few megabytes; this bound keeps hostile files from
+/// exhausting memory.
+pub(crate) const MAX_SCENE_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Largest number of layers parsed from one scene. Extra layers are ignored
+/// with a warning instead of allocating unbounded memory.
+pub(crate) const MAX_LAYERS: usize = 8192;
+/// Largest number of effects collected from one layer or from the top level.
+const MAX_EFFECTS_PER_LIST: usize = 64;
+/// Projection sizes outside this range are treated as missing so that the
+/// renderer never divides by a near-zero size or multiplies by a huge one.
+const MIN_SCENE_DIMENSION: f32 = 1.0;
+const MAX_SCENE_DIMENSION: f32 = 32768.0;
+
+fn unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Reads a UTF-8 text file with a hard size cap.
+pub(crate) fn read_text_limited(path: &Path) -> Result<String, SceneError> {
+    let file = std::fs::File::open(path)?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_SCENE_JSON_BYTES as u64 {
+            return Err(SceneError::InvalidScene(format!(
+                "{} is larger than {} bytes",
+                path.display(),
+                MAX_SCENE_JSON_BYTES
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SCENE_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SCENE_JSON_BYTES {
+        return Err(SceneError::InvalidScene(format!(
+            "{} is larger than {} bytes",
+            path.display(),
+            MAX_SCENE_JSON_BYTES
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| SceneError::InvalidScene(format!("{} is not valid UTF-8", path.display())))
+}
 
 /// One layer of a scene. Coordinates are scene pixels with the origin at the
 /// top-left. `origin` is the center of the layer.
@@ -76,6 +125,11 @@ impl SceneDocument {
 
     /// Parses `scene.json` text. Unknown keys are ignored.
     pub fn from_json_str(json: &str) -> Result<Self, SceneError> {
+        if json.len() > MAX_SCENE_JSON_BYTES {
+            return Err(SceneError::InvalidScene(format!(
+                "scene.json is larger than {MAX_SCENE_JSON_BYTES} bytes"
+            )));
+        }
         let root: Value = serde_json::from_str(json)?;
         let Some(obj) = root.as_object() else {
             return Err(SceneError::InvalidScene(
@@ -102,7 +156,8 @@ impl SceneDocument {
             .and_then(|p| p.get("height"))
             .and_then(value_as_f32)
             .unwrap_or(0.0);
-        if !(width.is_finite() && width > 0.0) || !(height.is_finite() && height > 0.0) {
+        let valid_dim = |v: f32| v.is_finite() && (MIN_SCENE_DIMENSION..=MAX_SCENE_DIMENSION).contains(&v);
+        if !valid_dim(width) || !valid_dim(height) {
             width = 1920.0;
             height = 1080.0;
         }
@@ -118,10 +173,16 @@ impl SceneDocument {
         // Top-level effects are not attached to a layer; keep the scene and
         // report them.
         if let Some(effects) = obj.get("effects").and_then(Value::as_array) {
-            for effect in effects {
+            for effect in effects.iter().take(MAX_EFFECTS_PER_LIST) {
                 let name = effect_name(effect);
                 unsupported_effects.push(name.clone());
                 warnings.push(format!("effect '{name}' is not supported yet"));
+            }
+            if effects.len() > MAX_EFFECTS_PER_LIST {
+                warnings.push(format!(
+                    "{} top-level effects listed; only the first {MAX_EFFECTS_PER_LIST} were inspected",
+                    effects.len()
+                ));
             }
         }
 
@@ -134,8 +195,14 @@ impl SceneDocument {
             (None, None) => &[],
         };
 
-        let mut layers = Vec::with_capacity(raw_layers.len());
-        for (index, raw) in raw_layers.iter().enumerate() {
+        if raw_layers.len() > MAX_LAYERS {
+            warnings.push(format!(
+                "scene lists {} layers; only the first {MAX_LAYERS} are loaded",
+                raw_layers.len()
+            ));
+        }
+        let mut layers = Vec::with_capacity(raw_layers.len().min(MAX_LAYERS));
+        for (index, raw) in raw_layers.iter().take(MAX_LAYERS).enumerate() {
             let Some(layer_obj) = raw.as_object() else {
                 let desc = format!("layer #{index}: not an object");
                 warnings.push(format!("{desc}; skipped"));
@@ -154,13 +221,19 @@ impl SceneDocument {
             // Effects attached to a layer: keep the base layer, report effects.
             let mut layer_effects = Vec::new();
             if let Some(effects) = layer_obj.get("effects").and_then(Value::as_array) {
-                for effect in effects {
+                for effect in effects.iter().take(MAX_EFFECTS_PER_LIST) {
                     let effect_name = effect_name(effect);
                     warnings.push(format!(
                         "{display}: effect '{effect_name}' is not supported yet"
                     ));
                     unsupported_effects.push(effect_name.clone());
                     layer_effects.push(effect_name);
+                }
+                if effects.len() > MAX_EFFECTS_PER_LIST {
+                    warnings.push(format!(
+                        "{display}: {} effects listed; only the first {MAX_EFFECTS_PER_LIST} were inspected",
+                        effects.len()
+                    ));
                 }
             }
 
@@ -205,8 +278,12 @@ impl SceneDocument {
                 .map(|v| [finite_or(v[0], 0.0), finite_or(v[1], 0.0), finite_or(v[2], 0.0)])
                 .unwrap_or([0.0; 3]);
             let raw_color = parse_color4(layer_obj.get("color")).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            let color = [raw_color[0], raw_color[1], raw_color[2]];
-            let alpha_mul = finite_or(raw_color[3], 1.0).clamp(0.0, 1.0);
+            let color = [
+                finite_or(raw_color[0], 1.0),
+                finite_or(raw_color[1], 1.0),
+                finite_or(raw_color[2], 1.0),
+            ];
+            let alpha_mul = unit(finite_or(raw_color[3], 1.0));
             let alpha = layer_obj
                 .get("alpha")
                 .and_then(value_as_f32)
@@ -245,10 +322,10 @@ impl SceneDocument {
             width,
             height,
             clear_color: [
-                clear_color[0].clamp(0.0, 1.0),
-                clear_color[1].clamp(0.0, 1.0),
-                clear_color[2].clamp(0.0, 1.0),
-                clear_color[3].clamp(0.0, 1.0),
+                unit(clear_color[0]),
+                unit(clear_color[1]),
+                unit(clear_color[2]),
+                unit(clear_color[3]),
             ],
             layers,
             warnings,
@@ -258,12 +335,23 @@ impl SceneDocument {
 
     /// Reads `scene.json` from a parsed package. Missing entry is an error.
     pub fn from_pkg(pkg: &Package) -> Result<Self, SceneError> {
-        let bytes = match pkg.resolve_path("scene.json") {
-            Some(_) => pkg.read_entry("scene.json").map_err(|_| {
-                SceneError::MissingEntry("scene.json could not be read from package".into())
-            })?,
+        let entry = match pkg.resolve_path("scene.json") {
+            Some(entry) => entry,
             None => return Err(SceneError::MissingEntry("scene.json".into())),
         };
+        if entry.size > MAX_SCENE_JSON_BYTES as u64 {
+            return Err(SceneError::InvalidScene(format!(
+                "scene.json in the package is larger than {MAX_SCENE_JSON_BYTES} bytes"
+            )));
+        }
+        let bytes = pkg.read_entry("scene.json").map_err(|_| {
+            SceneError::MissingEntry("scene.json could not be read from package".into())
+        })?;
+        if bytes.len() > MAX_SCENE_JSON_BYTES {
+            return Err(SceneError::InvalidScene(format!(
+                "scene.json in the package is larger than {MAX_SCENE_JSON_BYTES} bytes"
+            )));
+        }
         let text = String::from_utf8(bytes)
             .map_err(|_| SceneError::InvalidScene("scene.json is not valid UTF-8".into()))?;
         Self::from_json_str(&text)
@@ -278,12 +366,11 @@ impl SceneDocument {
                 return Self::from_pkg(&pkg);
             }
             let json_path = content.join("scene.json");
-            let text = std::fs::read_to_string(&json_path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
+            let text = read_text_limited(&json_path).map_err(|e| match e {
+                SceneError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
                     SceneError::MissingEntry(json_path.display().to_string())
-                } else {
-                    SceneError::Io(e)
                 }
+                other => other,
             })?;
             return Self::from_json_str(&text);
         }
@@ -296,7 +383,7 @@ impl SceneDocument {
             let pkg = Package::open(content)?;
             return Self::from_pkg(&pkg);
         }
-        let text = std::fs::read_to_string(content)?;
+        let text = read_text_limited(content)?;
         Self::from_json_str(&text)
     }
 
@@ -383,22 +470,23 @@ fn value_as_f32(value: &Value) -> Option<f32> {
 }
 
 /// Parse a vector of up to `N` floats from "x y z", [x, y, z] or a single number.
+///
+/// A single number fills both components for 2-vectors (`scale`, `origin`,
+/// `parallax`) and sets the Z component for 3-vectors (`angles`), which is the
+/// rotation in the screen plane.
 fn parse_floats<const N: usize>(value: Option<&Value>) -> Option<[f32; N]> {
     let value = value?;
     let mut out = [0.0f32; N];
     let mut count = 0usize;
     match value {
         Value::Number(n) => {
-            if N > 0 {
-                let v = n.as_f64()? as f32;
-                out[0] = v;
-                if N > 1 {
-                    out[1] = v;
-                }
-            }
-            return Some(out);
+            out[0] = n.as_f64()? as f32;
+            count = 1;
         }
         Value::Array(items) => {
+            if items.is_empty() {
+                return None;
+            }
             for item in items.iter().take(N) {
                 out[count] = item.as_f64()? as f32;
                 count += 1;
@@ -415,8 +503,21 @@ fn parse_floats<const N: usize>(value: Option<&Value>) -> Option<[f32; N]> {
                 out[count] = token.parse::<f32>().ok()?;
                 count += 1;
             }
+            if count == 0 {
+                return None;
+            }
         }
         _ => return None,
+    }
+    // A single value fills both axes for 2-vectors and is the screen-plane
+    // rotation (Z) for 3-vectors.
+    if count == 1 && N > 1 {
+        if N == 3 {
+            out[2] = out[0];
+            out[0] = 0.0;
+        } else {
+            out[1] = out[0];
+        }
     }
     Some(out)
 }

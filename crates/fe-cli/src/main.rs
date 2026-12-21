@@ -176,7 +176,7 @@ fn run() -> Result<i32, AnyError> {
             PkgCommand::List { package, json } => cmd_pkg_list(&package, json),
             PkgCommand::Extract { package, out } => cmd_pkg_extract(&package, &out),
         },
-        Command::Ui { args } => run_ui_command(&args),
+        Command::Ui { args } => run_ui_command(&args, cli.config.as_deref()),
         Command::Run => cmd_run(&cfg_path),
     }
 }
@@ -187,6 +187,7 @@ fn ui_options_from_cli(cli: &Cli) -> UiOptions {
         live: cli.live,
         no_host: cli.no_host,
         snapshot: cli.snapshot.clone(),
+        config: cli.config.clone(),
     }
 }
 
@@ -195,7 +196,8 @@ fn parse_ui_args(args: &[String]) -> Result<UiOptions, String> {
     let mut options = UiOptions::default();
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        let arg = args[index].as_str();
+        match arg {
             "--live" => options.live = true,
             "--no-host" => options.no_host = true,
             "--snapshot" => {
@@ -203,10 +205,35 @@ fn parse_ui_args(args: &[String]) -> Result<UiOptions, String> {
                 let Some(dir) = args.get(index) else {
                     return Err("--snapshot needs an output directory".into());
                 };
+                if dir.is_empty() {
+                    return Err("--snapshot needs an output directory".into());
+                }
                 options.snapshot = Some(PathBuf::from(dir));
             }
+            "--config" => {
+                index += 1;
+                let Some(file) = args.get(index) else {
+                    return Err("--config needs a file path".into());
+                };
+                if file.is_empty() {
+                    return Err("--config needs a file path".into());
+                }
+                options.config = Some(PathBuf::from(file));
+            }
             other => {
-                return Err(format!("unknown window argument: {other}"));
+                if let Some(file) = other.strip_prefix("--config=") {
+                    if file.is_empty() {
+                        return Err("--config needs a file path".into());
+                    }
+                    options.config = Some(PathBuf::from(file));
+                } else if let Some(dir) = other.strip_prefix("--snapshot=") {
+                    if dir.is_empty() {
+                        return Err("--snapshot needs an output directory".into());
+                    }
+                    options.snapshot = Some(PathBuf::from(dir));
+                } else {
+                    return Err(format!("unknown window argument: {other}"));
+                }
             }
         }
         index += 1;
@@ -214,7 +241,7 @@ fn parse_ui_args(args: &[String]) -> Result<UiOptions, String> {
     Ok(options)
 }
 
-fn run_ui_command(args: &[String]) -> Result<i32, AnyError> {
+fn run_ui_command(args: &[String], global_config: Option<&Path>) -> Result<i32, AnyError> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         app::print_help("rustpaper ui");
         return Ok(0);
@@ -223,8 +250,18 @@ fn run_ui_command(args: &[String]) -> Result<i32, AnyError> {
         app::print_version();
         return Ok(0);
     }
-    let options = parse_ui_args(args)?;
+    let options = ui_options_from_ui_command(args, global_config)?;
     cmd_ui(options)
+}
+
+/// Window options for `rustpaper ui ...`, taking `--config` either from the
+/// subcommand's trailing arguments or from the top-level global flag.
+fn ui_options_from_ui_command(args: &[String], global_config: Option<&Path>) -> Result<UiOptions, String> {
+    let mut options = parse_ui_args(args)?;
+    if options.config.is_none() {
+        options.config = global_config.map(Path::to_path_buf);
+    }
+    Ok(options)
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +272,10 @@ fn cmd_import(cfg_path: &Path, source: &Path) -> Result<i32, AnyError> {
     // Loading first fails early when config.json is broken.
     let mut config = Config::load(cfg_path)?;
     let entry = fe_core::import_wallpaper(&mut config, source)?;
-    let _ = config.save(cfg_path);
+    // Report a failed config save instead of pretending the import stuck.
+    config
+        .save(cfg_path)
+        .map_err(|e| format!("imported \"{}\" but could not save {}: {e}", entry.title, cfg_path.display()))?;
     println!("Imported \"{}\" as {}", entry.title, entry.id);
     println!("  type:   {}", entry.wallpaper_type);
     println!("  folder: {}", entry.folder.display());
@@ -451,6 +491,11 @@ fn apply_set(
     if all && monitor.is_some() {
         return Err("--all and --monitor cannot be used together".into());
     }
+    if let Some(m) = monitor {
+        if m.trim().is_empty() {
+            return Err("--monitor needs a non-empty monitor id".into());
+        }
+    }
     if clear {
         if wallpaper.is_some() {
             return Err("--clear does not take a wallpaper id".into());
@@ -544,6 +589,9 @@ fn cmd_pkg_list(package: &Path, json_output: bool) -> Result<i32, AnyError> {
 fn cmd_pkg_extract(package: &Path, out: &Path) -> Result<i32, AnyError> {
     let pkg = Package::open(package)?;
     std::fs::create_dir_all(out)?;
+    // Write every file fresh: never overwrite an existing file (or follow an
+    // existing symlink) inside the output folder.
+    let mut written: Vec<PathBuf> = Vec::with_capacity(pkg.entries().len());
     let mut total: u64 = 0;
     for (index, entry) in pkg.entries().iter().enumerate() {
         let target = safe_join(out, &entry.path)?;
@@ -551,7 +599,25 @@ fn cmd_pkg_extract(package: &Path, out: &Path) -> Result<i32, AnyError> {
             std::fs::create_dir_all(parent)?;
         }
         let data = pkg.read_entry_by_index(index)?;
-        std::fs::write(&target, &data)?;
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &data));
+        if let Err(err) = result {
+            for path in &written {
+                let _ = std::fs::remove_file(path);
+            }
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(format!(
+                    "{} already exists; extract into an empty folder",
+                    target.display()
+                )
+                .into());
+            }
+            return Err(format!("cannot write {}: {err}", target.display()).into());
+        }
+        written.push(target);
         total += data.len() as u64;
     }
     println!(
@@ -732,7 +798,69 @@ mod tests {
         }
         assert_eq!(parse_ui_args(&[]).unwrap(), UiOptions::default());
         assert!(parse_ui_args(&["--snapshot".to_string()]).is_err());
+        assert!(parse_ui_args(&["--snapshot".to_string(), String::new()]).is_err());
         assert!(parse_ui_args(&["--bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn config_flag_reaches_window_options() {
+        // Top-level: `rustpaper --config custom.json`
+        let cli = Cli::try_parse_from(["rustpaper", "--config", "custom.json"]).unwrap();
+        let options = ui_options_from_cli(&cli);
+        assert_eq!(options.config, Some(PathBuf::from("custom.json")));
+        assert!(!options.live && !options.no_host && options.snapshot.is_none());
+
+        // `rustpaper ui --config custom.json --no-host`: clap treats the
+        // global `--config` as a top-level flag, so it reaches the window via
+        // the global fallback.
+        let cli = Cli::try_parse_from(["rustpaper", "ui", "--config", "custom.json", "--no-host"]).unwrap();
+        let global = cli.config.clone();
+        assert_eq!(global, Some(PathBuf::from("custom.json")));
+        match cli.command {
+            Some(Command::Ui { args }) => {
+                let options = ui_options_from_ui_command(&args, global.as_deref()).unwrap();
+                assert_eq!(options.config, Some(PathBuf::from("custom.json")));
+                assert!(options.no_host);
+                // Trailing `--config` still works when it lands in `args`.
+                let options = ui_options_from_ui_command(
+                    &["--config".to_string(), "other.json".to_string(), "--live".to_string()],
+                    global.as_deref(),
+                )
+                .unwrap();
+                assert_eq!(options.config, Some(PathBuf::from("other.json")));
+                assert!(options.live);
+                let options = ui_options_from_ui_command(&["--live".to_string()], None).unwrap();
+                assert_eq!(options.config, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let options = parse_ui_args(&["--config=custom.json".to_string(), "--live".to_string()]).unwrap();
+        assert_eq!(options.config, Some(PathBuf::from("custom.json")));
+        assert!(options.live);
+        assert!(parse_ui_args(&["--config".to_string()]).is_err());
+        assert!(parse_ui_args(&["--config=".to_string()]).is_err());
+        let dir = parse_ui_args(&["--snapshot=out".to_string()]).unwrap();
+        assert_eq!(dir.snapshot, Some(PathBuf::from("out")));
+    }
+
+    #[test]
+    fn extract_refuses_to_overwrite_existing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("scene.json"), br#"{"objects":[]}"#).unwrap();
+        fs::write(src.join("notes.txt"), b"new").unwrap();
+        let pkg = tmp.path().join("scene.pkg");
+        assert_eq!(cmd_export(&src, &pkg).unwrap(), 0);
+
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("notes.txt"), b"keep me").unwrap();
+        let err = cmd_pkg_extract(&pkg, &out).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert_eq!(fs::read(out.join("notes.txt")).unwrap(), b"keep me");
+        // Files written before the clash are rolled back.
+        assert!(!out.join("scene.json").exists());
     }
 
     fn sample_library() -> (tempfile::TempDir, Library) {
@@ -785,6 +913,8 @@ mod tests {
         assert!(apply_set(&mut config, &library, None, Some("D1"), false, false).is_err());
         assert!(apply_set(&mut config, &library, Some("aurora"), Some("D1"), false, true).is_err());
         assert!(apply_set(&mut config, &library, Some("aurora"), Some("D1"), true, false).is_err());
+        assert!(apply_set(&mut config, &library, Some("aurora"), Some("  "), false, false).is_err());
+        assert!(apply_set(&mut config, &library, Some("aurora"), Some("  "), false, true).is_err());
         assert!(config.assignments.is_empty());
     }
 

@@ -1,7 +1,7 @@
 //! UI state, demo data, live library mapping and the action reducer.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
@@ -93,6 +93,27 @@ pub fn kind_label(kind: &WallpaperType) -> String {
     }
 }
 
+/// Bounds of the frame-rate slider shown in the UI. `config.json` accepts
+/// 10..=240 (see `fe_core::MIN_FPS_CAP` / `MAX_FPS_CAP`); the slider and its
+/// tick labels cover 10..=120.
+pub const UI_MIN_FPS: u32 = 10;
+pub const UI_MAX_FPS: u32 = 120;
+/// How long a toast stays visible, in seconds.
+pub const TOAST_SECONDS: f32 = 3.2;
+
+/// Position (0..=1) of an FPS value on the UI slider.
+pub fn fps_fraction(fps: u32) -> f32 {
+    let fps = fps.clamp(UI_MIN_FPS, UI_MAX_FPS);
+    (fps - UI_MIN_FPS) as f32 / (UI_MAX_FPS - UI_MIN_FPS) as f32
+}
+
+/// FPS value for a slider position (0..=1), rounded and clamped to the UI range.
+pub fn fps_from_fraction(t: f32) -> u32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let span = (UI_MAX_FPS - UI_MIN_FPS) as f32;
+    ((UI_MIN_FPS as f32 + t * span).round() as u32).clamp(UI_MIN_FPS, UI_MAX_FPS)
+}
+
 pub fn kind_color(kind: &WallpaperType) -> egui::Color32 {
     match kind {
         WallpaperType::Video => crate::theme::AMBER,
@@ -158,8 +179,15 @@ pub struct UiState {
     pub previews: HashMap<String, PreviewTexture>,
     /// Grid scroll offset in points (negative = scrolled down).
     pub grid_scroll: f32,
-    /// Set when a slider is being dragged so we only save once it settles.
+    /// Scroll offset of the Monitors and Settings pages, in points (>= 0).
+    pub page_scroll: f32,
+    /// Set while the FPS slider is dragged so the config is saved only once,
+    /// when the drag ends.
     pub slider_drag_value: Option<u32>,
+    /// Preview images that failed to load; retried on the next rescan.
+    pub preview_misses: HashSet<String>,
+    /// Set when the import modal opens so its path field receives focus.
+    pub import_focus_pending: bool,
     pub pending_actions: Vec<Action>,
 }
 
@@ -271,7 +299,10 @@ impl UiState {
             snapshot_hover: None,
             previews: HashMap::new(),
             grid_scroll: 0.0,
+            page_scroll: 0.0,
             slider_drag_value: None,
+            preview_misses: HashSet::new(),
+            import_focus_pending: false,
             pending_actions: Vec::new(),
         }
     }
@@ -293,7 +324,13 @@ impl UiState {
 
     /// Builds state from the real config, library and monitors (used on Windows).
     pub fn load_live() -> Self {
-        let path = fe_core::config_path();
+        Self::load_live_at(fe_core::config_path())
+    }
+
+    /// Builds state from the real config at `path`, the scanned library and
+    /// the system monitors. `rustpaper --config <FILE>` passes its custom path
+    /// here so the window saves to the same file the CLI and host use.
+    pub fn load_live_at(path: PathBuf) -> Self {
         let (config, mut toast) = match Config::load(&path) {
             Ok(c) => (c, None),
             Err(err) => (
@@ -324,11 +361,15 @@ impl UiState {
             snapshot_hover: None,
             previews: HashMap::new(),
             grid_scroll: 0.0,
+            page_scroll: 0.0,
             slider_drag_value: None,
+            preview_misses: HashSet::new(),
+            import_focus_pending: false,
             pending_actions: Vec::new(),
         };
         state.rescan_library(false);
-        state.host_running = state.live && host_is_running();
+        let host_path = state.host_config_path();
+        state.host_running = state.live && host_is_running(&host_path);
         state.monitors = system_monitors();
         if let Some(primary) = state.monitors.iter().find(|m| m.is_primary) {
             state.selected_monitor = Some(primary.id.clone());
@@ -426,13 +467,28 @@ impl UiState {
         format!("{n} of {} displays assigned", self.monitors.len())
     }
 
+    /// Config file used by the running window (the default location unless
+    /// `--config <FILE>` was passed). The host daemon uses the same path so
+    /// liveness and reload notifications target the right instance.
+    pub fn host_config_path(&self) -> PathBuf {
+        self.config_path.clone().unwrap_or_else(fe_core::config_path)
+    }
+
     pub fn toast_visible(&self) -> Option<(&str, bool)> {
         let t = self.toast.as_ref()?;
-        if t.at.elapsed().as_secs_f32() > 3.2 {
+        if t.at.elapsed().as_secs_f32() > TOAST_SECONDS {
             None
         } else {
             Some((&t.text, t.ok))
         }
+    }
+
+    /// True when a toast exists but its display time has elapsed.
+    pub fn toast_expired(&self) -> bool {
+        self.toast
+            .as_ref()
+            .map(|t| t.at.elapsed().as_secs_f32() > TOAST_SECONDS)
+            .unwrap_or(false)
     }
 
     pub fn notify(&mut self, ok: bool, text: impl Into<String>) {
@@ -443,13 +499,20 @@ impl UiState {
         });
     }
 
-    pub fn persist(&mut self) {
+    /// Saves the config in live mode. Returns false (after showing an error
+    /// toast) when the file could not be written. Demo mode returns true.
+    pub fn persist(&mut self) -> bool {
         if !self.live {
-            return;
+            return true;
         }
-        if let Some(path) = &self.config_path {
-            if let Err(err) = self.config.save(path) {
+        let Some(path) = self.config_path.clone() else {
+            return true;
+        };
+        match self.config.save(&path) {
+            Ok(()) => true,
+            Err(err) => {
                 self.notify(false, format!("Could not save settings: {err}"));
+                false
             }
         }
     }
@@ -467,10 +530,16 @@ impl UiState {
             self.notify(false, "That wallpaper or display is no longer available.");
             return;
         }
+        let previous = self.config.clone();
         self.config.set_assignment(monitor_id, wallpaper_id);
+        if self.live && !self.persist() {
+            // Keep memory and disk in agreement when the save fails.
+            self.config = previous;
+            return;
+        }
         if self.live {
-            self.persist();
-            let host_ok = notify_host_rescan();
+            let host_path = self.host_config_path();
+            let host_ok = notify_host_rescan(&host_path);
             self.host_running = host_ok;
             self.notify(
                 true,
@@ -552,12 +621,13 @@ impl UiState {
         items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
         self.wallpapers = items;
 
-        // Drop textures for wallpapers that vanished.
+        // Drop textures for wallpapers that vanished or whose preview failed.
         let live_ids: Vec<String> = self.wallpapers.iter().map(|w| w.id.clone()).collect();
         self.previews.retain(|id, _| live_ids.contains(id));
         }
 
         let ids: Vec<String> = self.wallpapers.iter().map(|w| w.id.clone()).collect();
+        self.preview_misses.retain(|id| ids.contains(id));
         if self
             .selected_wallpaper
             .as_ref()
@@ -589,6 +659,11 @@ impl UiState {
         if self.live {
             self.monitors = system_monitors();
         }
+        // Retry preview images that failed earlier (the file may only have
+        // appeared after the first scan).
+        for id in std::mem::take(&mut self.preview_misses) {
+            self.previews.remove(&id);
+        }
         self.rescan_library(true);
     }
 
@@ -605,19 +680,29 @@ impl UiState {
             );
             return;
         }
-        let source = PathBuf::from(&raw);
+        self.import_source(&raw);
+    }
+
+    /// Imports `raw` (a folder, video or image path). On success the modal
+    /// closes and the new wallpaper is selected; on failure `import_error` is
+    /// set so the open modal can show it.
+    fn import_source(&mut self, raw: &str) {
+        let source = PathBuf::from(raw);
         match fe_core::import_wallpaper(&mut self.config, &source) {
             Ok(entry) => {
                 let id = entry.id.clone();
                 let title = entry.title.clone();
                 self.import_open = false;
+                self.import_focus_pending = false;
                 self.import_path.clear();
                 self.import_error = None;
                 self.rescan_library(false);
                 self.selected_wallpaper = Some(id);
                 self.filter = Filter::All;
                 self.search.clear();
-                let host_ok = notify_host_rescan();
+                self.grid_scroll = 0.0;
+                let host_path = self.host_config_path();
+                let host_ok = notify_host_rescan(&host_path);
                 self.host_running = host_ok;
                 if host_ok {
                     self.notify(true, format!("Imported {title}"));
@@ -635,11 +720,37 @@ impl UiState {
         }
     }
 
+    /// Handles a dropped file or folder. In live mode it imports the path and
+    /// opens the import modal with the error when that fails; in demo mode it
+    /// explains that importing needs the Windows app.
+    pub fn begin_drop_import(&mut self, path: &Path) {
+        if !self.live {
+            self.notify(
+                false,
+                "Drag-and-drop import works in the Windows app. This demo uses sample wallpapers.",
+            );
+            return;
+        }
+        let raw = path.display().to_string();
+        self.import_path = raw.clone();
+        self.import_error = None;
+        self.import_source(&raw);
+        if self.import_open {
+            self.import_focus_pending = true;
+        }
+    }
+
     /// Applies one action. Returns true when the action changed data that the
     /// live host should reload.
     pub fn apply(&mut self, action: Action) {
         match action {
-            Action::Navigate(page) => self.page = page,
+            Action::Navigate(page) => {
+                if self.page != page {
+                    self.page = page;
+                    self.page_scroll = 0.0;
+                    self.slider_drag_value = None;
+                }
+            }
             Action::SelectWallpaper(id) => self.selected_wallpaper = Some(id),
             Action::SelectMonitor(id) => self.selected_monitor = Some(id),
             Action::SelectFilter(filter) => self.filter = filter,
@@ -661,10 +772,15 @@ impl UiState {
                     .monitor(&monitor)
                     .map(|m| m.name.clone())
                     .unwrap_or_else(|| monitor.clone());
+                let previous = self.config.clone();
                 self.config.clear_assignment(&monitor);
+                if self.live && !self.persist() {
+                    self.config = previous;
+                    return;
+                }
                 if self.live {
-                    self.persist();
-                    let host_ok = notify_host_rescan();
+                    let host_path = self.host_config_path();
+                    let host_ok = notify_host_rescan(&host_path);
                     self.host_running = host_ok;
                     self.notify(
                         true,
@@ -679,42 +795,59 @@ impl UiState {
                 }
             }
             Action::TogglePause => {
-                self.config.manual_pause = !self.config.manual_pause;
+                let previous = self.config.manual_pause;
+                self.config.manual_pause = !previous;
+                if self.live && !self.persist() {
+                    self.config.manual_pause = previous;
+                    return;
+                }
                 let paused = self.config.manual_pause;
                 if self.live {
-                    self.persist();
-                    self.host_running = notify_host_rescan();
+                    let host_path = self.host_config_path();
+                    self.host_running = notify_host_rescan(&host_path);
                 }
                 self.notify(true, if paused { "Wallpapers paused" } else { "Wallpapers resumed" });
             }
             Action::ToggleRule(rule) => {
+                let previous = self.config.pause.clone();
                 match rule {
                     RuleKind::Fullscreen => self.config.pause.on_fullscreen = !self.config.pause.on_fullscreen,
                     RuleKind::Lock => self.config.pause.on_lock = !self.config.pause.on_lock,
                     RuleKind::Battery => self.config.pause.on_battery = !self.config.pause.on_battery,
                 }
-                self.persist();
+                if self.live && !self.persist() {
+                    self.config.pause = previous;
+                    return;
+                }
                 if self.live {
-                    let _ = notify_host_rescan();
+                    let host_path = self.host_config_path();
+                    let _ = notify_host_rescan(&host_path);
                 }
             }
             Action::SetFps(fps) => {
                 let fps = fps.clamp(fe_core::MIN_FPS_CAP, fe_core::MAX_FPS_CAP);
                 if fps != self.config.fps_cap {
+                    let previous = self.config.fps_cap;
                     self.config.fps_cap = fps;
+                    if self.live && !self.persist() {
+                        self.config.fps_cap = previous;
+                        return;
+                    }
                     if self.live {
-                        self.persist();
-                        let _ = notify_host_rescan();
+                        let host_path = self.host_config_path();
+                        let _ = notify_host_rescan(&host_path);
                     }
                 }
             }
             Action::OpenImport => {
                 self.import_open = true;
                 self.import_error = None;
+                self.import_focus_pending = true;
             }
             Action::CloseImport => {
                 self.import_open = false;
                 self.import_error = None;
+                self.import_focus_pending = false;
             }
             Action::DoImport => self.do_import(),
             Action::Rescan => self.rescan(),
@@ -743,25 +876,26 @@ fn system_monitors() -> Vec<MonitorInfo> {
     }
 }
 
-/// Asks a running host daemon to reload config/monitors. Returns true when a
-/// notification was delivered.
+/// Asks the host daemon for `config_path` to reload config/monitors. Returns
+/// true when a live daemon received the request. Liveness comes from the
+/// daemon's kernel mutex, so a crashed host is never reported as running.
 #[cfg(windows)]
-fn notify_host_rescan() -> bool {
-    fe_host::request_reload()
+fn notify_host_rescan(config_path: &Path) -> bool {
+    fe_host::request_reload_for(config_path)
 }
 
 #[cfg(not(windows))]
-fn notify_host_rescan() -> bool {
+fn notify_host_rescan(_config_path: &Path) -> bool {
     false
 }
 
 #[cfg(windows)]
-fn host_is_running() -> bool {
-    fe_host::request_reload()
+pub(crate) fn host_is_running(config_path: &Path) -> bool {
+    fe_host::is_running_for(config_path)
 }
 
 #[cfg(not(windows))]
-fn host_is_running() -> bool {
+fn host_is_running(_config_path: &Path) -> bool {
     false
 }
 
@@ -899,6 +1033,60 @@ mod tests {
         assert_eq!(s.selected_monitor.as_deref(), Some("DISPLAY-2"));
         assert!(s.config.manual_pause);
         assert_eq!(s.apply_pending(), 0);
+    }
+
+    #[test]
+    fn navigate_resets_scroll_and_slider_state() {
+        let mut s = UiState::demo();
+        s.page_scroll = 120.0;
+        s.slider_drag_value = Some(90);
+        s.apply(Action::Navigate(Page::Settings));
+        assert_eq!(s.page, Page::Settings);
+        assert_eq!(s.page_scroll, 0.0);
+        assert_eq!(s.slider_drag_value, None);
+        s.page_scroll = 50.0;
+        s.apply(Action::Navigate(Page::Settings));
+        assert_eq!(s.page_scroll, 50.0, "same page keeps the scroll offset");
+    }
+
+    #[test]
+    fn fps_slider_helpers_cover_the_ui_range() {
+        assert_eq!(UI_MIN_FPS, 10);
+        assert_eq!(UI_MAX_FPS, 120);
+        assert_eq!(fps_from_fraction(0.0), 10);
+        assert_eq!(fps_from_fraction(1.0), 120);
+        assert_eq!(fps_from_fraction(-2.0), 10);
+        assert_eq!(fps_from_fraction(9.0), 120);
+        assert_eq!(fps_from_fraction(f32::NAN), 10);
+        let t60 = fps_fraction(60);
+        assert!((t60 - 50.0 / 110.0).abs() < 1e-5);
+        assert_eq!(fps_from_fraction(t60), 60);
+        assert_eq!(fps_fraction(240), 1.0);
+        assert_eq!(fps_fraction(1), 0.0);
+        for fps in UI_MIN_FPS..=UI_MAX_FPS {
+            assert_eq!(fps_from_fraction(fps_fraction(fps)), fps);
+        }
+    }
+
+    #[test]
+    fn import_focus_toast_expiry_and_demo_persist() {
+        let mut s = UiState::demo();
+        s.apply(Action::OpenImport);
+        assert!(s.import_open && s.import_focus_pending);
+        s.apply(Action::CloseImport);
+        assert!(!s.import_open && !s.import_focus_pending);
+        assert!(!s.toast_expired());
+        s.toast = Some(Toast {
+            text: "old".into(),
+            ok: true,
+            at: Instant::now() - std::time::Duration::from_secs(5),
+        });
+        assert!(s.toast_expired());
+        assert!(s.toast_visible().is_none());
+        assert!(s.persist(), "demo mode never writes config and reports success");
+        s.begin_drop_import(Path::new("C:\\walls\\demo"));
+        assert!(s.toast.is_some(), "demo drop shows an explanatory toast");
+        assert!(!s.import_open);
     }
 
     #[test]

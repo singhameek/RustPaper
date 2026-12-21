@@ -443,5 +443,197 @@ mod tests {
             render_scene_preview(dir.path(), 9000, 10, 0.0),
             Err(SceneError::InvalidScene(_))
         ));
+        // Within the per-side limit, but above the total pixel budget.
+        assert!(matches!(
+            render_scene_preview(dir.path(), 6000, 6000, 0.0),
+            Err(SceneError::InvalidScene(_))
+        ));
+    }
+
+    #[test]
+    fn scalar_angle_rotates_in_the_screen_plane_only() {
+        let json = r#"{"objects":[
+            {"image":"a","angles":30},
+            {"image":"b","angles":"45"},
+            {"image":"c","angles":[60]},
+            {"image":"d","angles":[10, 20, 30]}
+        ]}"#;
+        let doc = SceneDocument::from_json_str(json).unwrap();
+        assert_eq!(doc.layers[0].angles_deg, [0.0, 0.0, 30.0]);
+        assert_eq!(doc.layers[1].angles_deg, [0.0, 0.0, 45.0]);
+        assert_eq!(doc.layers[2].angles_deg, [0.0, 0.0, 60.0]);
+        assert_eq!(doc.layers[3].angles_deg, [10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn hostile_numbers_are_sanitized_before_rendering() {
+        let tex = solid_image(2, 2, [10, 20, 30, 255]);
+        let scene = r#"{
+            "general": {
+                "orthogonalprojection": {"width": 2, "height": 2},
+                "clearcolor": "NaN inf -inf 1"
+            },
+            "objects": [
+                {"image": "bad.png", "origin": "inf NaN 0", "scale": "NaN 1 1", "angles": "0 0 inf", "color": "NaN 1 1", "alpha": 1},
+                {"image": "nan-alpha.png", "origin": "1 1 0", "alpha": "NaN"},
+                {"image": "ok.png", "origin": "1 1 0", "color": "NaN 1 1", "alpha": 1}
+            ]
+        }"#;
+        let (_dir, path) = tmp_pkg(
+            scene,
+            &[
+                ("bad.png", png_bytes(&tex)),
+                ("nan-alpha.png", png_bytes(&tex)),
+                ("ok.png", png_bytes(&tex)),
+            ],
+        );
+        let doc = SceneDocument::from_pkg(&fe_pkg::Package::open(&path).unwrap()).unwrap();
+        assert!(doc.clear_color.iter().all(|v| v.is_finite()));
+        for layer in &doc.layers {
+            assert!(layer.origin.iter().all(|v| v.is_finite()));
+            assert!(layer.scale.iter().all(|v| v.is_finite()));
+            assert!(layer.angles_deg.iter().all(|v| v.is_finite()));
+            assert!(layer.color.iter().all(|v| v.is_finite()));
+            assert!(layer.alpha.is_finite());
+            assert!(layer.parallax.iter().all(|v| v.is_finite()));
+        }
+        // Malformed numbers fall back to each field's default instead of NaN.
+        assert_eq!(doc.layers[0].color, [1.0, 1.0, 1.0]);
+        assert_eq!(doc.layers[0].alpha, 1.0);
+        assert_eq!(doc.layers[0].angles_deg, [0.0, 0.0, 0.0]);
+        assert_eq!(doc.layers[1].alpha, 1.0);
+        let img = render_scene_preview(&path, 2, 2, f32::NAN).unwrap();
+        assert_eq!(img.dimensions(), (2, 2));
+        assert_eq!(px(&img, 0, 0), [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn projection_falls_back_for_invalid_document_sizes() {
+        let mut doc = SceneDocument::from_json_str("{}").unwrap();
+        doc.width = 0.0;
+        doc.height = f32::NAN;
+        let (fit, off_x, off_y) = cpu::scene_projection(&doc, 192, 108);
+        assert!(fit.is_finite() && fit > 0.0);
+        assert!(off_x.is_finite() && off_y.is_finite());
+
+        // Out-of-range projection sizes in JSON fall back to 1920x1080.
+        let tiny = SceneDocument::from_json_str(
+            r#"{"general":{"orthogonalprojection":{"width":0.0001,"height":1e30}}}"#,
+        )
+        .unwrap();
+        assert_eq!((tiny.width, tiny.height), (1920.0, 1080.0));
+
+        // A doc with a zero-sized layer scale renders just the clear colour.
+        let mut runtime_doc = SceneDocument::from_json_str(
+            r#"{"general":{"orthogonalprojection":{"width":2,"height":2},"clearcolor":"1 0 0 1"}}"#,
+        )
+        .unwrap();
+        runtime_doc.layers.push(crate::SceneLayer {
+            name: None,
+            kind: crate::LayerKind::Image,
+            image: Some("x".into()),
+            origin: [1.0, 1.0],
+            scale: [0.0, 0.0],
+            angles_deg: [0.0; 3],
+            color: [1.0; 3],
+            alpha: 1.0,
+            visible: true,
+            parallax: [0.0, 0.0],
+            effects: vec![],
+        });
+        let runtime = cpu::SceneRuntime {
+            document: runtime_doc,
+            textures: vec![Some(cpu::solid(2, 2, [0, 255, 0, 255]))],
+            drawable_layers: 1,
+            unsupported_textures: vec![],
+            runtime_warnings: vec![],
+        };
+        let img = cpu::render_runtime(&runtime, 2, 2, 0.0).unwrap();
+        assert_eq!(px(&img, 0, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn oversized_and_undecodable_textures_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        // Real 9000x1 PNG: wider than the per-side texture limit.
+        let wide = solid_image(9000, 1, [1, 2, 3, 255]);
+        std::fs::write(dir.path().join("wide.png"), png_bytes(&wide)).unwrap();
+        std::fs::write(dir.path().join("garbage.png"), b"not a png at all").unwrap();
+        let scene = r#"{
+            "general": {"orthogonalprojection": {"width": 2, "height": 2}, "clearcolor": "0 0 0 1"},
+            "objects": [
+                {"name": "wide", "image": "wide.png", "origin": "1 1 0"},
+                {"name": "garbage", "image": "garbage.png", "origin": "1 1 0"}
+            ]
+        }"#;
+        std::fs::write(dir.path().join("scene.json"), scene).unwrap();
+        let img = render_scene_preview(dir.path(), 2, 2, 0.0).unwrap();
+        assert_eq!(px(&img, 0, 0), [0, 0, 0, 255]);
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.rendered_layers, 0);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("larger than")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("garbage.png")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_texture_symlink_cannot_escape_the_scene_folder() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = solid_image(2, 2, [250, 0, 0, 255]);
+        let secret_path = outside.path().join("secret.png");
+        std::fs::write(&secret_path, png_bytes(&secret)).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let scene = r#"{
+            "general": {"orthogonalprojection": {"width": 2, "height": 2}, "clearcolor": "0 0 0 1"},
+            "objects": [{"name": "escape", "image": "link.png", "origin": "1 1 0"}]
+        }"#;
+        std::fs::write(dir.path().join("scene.json"), scene).unwrap();
+        std::os::unix::fs::symlink(&secret_path, dir.path().join("link.png")).unwrap();
+        let img = render_scene_preview(dir.path(), 2, 2, 0.0).unwrap();
+        assert_eq!(px(&img, 0, 0), [0, 0, 0, 255]);
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.rendered_layers, 0);
+        assert!(report.warnings.iter().any(|w| w.contains("link.png")));
+    }
+
+    #[test]
+    fn oversized_scene_json_and_layer_lists_are_bounded() {
+        let too_big = " ".repeat(crate::model::MAX_SCENE_JSON_BYTES + 1);
+        assert!(matches!(
+            SceneDocument::from_json_str(&too_big),
+            Err(SceneError::InvalidScene(_))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scene.json"), &too_big).unwrap();
+        assert!(matches!(
+            SceneDocument::load(dir.path()),
+            Err(SceneError::InvalidScene(_))
+        ));
+
+        let mut json = String::from("{\"objects\":[");
+        let total = crate::model::MAX_LAYERS + 10;
+        for i in 0..total {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(r#"{"image":"a.png"}"#);
+        }
+        json.push_str("]}");
+        let doc = SceneDocument::from_json_str(&json).unwrap();
+        assert_eq!(doc.layers.len(), crate::model::MAX_LAYERS);
+        assert!(doc.warnings.iter().any(|w| w.contains("only the first")));
+
+        // A single number for origin/scale/parallax still fills both axes.
+        let doc = SceneDocument::from_json_str(
+            r#"{"objects":[{"image":"a","scale":2,"parallaxDepth":"0.5"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.layers[0].scale, [2.0, 2.0]);
+        assert_eq!(doc.layers[0].parallax, [0.5, 0.5]);
     }
 }

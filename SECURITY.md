@@ -43,8 +43,9 @@ This is a volunteer project, so responses are best-effort. We aim to acknowledge
 - **No network access at runtime.** RustPaper has no telemetry, update check or account system.
 - **No elevation.** The host, UI and CLI run with normal user privileges.
 - **Local library only.** Imports copy files into `%APPDATA%\RustPaper\library` (or `RUSTPAPER_HOME`) and never overwrite existing folders.
-- **Path checks.** Project paths and package entry paths are rejected if they are absolute, contain `..` or otherwise escape their root. Extraction re-validates every path before writing.
-- **Web isolation.** Web wallpapers run in a built-in pure-Rust engine, not a system browser or WebView2. There is no network API, no navigation, no new windows and no WebGL. Local images and assets are only loaded from inside the wallpaper folder; paths that escape it are rejected.
+- **Path checks.** Project paths and package entry paths are rejected if they are absolute, contain `..`, colons, control characters, trailing dots/spaces or Windows device names, or otherwise escape their root. Content and preview files are canonicalized and symlinks that resolve outside the wallpaper folder are rejected. Extraction re-validates every path and refuses to overwrite existing files.
+- **Resource limits.** `.pkg` entries are read with checked arithmetic and a 512 MiB per-entry cap; scene JSON is capped at 16 MiB with bounded layer/effect counts; textures are limited by dimension and a per-scene memory budget; web images, canvases and glyph caches have pixel/memory budgets; the web DOM node arena is capped at 262,144 nodes; config and `project.json` reads are size-capped.
+- **Web isolation.** Web wallpapers run in a built-in pure-Rust engine, not a system browser or WebView2. There is no network API, no navigation, no new windows and no WebGL. Local images, stylesheets and scripts are only loaded from inside the wallpaper folder; paths and symlinks that escape it are rejected. Page scripts run with bounded loop/recursion limits in the embedded Boa engine.
 - **Application wallpapers are rejected** during validation and import.
 - **Release builds** use fat LTO, abort-on-panic and stripped symbols.
 

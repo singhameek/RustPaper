@@ -5,11 +5,16 @@
 //! `<script>`/`<style>` and basic character references. It never panics on
 //! bad input.
 
-use std::collections::BTreeMap;
-
 use crate::css::{matches_selector, parse_selector, Selector};
 
 pub type NodeId = usize;
+
+/// Upper bound on arena nodes. Detached nodes are never freed, so a page that
+/// creates and discards nodes in a loop would otherwise grow the arena without
+/// limit. When the cap is reached new nodes are refused (the script sees an
+/// error) instead of exhausting memory; live documents rarely exceed a few
+/// thousand nodes.
+pub const MAX_DOM_NODES: usize = 262_144;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
@@ -102,12 +107,59 @@ pub fn decode_entities(input: &str) -> String {
                     "uarr" => Some('↑'),
                     "darr" => Some('↓'),
                     other => {
-                        if let Some(hex) = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X")) {
-                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                        let numeric = if let Some(hex) = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X")) {
+                            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                u32::from_str_radix(hex, 16).ok()
+                            } else {
+                                None
+                            }
                         } else if let Some(dec) = other.strip_prefix('#') {
-                            dec.parse::<u32>().ok().and_then(char::from_u32)
+                            if !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()) {
+                                dec.parse::<u32>().ok()
+                            } else {
+                                None
+                            }
                         } else {
                             None
+                        };
+                        match numeric {
+                            // NUL, surrogates and out-of-range code points
+                            // become U+FFFD like browsers do.
+                            Some(code) => Some(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{fffd}')),
+                            None => match other {
+                                "ensp" => Some('\u{2002}'),
+                                "emsp" => Some('\u{2003}'),
+                                "thinsp" => Some('\u{2009}'),
+                                "zwnj" => Some('\u{200c}'),
+                                "zwj" => Some('\u{200d}'),
+                                "lsquo" => Some('\u{2018}'),
+                                "rsquo" => Some('\u{2019}'),
+                                "ldquo" => Some('\u{201c}'),
+                                "rdquo" => Some('\u{201d}'),
+                                "trade" => Some('\u{2122}'),
+                                "reg" => Some('\u{ae}'),
+                                "plusmn" => Some('\u{b1}'),
+                                "minus" => Some('\u{2212}'),
+                                "sect" => Some('\u{a7}'),
+                                "para" => Some('\u{b6}'),
+                                "euro" => Some('\u{20ac}'),
+                                "pound" => Some('\u{a3}'),
+                                "yen" => Some('\u{a5}'),
+                                "cent" => Some('\u{a2}'),
+                                "permil" => Some('\u{2030}'),
+                                "infin" => Some('\u{221e}'),
+                                "ne" => Some('\u{2260}'),
+                                "le" => Some('\u{2264}'),
+                                "ge" => Some('\u{2265}'),
+                                "hearts" => Some('\u{2665}'),
+                                "spades" => Some('\u{2660}'),
+                                "clubs" => Some('\u{2663}'),
+                                "diams" => Some('\u{2666}'),
+                                "check" => Some('\u{2713}'),
+                                "star" => Some('\u{2606}'),
+                                "starf" => Some('\u{2605}'),
+                                _ => None,
+                            },
                         }
                     }
                 };
@@ -365,17 +417,13 @@ impl Dom {
                 dom.nodes[parent].children.push(id);
 
                 if RAW_TEXT.contains(&tag.as_str()) && !self_closing {
-                    // Raw text runs until the matching closing tag.
-                    let close_pat = format!("</{tag}");
-                    let lower_rest = html[i..].to_ascii_lowercase();
-                    let (text, next) = match lower_rest.find(&close_pat) {
-                        Some(pos) => {
-                            let text = &html[i..i + pos];
-                            let after = i + pos + close_pat.len();
-                            let end = html[after..].find('>').map(|p| after + p + 1).unwrap_or(bytes.len());
-                            (text.to_string(), end)
-                        }
-                        None => (html[i..].to_string(), bytes.len()),
+                    // Raw text runs until the matching closing tag. The scan is
+                    // byte-wise and case-insensitive so a page with many
+                    // scripts/styles stays linear instead of copying the rest
+                    // of the document for every tag.
+                    let (text, next) = match find_raw_text_close(&html[i..], &tag) {
+                        Some((start, end)) => (&html[i..i + start], i + end),
+                        None => (&html[i..], bytes.len()),
                     };
                     if tag == "title" {
                         dom.title = decode_entities(text.trim());
@@ -385,9 +433,9 @@ impl Dom {
                         dom.nodes.push(Node {
                             id: text_id,
                             kind: NodeKind::Text(if tag == "title" || tag == "textarea" {
-                                decode_entities(&text)
+                                decode_entities(text)
                             } else {
-                                text
+                                text.to_string()
                             }),
                             parent: Some(id),
                             children: Vec::new(),
@@ -398,7 +446,7 @@ impl Dom {
                     continue;
                 }
 
-                if !VOID_ELEMENTS.contains(&tag.as_str()) && !self_closing {
+                if !VOID_ELEMENTS.contains(&tag.as_str()) && !self_closing && stack.len() < MAX_DOM_DEPTH {
                     stack.push(id);
                 }
                 continue;
@@ -411,15 +459,22 @@ impl Dom {
                 i += 1;
             }
             let raw = &html[start..i];
-            let parent = current_parent(&stack, dom.body);
-            if stack.last() == Some(&dom.head) && raw.trim().is_empty() {
-                continue;
-            }
-            if let Some(&p) = stack.last() {
-                if dom.nodes[p].tag() == Some("head") {
+            if stack.last() == Some(&dom.head) {
+                if raw.trim().is_empty() {
                     continue;
                 }
+                // Non-whitespace text in <head> implicitly starts the body.
+                stack.truncate(2);
+                stack.push(dom.body);
+                in_body = true;
+            } else if stack.len() <= 2 {
+                // Text outside <body> (for example after </body> or </html>)
+                // belongs to the body in a tolerant parser.
+                stack.truncate(1);
+                stack.push(dom.body);
+                in_body = true;
             }
+            let parent = current_parent(&stack, dom.body);
             let text = decode_entities(raw);
             push_text(&mut dom, parent, &text);
         }
@@ -457,13 +512,6 @@ impl Dom {
         }
     }
 
-    pub fn element_children(&self, id: NodeId) -> Vec<NodeId> {
-        self.nodes
-            .get(id)
-            .map(|n| n.children.iter().copied().filter(|&c| self.nodes[c].is_element()).collect())
-            .unwrap_or_default()
-    }
-
     pub fn text_content(&self, id: NodeId) -> String {
         let mut out = String::new();
         // Asking a raw-text element for its own text returns the code/style
@@ -484,19 +532,35 @@ impl Dom {
     }
 
     fn collect_text(&self, id: NodeId, out: &mut String) {
+        self.collect_text_depth(id, out, 0);
+    }
+
+    fn collect_text_depth(&self, id: NodeId, out: &mut String, depth: usize) {
+        if depth > MAX_DOM_DEPTH * 4 {
+            return;
+        }
         match self.nodes.get(id).map(|n| &n.kind) {
             Some(NodeKind::Text(t)) => out.push_str(t),
             Some(NodeKind::Element { tag, .. }) if tag == "script" || tag == "style" => {}
             Some(_) => {
                 for &child in &self.nodes[id].children {
-                    self.collect_text(child, out);
+                    self.collect_text_depth(child, out, depth + 1);
                 }
             }
             None => {}
         }
     }
 
-    pub fn create_element(&mut self, tag: &str) -> NodeId {
+    /// True when the arena has room for `extra` more nodes.
+    pub fn has_capacity(&self, extra: usize) -> bool {
+        self.nodes.len().saturating_add(extra) <= MAX_DOM_NODES
+    }
+
+    /// Creates an element, or returns `None` when the arena is full.
+    pub fn try_create_element(&mut self, tag: &str) -> Option<NodeId> {
+        if !self.has_capacity(1) {
+            return None;
+        }
         let id = self.nodes.len();
         self.nodes.push(Node {
             id,
@@ -504,10 +568,14 @@ impl Dom {
             parent: None,
             children: Vec::new(),
         });
-        id
+        Some(id)
     }
 
-    pub fn create_text(&mut self, text: &str) -> NodeId {
+    /// Creates a text node, or returns `None` when the arena is full.
+    pub fn try_create_text(&mut self, text: &str) -> Option<NodeId> {
+        if !self.has_capacity(1) {
+            return None;
+        }
         let id = self.nodes.len();
         self.nodes.push(Node {
             id,
@@ -515,7 +583,12 @@ impl Dom {
             parent: None,
             children: Vec::new(),
         });
-        id
+        Some(id)
+    }
+
+    #[cfg(test)]
+    pub fn create_text(&mut self, text: &str) -> NodeId {
+        self.try_create_text(text).expect("DOM arena is full")
     }
 
     /// Removes `id` from its current parent, if any.
@@ -599,13 +672,27 @@ impl Dom {
     }
 
     /// Replaces the children of `parent` with the parsed fragment `html`.
-    pub fn set_inner_html(&mut self, parent: NodeId, html: &str) {
+    /// Returns false (and leaves the current children untouched) when the
+    /// arena lacks room for the fragment.
+    pub fn try_set_inner_html(&mut self, parent: NodeId, html: &str) -> bool {
+        if parent >= self.nodes.len() {
+            return false;
+        }
+        let fragment = Dom::parse_fragment(html);
+        if !self.has_capacity(fragment.len()) {
+            return false;
+        }
         let old: Vec<NodeId> = self.nodes.get(parent).map(|n| n.children.clone()).unwrap_or_default();
         for child in old {
             self.detach(child);
         }
-        let fragment = Dom::parse_fragment(html);
         self.splice_fragment(parent, fragment);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn set_inner_html(&mut self, parent: NodeId, html: &str) {
+        assert!(self.try_set_inner_html(parent, html), "DOM arena is full");
     }
 
     /// Parses `html` as a body fragment and returns the detached root nodes.
@@ -613,19 +700,22 @@ impl Dom {
         let wrapped = format!("<body>{html}");
         let doc = Dom::parse(&wrapped);
         let mut out = Vec::new();
-        fn copy(dom: &Dom, id: NodeId, out: &mut Vec<Node>, new_parent: Option<NodeId>) -> NodeId {
+        fn copy(dom: &Dom, id: NodeId, out: &mut Vec<Node>, new_parent: Option<NodeId>, depth: usize) -> NodeId {
             let new_id = out.len();
             let node = &dom.nodes[id];
             out.push(Node { id: new_id, kind: node.kind.clone(), parent: new_parent, children: Vec::new() });
+            if depth >= MAX_DOM_DEPTH {
+                return new_id;
+            }
             let children: Vec<NodeId> = node.children.clone();
             for child in children {
-                let cid = copy(dom, child, out, Some(new_id));
+                let cid = copy(dom, child, out, Some(new_id), depth + 1);
                 out[new_id].children.push(cid);
             }
             new_id
         }
         for &child in &doc.nodes[doc.body].children {
-            copy(&doc, child, &mut out, None);
+            copy(&doc, child, &mut out, None, 0);
         }
         out
     }
@@ -633,6 +723,9 @@ impl Dom {
     /// Copies nodes from a fragment (with its own 0-based ids) under `parent`.
     /// Returns the new root ids in this document.
     pub fn splice_fragment(&mut self, parent: NodeId, fragment: Vec<Node>) -> Vec<NodeId> {
+        if parent >= self.nodes.len() || !self.has_capacity(fragment.len()) {
+            return Vec::new();
+        }
         let offset = self.nodes.len();
         let mut roots = Vec::new();
         for mut node in fragment {
@@ -651,6 +744,7 @@ impl Dom {
         roots
     }
 
+    #[cfg(test)]
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         self.nodes
             .iter()
@@ -658,13 +752,14 @@ impl Dom {
             .map(|n| n.id)
     }
 
+    #[cfg(test)]
     pub fn query_selector(&self, root: NodeId, selector: &str) -> Option<NodeId> {
         self.query_selector_all(root, selector).into_iter().next()
     }
 
     pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Vec<NodeId> {
-        let selectors: Vec<Selector> = selector
-            .split(',')
+        let selectors: Vec<Selector> = crate::css::split_selector_list(selector)
+            .into_iter()
             .filter_map(|part| parse_selector(part.trim()))
             .collect();
         if selectors.is_empty() {
@@ -679,21 +774,54 @@ impl Dom {
         out
     }
 
+    #[cfg(test)]
     pub fn get_elements_by_class_name(&self, class: &str) -> Vec<NodeId> {
-        self.query_selector_all(self.root, &format!(".{}", class.trim()))
+        let want = class.trim();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.walk_elements(self.root, &mut |id| {
+            if self
+                .attr(id, "class")
+                .map(|c| c.split_whitespace().any(|part| part == want))
+                .unwrap_or(false)
+            {
+                out.push(id);
+            }
+        });
+        out
     }
 
+    #[cfg(test)]
     pub fn get_elements_by_tag_name(&self, tag: &str) -> Vec<NodeId> {
-        self.query_selector_all(self.root, tag)
+        let want = tag.trim();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.walk_elements(self.root, &mut |id| {
+            if self.tag(id).map(|t| t.eq_ignore_ascii_case(want)).unwrap_or(false) {
+                out.push(id);
+            }
+        });
+        out
     }
 
     pub fn walk_elements(&self, root: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.walk_elements_depth(root, f, 0);
+    }
+
+    fn walk_elements_depth(&self, root: NodeId, f: &mut dyn FnMut(NodeId), depth: usize) {
+        if depth > MAX_DOM_DEPTH * 4 {
+            return;
+        }
         if self.nodes.get(root).map(|n| n.is_element()).unwrap_or(false) {
             f(root);
         }
         if let Some(node) = self.nodes.get(root) {
             for &child in &node.children {
-                self.walk_elements(child, f);
+                self.walk_elements_depth(child, f, depth + 1);
             }
         }
     }
@@ -715,7 +843,16 @@ impl Dom {
 
     /// Tree used to seed the JavaScript DOM façade.
     pub fn serialize_tree(&self, id: NodeId) -> serde_json::Value {
-        let node = &self.nodes[id];
+        self.serialize_tree_depth(id, 0)
+    }
+
+    fn serialize_tree_depth(&self, id: NodeId, depth: usize) -> serde_json::Value {
+        let Some(node) = self.nodes.get(id) else {
+            return serde_json::Value::Null;
+        };
+        if depth > MAX_DOM_DEPTH * 4 {
+            return serde_json::Value::Null;
+        }
         let mut obj = serde_json::Map::new();
         obj.insert("id".into(), serde_json::json!(id));
         match &node.kind {
@@ -736,7 +873,11 @@ impl Dom {
                 obj.insert("attrs".into(), serde_json::Value::Object(map));
             }
         }
-        let children: Vec<serde_json::Value> = node.children.iter().map(|&c| self.serialize_tree(c)).collect();
+        let children: Vec<serde_json::Value> = node
+            .children
+            .iter()
+            .map(|&c| self.serialize_tree_depth(c, depth + 1))
+            .collect();
         obj.insert("children".into(), serde_json::Value::Array(children));
         serde_json::Value::Object(obj)
     }
@@ -770,8 +911,52 @@ impl Dom {
     }
 }
 
+/// Deepest element nesting the parser keeps. Deeper elements become siblings
+/// of the element at the limit so later tree walks stay bounded.
+const MAX_DOM_DEPTH: usize = 200;
+
 fn current_parent(stack: &[NodeId], body: NodeId) -> NodeId {
     stack.last().copied().unwrap_or(body)
+}
+
+/// Finds the closing tag `</tag` (ASCII case-insensitive) in `haystack`.
+/// Returns `(start_of_close_tag, offset_after_the_closing_gt)`.
+fn find_raw_text_close(haystack: &str, tag: &str) -> Option<(usize, usize)> {
+    let bytes = haystack.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let n = tag_bytes.len();
+    if n == 0 || bytes.len() < n + 3 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + n + 2 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let mut matched = true;
+            for k in 0..n {
+                if bytes[i + 2 + k].to_ascii_lowercase() != tag_bytes[k] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let after = i + 2 + n;
+                let ends_name = match bytes.get(after) {
+                    Some(b'>') => true,
+                    Some(b) => b.is_ascii_whitespace() || *b == b'/',
+                    None => false,
+                };
+                if ends_name {
+                    let end = haystack[after..]
+                        .find('>')
+                        .map(|p| after + p + 1)
+                        .unwrap_or(bytes.len());
+                    return Some((i, end));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn push_text(dom: &mut Dom, parent: NodeId, text: &str) {
@@ -788,14 +973,6 @@ fn push_text(dom: &mut Dom, parent: NodeId, text: &str) {
     let id = dom.nodes.len();
     dom.nodes.push(Node { id, kind: NodeKind::Text(text.to_string()), parent: Some(parent), children: Vec::new() });
     dom.nodes[parent].children.push(id);
-}
-
-/// Serializes a node's attributes to a map (used by tests and debugging).
-pub fn attrs_map(dom: &Dom, id: NodeId) -> BTreeMap<String, String> {
-    match &dom.nodes[id].kind {
-        NodeKind::Element { attrs, .. } => attrs.iter().cloned().collect(),
-        _ => BTreeMap::new(),
-    }
 }
 
 #[cfg(test)]
@@ -870,6 +1047,21 @@ mod tests {
     }
 
     #[test]
+    fn arena_cap_refuses_new_nodes_and_keeps_existing_children() {
+        let mut dom = Dom::parse("<body><div id='a'><b>keep</b></div></body>");
+        let a = dom.get_element_by_id("a").unwrap();
+        while dom.has_capacity(1) {
+            assert!(dom.try_create_element("i").is_some());
+        }
+        assert!(dom.try_create_element("i").is_none());
+        assert!(dom.try_create_text("x").is_none());
+        // A replacement that does not fit is refused without losing children.
+        assert!(!dom.try_set_inner_html(a, "<em>new</em>"));
+        assert_eq!(dom.text_content(a), "keep");
+        assert!(dom.nodes.len() <= MAX_DOM_NODES);
+    }
+
+    #[test]
     fn entities_and_fragment_parsing() {
         assert_eq!(decode_entities("a &lt; b &amp;&amp; &#65;&#x42; &unknown;"), "a < b && AB &unknown;");
         let mut dom = Dom::parse("<body><div id='root'></div></body>");
@@ -879,6 +1071,94 @@ mod tests {
         assert_eq!(dom.text_content(p), "One \"two\"");
         let img = dom.query_selector(root, "img").unwrap();
         assert_eq!(dom.attr(img, "src"), Some("a.png"));
+    }
+
+    #[test]
+    fn raw_text_close_requires_the_full_tag_name() {
+        let dom = Dom::parse("<body><script>var s = '</scriptx>'; if (a</script ><p>ok</p></body>");
+        let script = dom.query_selector(dom.root, "script").unwrap();
+        let code = dom.text_content(script);
+        assert!(code.contains("'</scriptx>'"), "closing tag prefix must not end raw text: {code:?}");
+        assert!(code.contains("if (a"), "text before the real closing tag: {code:?}");
+        let p = dom.query_selector(dom.root, "p").unwrap();
+        assert_eq!(dom.text_content(p), "ok");
+        // Case-insensitive closing tag and EOF without a closing tag.
+        let dom = Dom::parse("<body><STYLE>.a{}</STYLE><script>tail");
+        assert_eq!(dom.collect_styles(), vec![".a{}".to_string()]);
+        assert_eq!(dom.collect_scripts().len(), 1);
+        assert_eq!(dom.collect_scripts()[0].1, "tail");
+    }
+
+    #[test]
+    fn deep_nesting_is_capped_and_traversals_terminate() {
+        let depth = 4000;
+        let html = format!("<body>{}x{}</body>", "<div>".repeat(depth), "</div>".repeat(depth));
+        let dom = Dom::parse(&html);
+        assert!(dom.nodes.len() < depth + 20, "parser must cap nesting, got {}", dom.nodes.len());
+        let divs = dom.query_selector_all(dom.root, "div");
+        assert_eq!(divs.len(), depth);
+        // Nesting is capped even though every element is kept.
+        let max_depth = dom
+            .nodes
+            .iter()
+            .map(|n| {
+                let mut d = 0usize;
+                let mut cur = n.parent;
+                while let Some(p) = cur {
+                    d += 1;
+                    cur = dom.nodes[p].parent;
+                }
+                d
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_depth <= MAX_DOM_DEPTH + 1, "nesting depth {max_depth} was not capped");
+        assert_eq!(dom.text_content(dom.body).trim(), "x");
+        let tree = dom.serialize_tree(dom.body);
+        assert!(tree.is_object());
+        // A JS-style move cannot create a cycle or crash the walkers.
+        let mut d = dom.clone();
+        let first = divs[0];
+        let last = *divs.last().unwrap();
+        assert!(!d.append_child(last, first), "moving an ancestor into a descendant must fail");
+        assert!(d.append_child(d.body, last));
+        assert!(d.text_content(d.body).contains('x'));
+        assert!(d.get_elements_by_class_name("nope").is_empty());
+    }
+
+    #[test]
+    fn numeric_entities_edge_cases_and_extra_names() {
+        assert_eq!(decode_entities("a&#0;b"), "a\u{fffd}b");
+        assert_eq!(decode_entities("&#x110000;"), "\u{fffd}");
+        assert_eq!(decode_entities("&#+65;"), "&#+65;");
+        assert_eq!(decode_entities("&#xZZ;"), "&#xZZ;");
+        assert_eq!(decode_entities("&hellip;&mdash;&nbsp"), "\u{2026}\u{2014}&nbsp");
+        assert_eq!(decode_entities("&ldquo;hi&rdquo; &copy; &euro; &hearts;"), "\u{201c}hi\u{201d} \u{a9} \u{20ac} \u{2665}");
+        assert_eq!(decode_entities("&#65;&#x42;"), "AB");
+        assert_eq!(decode_entities("100% &amp; more"), "100% & more");
+    }
+
+    #[test]
+    fn text_in_head_or_after_body_moves_into_body() {
+        let dom = Dom::parse("<html><head><style>.a{}</style>Hello<div id='d'>x</div></body>");
+        assert_eq!(dom.nodes[dom.get_element_by_id("d").unwrap()].parent, Some(dom.body));
+        let body_text = dom.text_content(dom.body);
+        assert!(body_text.contains("Hello"), "head text should move to body: {body_text:?}");
+        let dom = Dom::parse("<body><p>a</p></body>trailing");
+        assert!(dom.text_content(dom.body).contains("trailing"));
+        // A script right after </head> without <body> still runs.
+        let dom = Dom::parse("<html><head><title>t</title></head><script>var x=1;</script><div id='k'>k</div>");
+        assert_eq!(dom.collect_scripts().len(), 1);
+        assert!(dom.get_element_by_id("k").is_some());
+    }
+
+    #[test]
+    fn class_and_tag_lookups_do_not_parse_selectors() {
+        let dom = Dom::parse("<body><p class='a b'>1</p><p class='a'>2</p><DIV>3</DIV></body>");
+        assert_eq!(dom.get_elements_by_class_name("a").len(), 2);
+        assert_eq!(dom.get_elements_by_class_name("a.b").len(), 0);
+        assert_eq!(dom.get_elements_by_tag_name("div").len(), 1);
+        assert_eq!(dom.get_elements_by_class_name("   ").len(), 0);
     }
 
     #[test]

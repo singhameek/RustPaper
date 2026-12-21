@@ -30,6 +30,7 @@ use crate::present::{PresentError, Presenter};
 use crate::{WebError, WebOptions};
 
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_QUIT: u32 = 0x0012;
 
 fn query_client_size(hwnd: isize, fallback: (u32, u32)) -> (u32, u32) {
     if hwnd == 0 {
@@ -94,14 +95,23 @@ fn create_presenter(hwnd: isize, fallback_size: (u32, u32)) -> Result<Presenter,
     Presenter::new(surface, &adapter, device, queue, size.0, size.1)
 }
 
-/// Pumps Win32 messages for the host thread and returns the accumulated wheel
-/// delta (in Windows wheel units, positive = away from the user).
-fn pump_messages() -> f32 {
+/// Pumps Win32 messages for the host thread.
+///
+/// Returns the accumulated wheel delta (in Windows wheel units, positive =
+/// away from the user) and `true` when a `WM_QUIT` message asked the thread to
+/// stop. This must run on the thread that owns the host window on every loop
+/// iteration, including while paused, so the window never stops responding.
+fn pump_messages() -> (f32, bool) {
     let mut msg = MSG::default();
     let mut wheel = 0f32;
+    let mut quit = false;
     // SAFETY: standard Win32 message pump on the thread that owns the window.
     unsafe {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                quit = true;
+                break;
+            }
             if msg.message == WM_MOUSEWHEEL {
                 let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16;
                 wheel += delta as f32 / 120.0 * 100.0;
@@ -111,7 +121,7 @@ fn pump_messages() -> f32 {
             DispatchMessageW(&msg);
         }
     }
-    wheel
+    (wheel.clamp(-2000.0, 2000.0), quit)
 }
 
 /// Cursor position in host-window client pixels, or `None` when the cursor is
@@ -206,12 +216,21 @@ pub(crate) fn run(
     let mut dirty = true;
     let mut last_fps_cap = control.fps_cap().clamp(1, 240);
     let mut audio_interval = Duration::from_secs_f64(1.0 / last_fps_cap.min(60) as f64);
+    // A page that starts while paused still renders and presents one frame, so
+    // the monitor never stays blank while the frozen frame waits.
+    let mut painted_once = false;
     let mut mouse: Option<(f64, f64)> = None;
     let mut buttons_down: u32 = 0;
     let mut last_click: Option<Instant> = None;
 
     while !control.is_stopped() {
-        let wheel = pump_messages();
+        // Always pump first, even while paused: the window must stay
+        // responsive and a WM_QUIT (window closing) must end the loop.
+        let (wheel, quit) = pump_messages();
+        if quit {
+            log::info!("web wallpaper host window is closing");
+            break;
+        }
 
         let fps_cap = control.fps_cap().clamp(1, 240);
         if fps_cap != last_fps_cap {
@@ -220,12 +239,20 @@ pub(crate) fn run(
             engine.host_event("generalProps", &json!({ "fps": fps_cap }).to_string());
         }
 
-        if control.is_paused() {
+        if control.is_paused() && painted_once {
             if !was_paused {
                 was_paused = true;
-                log::debug!("fe-web: web wallpaper paused");
+                log::debug!("fe-web: web wallpaper paused (frame frozen)");
             }
-            std::thread::sleep(Duration::from_millis(30));
+            // Keep pumping during the pause with short sleeps so resume and
+            // stop requests are honoured quickly.
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(10));
+                let (_, quit) = pump_messages();
+                if quit || control.is_stopped() {
+                    break;
+                }
+            }
             continue;
         }
         if was_paused {
@@ -335,8 +362,19 @@ pub(crate) fn run(
         let repaint = engine.take_repaint();
         if outcome.raf || repaint || dirty {
             let pixmap = engine.render();
-            present_pixmap(&mut presenter, hwnd, &pixmap)?;
-            dirty = false;
+            if presenter.size() != (pixmap.width(), pixmap.height()) {
+                // The surface and the engine viewport disagreed (for example a
+                // resize raced this frame). Reconfigure the swap chain to the
+                // client size and render a matching frame on the next pass.
+                let resize = query_client_size(hwnd, (pixmap.width(), pixmap.height()));
+                presenter.reconfigure(resize.0, resize.1);
+                engine.set_viewport(resize.0, resize.1);
+                dirty = true;
+            } else {
+                present_pixmap(&mut presenter, hwnd, &pixmap)?;
+                dirty = false;
+                painted_once = true;
+            }
         }
 
         // Frame pacing: run at the fps cap while animating, poll gently when idle.

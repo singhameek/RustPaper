@@ -1479,7 +1479,7 @@ fn settings_page(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut
     p.text(
         pos2(community.left() + 18.0, community.top() + 152.0),
         Align2::LEFT_TOP,
-        "Built with Rust, egui, wgpu, Media Foundation and WebView2.",
+        "Built with Rust, egui, wgpu, Media Foundation and a built-in web engine.",
         f_body(11.3),
         MUTED,
     );

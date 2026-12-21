@@ -33,7 +33,7 @@ This is a volunteer project, so responses are best-effort. We aim to acknowledge
 
 ## Out of scope
 
-- Vulnerabilities in Windows, WebView2, GPU drivers, Media Foundation codecs or third-party fonts.
+- Vulnerabilities in Windows, GPU drivers, Media Foundation codecs or third-party fonts.
 - Bugs that require the attacker to already run code as the same user.
 - Denial of service caused by intentionally huge but valid media files on your own machine.
 - The known limitation that web wallpapers and scene packages are only as safe as their parsers; please still report parser crashes or path escapes.
@@ -44,7 +44,7 @@ This is a volunteer project, so responses are best-effort. We aim to acknowledge
 - **No elevation.** The host, UI and CLI run with normal user privileges.
 - **Local library only.** Imports copy files into `%APPDATA%\RustPaper\library` (or `RUSTPAPER_HOME`) and never overwrite existing folders.
 - **Path checks.** Project paths and package entry paths are rejected if they are absolute, contain `..` or otherwise escape their root. Extraction re-validates every path before writing.
-- **Web isolation.** Web wallpapers load from a local `file://` URL; navigation outside the wallpaper folder and new-window requests are denied. Devtools and browser accelerator keys are disabled for wallpaper webviews.
+- **Web isolation.** Web wallpapers run in a built-in pure-Rust engine, not a system browser or WebView2. There is no network API, no navigation, no new windows and no WebGL. Local images and assets are only loaded from inside the wallpaper folder; paths that escape it are rejected.
 - **Application wallpapers are rejected** during validation and import.
 - **Release builds** use fat LTO, abort-on-panic and stripped symbols.
 

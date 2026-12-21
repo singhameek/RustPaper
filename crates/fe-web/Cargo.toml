@@ -12,11 +12,18 @@ fe-audio = { path = "../fe-audio" }
 log.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+image.workspace = true
+boa_engine.workspace = true
+boa_gc.workspace = true
+tiny-skia.workspace = true
+fontdue.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-wry.workspace = true
+wgpu.workspace = true
 raw-window-handle.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+bytemuck.workspace = true
+pollster.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 tempfile.workspace = true

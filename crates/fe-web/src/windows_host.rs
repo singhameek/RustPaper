@@ -1,177 +1,181 @@
-//! Windows WebView2 host built on wry 0.48.
+//! Windows host for the built-in web engine.
 //!
-//! `run_web_wallpaper` runs on the calling thread with its own Win32 message
-//! pump. The webview is created as a child of the host HWND, loads the local
-//! entry page, and receives properties and the 128-bin audio spectrum through
-//! `WebView::evaluate_script`.
+//! `run_web_wallpaper` runs on the calling thread. It loads the wallpaper with
+//! [`WebEngine`], pumps Win32 messages, forwards cursor input and the audio
+//! spectrum, and presents rendered frames with wgpu on the host window.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fe_audio::AudioBus;
 use fe_core::PlaybackControl;
-use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use serde_json::Value;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetClientRect, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
-use wry::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
-use wry::{Rect, WebViewBuilder, WebViewBuilderExtWindows};
+use serde_json::json;
+use tiny_skia::Pixmap;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetClientRect, GetCursorPos, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
 
-use crate::bridge;
+use crate::engine::WebEngine;
+use crate::present::{PresentError, Presenter};
 use crate::{WebError, WebOptions};
 
-/// Minimal `HasWindowHandle` wrapper around a raw Win32 HWND.
-struct RawHostWindow {
-    hwnd: isize,
-}
+const WM_MOUSEWHEEL: u32 = 0x020A;
 
-impl HasWindowHandle for RawHostWindow {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let hwnd = NonZeroIsize::new(self.hwnd).ok_or(HandleError::Unavailable)?;
-        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
-        // SAFETY: the host owns the HWND for the duration of the webview; wry
-        // only reads the handle during `build_as_child`.
-        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+fn query_client_size(hwnd: isize, fallback: (u32, u32)) -> (u32, u32) {
+    if hwnd == 0 {
+        return fallback;
     }
-}
-
-fn client_size(hwnd: isize) -> (u32, u32) {
     let mut rect = RECT::default();
     let ok = unsafe { GetClientRect(HWND(hwnd as *mut c_void), &mut rect).is_ok() };
     if ok {
-        let w = (rect.right - rect.left).max(1) as u32;
-        let h = (rect.bottom - rect.top).max(1) as u32;
-        return (w, h);
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if width > 0 && height > 0 {
+            return (width, height);
+        }
     }
-    (1280, 720)
+    fallback
 }
 
-fn pump_messages() {
+fn create_presenter(hwnd: isize, fallback_size: (u32, u32)) -> Result<Presenter, PresentError> {
+    let nonzero = NonZeroIsize::new(hwnd)
+        .ok_or_else(|| PresentError::Surface("invalid host window handle".to_string()))?;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..Default::default()
+    });
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+            raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(nonzero)),
+        })
+    }
+    .map_err(|err| PresentError::Surface(err.to_string()))?;
+
+    let size = query_client_size(hwnd, fallback_size);
+    let options = |power: wgpu::PowerPreference, fallback: bool| wgpu::RequestAdapterOptions {
+        power_preference: power,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: fallback,
+    };
+    let adapter = pollster::block_on(
+        instance.request_adapter(&options(wgpu::PowerPreference::HighPerformance, false)),
+    )
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&options(wgpu::PowerPreference::LowPower, false)))
+    })
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&options(wgpu::PowerPreference::LowPower, true)))
+    })
+    .ok_or_else(|| {
+        PresentError::Gpu("no DX12 adapter can present to the desktop host window".to_string())
+    })?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("rustpaper-web-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        },
+        None,
+    ))
+    .map_err(|err| PresentError::Gpu(format!("GPU device request failed: {err}")))?;
+
+    Presenter::new(surface, &adapter, device, queue, size.0, size.1)
+}
+
+/// Pumps Win32 messages for the host thread and returns the accumulated wheel
+/// delta (in Windows wheel units, positive = away from the user).
+fn pump_messages() -> f32 {
     let mut msg = MSG::default();
-    // SAFETY: standard Win32 message pump for the WebView2 controller on this thread.
+    let mut wheel = 0f32;
+    // SAFETY: standard Win32 message pump on the thread that owns the window.
     unsafe {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_MOUSEWHEEL {
+                let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16;
+                wheel += delta as f32 / 120.0 * 100.0;
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    wheel
 }
 
-fn percent_encode_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{byte:02X}");
-        }
+/// Cursor position in host-window client pixels, or `None` when the cursor is
+/// outside the client area.
+fn cursor_in_client(hwnd: isize, client: (u32, u32)) -> Option<(f64, f64)> {
+    let mut pt = POINT::default();
+    // SAFETY: valid out-pointer; the HWND is owned by the host thread.
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        let _ = ScreenToClient(HWND(hwnd as *mut c_void), &mut pt);
     }
-    out
+    if pt.x < 0 || pt.y < 0 || pt.x as u32 >= client.0 || pt.y as u32 >= client.1 {
+        return None;
+    }
+    Some((pt.x as f64, pt.y as f64))
 }
 
-/// Converts a canonical absolute Windows directory path to a `file:///` URL
-/// ending in `/`.
-fn directory_url(dir: &Path) -> Result<String, WebError> {
-    let path = dir.to_str().ok_or_else(|| {
-        WebError::InvalidEntry(format!("folder path is not valid UTF-8: {}", dir.display()))
-    })?;
-    let normalized = path.replace('\\', "/");
-    let trimmed = normalized.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return Err(WebError::InvalidEntry("empty folder path".into()));
-    }
-    let mut url = String::from("file:///");
-    for (index, segment) in trimmed.split('/').enumerate() {
-        if segment.is_empty() {
-            continue;
-        }
-        if index > 0 {
-            url.push('/');
-        }
-        // Keep the drive colon readable ("C:"), encode everything else safely.
-        if index == 0 && segment.len() == 2 && segment.ends_with(':') {
-            url.push_str(segment);
-        } else {
-            url.push_str(&percent_encode_segment(segment));
-        }
-    }
-    url.push('/');
-    Ok(url)
+fn pressed(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    // SAFETY: GetAsyncKeyState has no preconditions.
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Returns the canonical folder, canonical entry file and its `file:///` URL.
-fn resolve_local_entry(folder: &Path, entry_file: &Path) -> Result<(PathBuf, PathBuf, String), WebError> {
-    let folder_canon = folder.canonicalize().map_err(|e| {
-        WebError::InvalidEntry(format!("wallpaper folder '{}' is not accessible: {e}", folder.display()))
-    })?;
-    if !folder_canon.is_dir() {
-        return Err(WebError::InvalidEntry(format!(
-            "'{}' is not a folder",
-            folder.display()
-        )));
+/// Uploads a rendered pixmap and presents it, recovering from a lost surface.
+fn present_pixmap(presenter: &mut Presenter, hwnd: isize, pixmap: &Pixmap) -> Result<(), WebError> {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    if presenter.size() != (w, h) {
+        presenter.reconfigure(w, h);
     }
-    let joined = if entry_file.is_absolute() {
-        entry_file.to_path_buf()
-    } else {
-        folder.join(entry_file)
-    };
-    let entry_canon = joined.canonicalize().map_err(|e| {
-        WebError::InvalidEntry(format!("entry page '{}' is not accessible: {e}", joined.display()))
-    })?;
-    if !entry_canon.is_file() {
-        return Err(WebError::InvalidEntry(format!(
-            "entry page '{}' is not a file",
-            entry_canon.display()
-        )));
-    }
-    let relative = entry_canon.strip_prefix(&folder_canon).map_err(|_| {
-        WebError::InvalidEntry(format!(
-            "entry page '{}' is outside wallpaper folder '{}'",
-            entry_canon.display(),
-            folder_canon.display()
-        ))
-    })?;
-    let mut url = directory_url(&folder_canon)?;
-    let mut first = true;
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => {
-                let part = part.to_str().ok_or_else(|| {
-                    WebError::InvalidEntry("entry page path is not valid UTF-8".into())
-                })?;
-                if !first {
-                    url.push('/');
+    presenter
+        .set_texture(w, h, pixmap.data())
+        .map_err(WebError::from)?;
+    for _ in 0..4 {
+        match presenter.render([0.0, 0.0, 0.0, 1.0]) {
+            Ok(()) => return Ok(()),
+            Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
+                let size = query_client_size(hwnd, presenter.size());
+                presenter.reconfigure(size.0, size.1);
+                if size != (w, h) {
+                    return Ok(());
                 }
-                url.push_str(&percent_encode_segment(part));
-                first = false;
             }
-            _ => {
-                return Err(WebError::InvalidEntry(
-                    "entry page path must stay inside the wallpaper folder".into(),
-                ))
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                return Err(WebError::Render(
+                    "presentation surface ran out of memory".to_string(),
+                ));
             }
         }
     }
-    Ok((folder_canon, entry_canon, url))
+    Ok(())
 }
 
-/// True when `url` points at a file inside `folder_url` (which ends in `/`).
-fn url_is_inside_folder(url: &str, folder_url: &str) -> bool {
-    if url.len() >= folder_url.len() && url[..folder_url.len()].eq_ignore_ascii_case(folder_url) {
-        return true;
-    }
-    // Some WebView2 versions use uppercase percent-escapes or a different
-    // drive-letter case. Compare ASCII case-insensitively on the decoded path.
-    let lower_url = url.to_ascii_lowercase();
-    let lower_base = folder_url.to_ascii_lowercase();
-    lower_url.starts_with(&lower_base)
+fn mouse_payload(x: f64, y: f64, button: u32, buttons: u32, detail: u32) -> String {
+    json!({
+        "x": x, "y": y,
+        "clientX": x, "clientY": y,
+        "pageX": x, "pageY": y,
+        "button": button,
+        "buttons": buttons,
+        "detail": detail,
+        "pointerId": 1,
+        "pointerType": "mouse",
+    })
+    .to_string()
 }
 
 pub(crate) fn run(
@@ -185,180 +189,168 @@ pub(crate) fn run(
     if hwnd == 0 {
         return Err(WebError::InvalidEntry("host window handle is null".into()));
     }
-    let (folder_canon, _entry_canon, entry_url) = resolve_local_entry(folder, entry_file)?;
-    let folder_url = directory_url(&folder_canon)?;
-
-    let (width, height) = client_size(hwnd);
-    let window = RawHostWindow { hwnd };
-
-    let nav_folder = folder_url.clone();
-    let mut builder = WebViewBuilder::new()
-        .with_url(entry_url.clone())
-        .with_initialization_script(bridge::bridge_script())
-        .with_devtools(false)
-        .with_background_color((12, 13, 16, 255))
-        .with_browser_accelerator_keys(false)
-        .with_bounds(Rect {
-            position: Position::Physical(PhysicalPosition::new(0, 0)),
-            size: Size::Physical(PhysicalSize::new(width, height)),
-        })
-        .with_navigation_handler(move |url| {
-            let allowed = url_is_inside_folder(&url, &nav_folder) || url == "about:blank";
-            if !allowed {
-                log::warn!("web wallpaper blocked navigation to {url}");
-            }
-            allowed
-        })
-        .with_new_window_req_handler(|url| {
-            log::warn!("web wallpaper blocked new window: {url}");
-            false
-        });
-
-    // User properties and general properties are static metadata, so build the
-    // scripts once. Empty user properties are skipped.
-    let user_script = if options.user_properties.is_empty() {
-        None
-    } else {
-        Some(bridge::build_user_property_script(&options.user_properties))
-    };
-    let general_script = bridge::build_general_property_script(
-        control.fps_cap(),
-        folder_canon
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("RustPaper"),
+    let initial = query_client_size(hwnd, (1280, 720));
+    let mut engine = WebEngine::new(folder, entry_file, &options, initial)?;
+    let mut presenter = create_presenter(hwnd, initial).map_err(WebError::from)?;
+    log::info!(
+        "web wallpaper started (built-in engine): {} ({}x{})",
+        engine.title(),
+        initial.0,
+        initial.1
     );
-
-    // `WebView` owns a COM object with thread affinity; it must stay on this thread.
-    let webview = builder.build_as_child(&window).map_err(|e| {
-        WebError::WebView(format!(
-            "could not create the WebView2 view (is the WebView2 runtime installed?): {e}"
-        ))
-    })?;
-
-    log::info!("web wallpaper started: {entry_url}");
 
     let start = Instant::now();
     let mut next_audio = Instant::now();
-    let mut next_props = Instant::now();
-    let mut props_pushes = 0u32;
-    let audio_interval = Duration::from_secs_f64(1.0 / control.fps_cap().clamp(1, 60) as f64);
-    let mut hidden_for_pause = false;
     let mut previous_audio = [f32::NAN; fe_audio::SPECTRUM_BINS];
+    let mut was_paused = false;
+    let mut dirty = true;
+    let mut last_fps_cap = control.fps_cap().clamp(1, 240);
+    let mut audio_interval = Duration::from_secs_f64(1.0 / last_fps_cap.min(60) as f64);
+    let mut mouse: Option<(f64, f64)> = None;
+    let mut buttons_down: u32 = 0;
+    let mut last_click: Option<Instant> = None;
 
     while !control.is_stopped() {
-        pump_messages();
+        let wheel = pump_messages();
+
+        let fps_cap = control.fps_cap().clamp(1, 240);
+        if fps_cap != last_fps_cap {
+            last_fps_cap = fps_cap;
+            audio_interval = Duration::from_secs_f64(1.0 / fps_cap.min(60) as f64);
+            engine.host_event("generalProps", &json!({ "fps": fps_cap }).to_string());
+        }
 
         if control.is_paused() {
-            // Hiding the controller stops WebView2 from presenting frames while
-            // an app is fullscreen or the user paused wallpapers.
-            if !hidden_for_pause {
-                let _ = webview.set_visible(false);
-                hidden_for_pause = true;
+            if !was_paused {
+                was_paused = true;
+                log::debug!("fe-web: web wallpaper paused");
             }
             std::thread::sleep(Duration::from_millis(30));
             continue;
         }
-        if hidden_for_pause {
-            let _ = webview.set_visible(true);
-            hidden_for_pause = false;
+        if was_paused {
+            was_paused = false;
             next_audio = Instant::now();
+            dirty = true;
         }
 
+        let frame_started = Instant::now();
+
+        // Keep the engine viewport and presenter in sync with the host window.
+        let window_size = query_client_size(hwnd, presenter.size());
+        if window_size != engine.viewport() {
+            engine.set_viewport(window_size.0, window_size.1);
+            dirty = true;
+        }
+
+        // Audio spectrum.
         let now = Instant::now();
-
-        // Push metadata a few times over the first seconds. The shim queues
-        // values until the page installs its property listener and flushes on
-        // DOMContentLoaded/load, so this covers late listeners too.
-        if props_pushes < 6 && now >= next_props {
-            if let Some(script) = &user_script {
-                let _ = webview.evaluate_script(script);
-            }
-            let _ = webview.evaluate_script(&general_script);
-            props_pushes += 1;
-            next_props = start + Duration::from_millis(250 + 650 * props_pushes as u64);
-        }
-
         if options.audio_enabled && now >= next_audio {
             if let Some(bus) = &audio {
                 let spectrum = bus.snapshot();
                 if spectrum != previous_audio {
-                    let script = bridge::build_audio_script(&spectrum);
-                    if let Err(err) = webview.evaluate_script(&script) {
-                        log::debug!("web audio push failed: {err}");
-                    }
+                    engine.push_audio(&spectrum);
                     previous_audio = spectrum;
                 }
             }
             next_audio = now + audio_interval;
         }
 
-        std::thread::sleep(Duration::from_millis(4));
+        // Cursor movement.
+        let pos = cursor_in_client(hwnd, window_size);
+        match (pos, mouse) {
+            (Some((x, y)), prev) => {
+                if prev != Some((x, y)) {
+                    let payload = mouse_payload(x, y, 0, buttons_down, 0);
+                    engine.host_event("pointermove", &payload);
+                    engine.host_event("mousemove", &payload);
+                    mouse = Some((x, y));
+                }
+            }
+            (None, Some(_)) => {
+                mouse = None;
+                engine.host_event("mouseleave", "{}");
+            }
+            _ => {}
+        }
+
+        // Mouse buttons.
+        let mut mask = 0u32;
+        if pressed(VK_LBUTTON) {
+            mask |= 1;
+        }
+        if pressed(VK_RBUTTON) {
+            mask |= 2;
+        }
+        if pressed(VK_MBUTTON) {
+            mask |= 4;
+        }
+        if mask != buttons_down {
+            let changed = mask ^ buttons_down;
+            let (x, y) = mouse.unwrap_or((-1.0, -1.0));
+            let mut idx = 0u32;
+            for bit in [1u32, 2, 4] {
+                if changed & bit != 0 {
+                    let down = mask & bit != 0;
+                    let name = if down { "mousedown" } else { "mouseup" };
+                    engine.host_event(name, &mouse_payload(x, y, idx, mask, 1));
+                    if down {
+                        if bit == 2 {
+                            engine.host_event("contextmenu", &mouse_payload(x, y, 2, mask, 1));
+                        }
+                    } else if bit == 1 {
+                        engine.host_event("click", &mouse_payload(x, y, 0, mask, 1));
+                        let now2 = Instant::now();
+                        if let Some(t) = last_click {
+                            if now2.duration_since(t) < Duration::from_millis(450) {
+                                engine.host_event("dblclick", &mouse_payload(x, y, 0, mask, 2));
+                                last_click = None;
+                            } else {
+                                last_click = Some(now2);
+                            }
+                        } else {
+                            last_click = Some(now2);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            buttons_down = mask;
+        }
+
+        // Wheel events.
+        if wheel != 0.0 {
+            let (x, y) = mouse.unwrap_or((-1.0, -1.0));
+            let payload = json!({
+                "x": x, "y": y, "clientX": x, "clientY": y,
+                "deltaX": 0.0, "deltaY": -wheel, "deltaZ": 0.0,
+            })
+            .to_string();
+            engine.host_event("wheel", &payload);
+        }
+
+        // Run timers and animation frames, then repaint when needed.
+        let t_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let outcome = engine.frame(t_ms);
+        let repaint = engine.take_repaint();
+        if outcome.raf || repaint || dirty {
+            let pixmap = engine.render();
+            present_pixmap(&mut presenter, hwnd, &pixmap)?;
+            dirty = false;
+        }
+
+        // Frame pacing: run at the fps cap while animating, poll gently when idle.
+        let elapsed = frame_started.elapsed();
+        let budget = if outcome.raf {
+            Duration::from_secs_f64(1.0 / fps_cap as f64)
+        } else {
+            Duration::from_millis(8)
+        };
+        if elapsed < budget {
+            std::thread::sleep(budget - elapsed);
+        }
     }
 
     log::info!("web wallpaper stopping");
-    // Give pending WebView2 messages a brief chance to drain before teardown.
-    for _ in 0..4 {
-        pump_messages();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    drop(webview);
-    pump_messages();
     Ok(())
-}
-
-/// Exposed for unit tests on every platform.
-#[allow(dead_code)]
-pub(crate) fn encode_test_url(folder: &Path) -> Result<String, WebError> {
-    directory_url(folder)
-}
-
-#[allow(dead_code)]
-pub(crate) fn parse_user_props_for_test(
-    props: &BTreeMap<String, Value>,
-) -> String {
-    bridge::build_user_property_script(props)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn url_encoding_handles_spaces_and_unicode() {
-        let url = directory_url(Path::new("C:\\Users\\Me\\My Wallpapers\\Aurora #1")).unwrap();
-        assert_eq!(url, "file:///C:/Users/Me/My%20Wallpapers/Aurora%20%231/");
-        assert!(url_is_inside_folder(
-            "file:///C:/Users/Me/My%20Wallpapers/Aurora%20%231/index.html",
-            &url
-        ));
-        assert!(!url_is_inside_folder(
-            "file:///C:/Users/Me/My%20Wallpapers/Aurora%20%231/../secret.html",
-            &url
-        ));
-        assert!(!url_is_inside_folder("https://example.com/", &url));
-    }
-
-    #[test]
-    fn resolves_entry_inside_folder_and_rejects_escape() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("wall");
-        std::fs::create_dir_all(folder.join("sub")).unwrap();
-        std::fs::write(folder.join("sub/page.html"), "<html></html>").unwrap();
-        let outside = dir.path().join("outside.html");
-        std::fs::write(&outside, "<html></html>").unwrap();
-
-        let (_f, _e, url) = resolve_local_entry(&folder, Path::new("sub/page.html")).unwrap();
-        assert!(url.ends_with("/wall/sub/page.html"), "{url}");
-
-        let (_f, _e, url_abs) = resolve_local_entry(&folder, &folder.join("sub/page.html")).unwrap();
-        assert_eq!(url, url_abs);
-
-        let err = resolve_local_entry(&folder, &outside).unwrap_err();
-        assert!(matches!(err, WebError::InvalidEntry(_)));
-        assert!(matches!(
-            resolve_local_entry(&folder, Path::new("missing.html")),
-            Err(WebError::InvalidEntry(_))
-        ));
-    }
 }

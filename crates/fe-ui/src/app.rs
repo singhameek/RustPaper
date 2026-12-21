@@ -1,17 +1,60 @@
 #![allow(float_literal_f32_fallback)]
 
-//! RustPaper desktop app.
+//! Native RustPaper window entry point, shared by the single `rustpaper`
+//! executable.
 //!
-//! `rustpaper-ui` opens the library window. `rustpaper-ui --daemon` runs only
-//! the wallpaper host on Windows. `rustpaper-ui --snapshot <dir>` renders the
-//! UI to PNG files without a display server.
+//! With no options it opens the library window (live data on Windows, demo
+//! data elsewhere). `--snapshot <DIR>` renders the three headless PNGs
+//! without opening a window.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
-use fe_ui::state::{Action, Page, UiState};
-use fe_ui::theme;
+
+use crate::state::{Action, Page, UiState};
+use crate::theme;
+
+/// Options for launching the desktop window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiOptions {
+    /// Use the real config/library even outside Windows.
+    pub live: bool,
+    /// Do not start the in-process wallpaper host on Windows.
+    pub no_host: bool,
+    /// Render `library.png`, `monitors.png` and `settings.png` into this
+    /// directory instead of opening a window.
+    pub snapshot: Option<PathBuf>,
+}
+
+/// Prints help for the window mode (used by `rustpaper ui --help`).
+pub fn print_help(program: &str) {
+    println!("RustPaper {} - desktop window", crate::VERSION);
+    println!("Usage:");
+    println!("  {program}                    Open the wallpaper library window");
+    println!("  {program} --snapshot <DIR>   Render screenshots (headless)");
+    println!("  {program} --live             Use the real config/library outside Windows");
+    println!("  {program} --no-host          Do not start the in-process host daemon");
+    println!("  {program} --help             Show this help");
+    println!("  {program} --version          Show the version");
+    println!();
+    println!("Run `rustpaper --help` for import, list, set, export and package commands.");
+}
+
+/// Prints the version line for `rustpaper ui --version`.
+pub fn print_version() {
+    println!("rustpaper {} (desktop window)", crate::VERSION);
+}
+
+/// Runs the app in window or snapshot mode. Blocks until the window closes.
+pub fn run(options: UiOptions) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(dir) = options.snapshot.as_deref() {
+        crate::snapshot::run(dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        println!("snapshots written to {}", dir.display());
+        return Ok(());
+    }
+    launch_window(options)
+}
 
 struct RustPaperApp {
     state: UiState,
@@ -61,25 +104,13 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState) {
 impl eframe::App for RustPaperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         handle_shortcuts(ctx, &mut self.state);
-        fe_ui::pages::render(ctx, &mut self.state);
+        crate::pages::render(ctx, &mut self.state);
     }
 }
 
 fn icon_data() -> egui::IconData {
-    let (rgba, width, height) = fe_ui::icon_rgba();
+    let (rgba, width, height) = crate::icon_rgba();
     egui::IconData { rgba, width, height }
-}
-
-fn print_help() {
-    println!("RustPaper {}", fe_ui::VERSION);
-    println!("Usage:");
-    println!("  rustpaper-ui                 Open the wallpaper library window");
-    println!("  rustpaper-ui --daemon        Run only the wallpaper host (Windows 10/11)");
-    println!("  rustpaper-ui --snapshot DIR  Render library.png, monitors.png, settings.png (headless)");
-    println!("  rustpaper-ui --live          Use the real config/library even outside Windows");
-    println!("  rustpaper-ui --no-host       Do not start the in-process host daemon on Windows");
-    println!("  rustpaper-ui --help          Show this help");
-    println!("  rustpaper-ui --version       Show the version");
 }
 
 #[cfg(windows)]
@@ -102,70 +133,10 @@ fn start_in_process_host(state: &mut UiState) {
     state.host_running = true;
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    let mut daemon = false;
-    let mut live_flag = false;
-    let mut no_host = false;
-    let mut snapshot: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                print_help();
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("rustpaper-ui {}", fe_ui::VERSION);
-                return Ok(());
-            }
-            "--daemon" => daemon = true,
-            "--live" => live_flag = true,
-            "--no-host" => no_host = true,
-            "--snapshot" => {
-                i += 1;
-                match args.get(i) {
-                    Some(dir) => snapshot = Some(PathBuf::from(dir)),
-                    None => {
-                        eprintln!("--snapshot needs an output directory");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                print_help();
-                std::process::exit(2);
-            }
-        }
-        i += 1;
-    }
-
-    if let Some(dir) = snapshot {
-        fe_ui::snapshot::run(&dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-        println!("snapshots written to {}", dir.display());
-        return Ok(());
-    }
-
-    if daemon {
-        #[cfg(windows)]
-        {
-            let path = fe_core::config_path();
-            println!("RustPaper host daemon starting. Config: {}", path.display());
-            fe_host::run_daemon(&path)?;
-            return Ok(());
-        }
-        #[cfg(not(windows))]
-        {
-            eprintln!("The live wallpaper host runs only on Windows 10/11. Use --snapshot or the demo UI on this system.");
-            std::process::exit(1);
-        }
-    }
-
-    let live = live_flag || cfg!(windows);
-    let options = eframe::NativeOptions {
+fn launch_window(options: UiOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let live = options.live || cfg!(windows);
+    let no_host = options.no_host;
+    let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustPaper")
             .with_inner_size([1360.0, 880.0])
@@ -176,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     eframe::run_native(
         "RustPaper",
-        options,
+        native_options,
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());

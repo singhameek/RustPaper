@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 fe-core = { path = "../fe-core" }
 fe-pkg = { path = "../fe-pkg" }
+fe-ui = { path = "../fe-ui" }
 clap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

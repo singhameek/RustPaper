@@ -1,11 +1,17 @@
-//! Web wallpapers for RustPaper: local HTML/CSS/JS/WebGL pages shown with
-//! WebView2 through wry, plus a compatibility shim for Wallpaper Engine's web
-//! API.
+//! Web wallpapers for RustPaper: local HTML/CSS/JS pages shown by the
+//! built-in pure-Rust engine, plus a compatibility shim for Wallpaper
+//! Engine's web API.
 //!
-//! On Windows, [`run_web_wallpaper`] attaches a WebView2 child view to the
-//! desktop host window and blocks until `PlaybackControl::is_stopped()`.
-//! Other platforms get the pure bridge builders and an
-//! [`WebError::UnsupportedPlatform`] result.
+//! The engine parses HTML, computes CSS styles, lays out and paints the page
+//! with tiny-skia, runs page scripts with Boa, and implements a Canvas 2D
+//! context. On Windows, [`run_web_wallpaper`] attaches the rendered frames to
+//! the desktop host window with wgpu and blocks until
+//! `PlaybackControl::is_stopped()`. Other platforms get the pure bridge
+//! builders and an [`WebError::UnsupportedPlatform`] result.
+//!
+//! Network access, WebGL, audio/video elements and web fonts are not
+//! supported. Canvas 2D, DOM manipulation, CSS layout (block, inline, basic
+//! flexbox, absolute/fixed positioning) and local images are supported.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,21 +20,31 @@ use fe_audio::AudioBus;
 use fe_core::PlaybackControl;
 
 mod bridge;
+mod canvas;
+mod css;
+mod engine;
+mod fonts;
+mod html;
+mod prelude;
+mod render;
+
+#[cfg(windows)]
+mod present;
+#[cfg(windows)]
+mod windows_host;
 
 pub use bridge::{
     bridge_script, build_audio_script, build_general_property_script, build_user_property_script,
     general_properties_script,
 };
-
-#[cfg(windows)]
-mod windows_host;
+pub use engine::{FrameOutcome, WebEngine};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
     #[error("web wallpapers are only available on Windows")]
     UnsupportedPlatform,
-    #[error("webview error: {0}")]
-    WebView(String),
+    #[error("web engine error: {0}")]
+    Render(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid entry page: {0}")]
@@ -55,13 +71,13 @@ impl Default for WebOptions {
     }
 }
 
-/// Runs a local HTML wallpaper in a WebView2 child window on `hwnd`.
+/// Runs a local HTML wallpaper in the host window `hwnd`.
 ///
-/// Blocks the calling thread with a Win32 message pump until
-/// `control.is_stopped()` or a fatal error. User properties are pushed to
-/// `wallpaperPropertyListener.applyUserProperties`, general properties to
-/// `applyGeneralProperties`, and the loopback audio spectrum (128 bins, 0..1)
-/// to callbacks registered with `wallpaperRegisterAudioListener`.
+/// Blocks the calling thread until `control.is_stopped()` or a fatal error.
+/// User properties are pushed to `wallpaperPropertyListener.applyUserProperties`,
+/// general properties to `applyGeneralProperties`, and the loopback audio
+/// spectrum (128 bins, 0..1) to callbacks registered with
+/// `wallpaperRegisterAudioListener`.
 ///
 /// On non-Windows platforms this returns [`WebError::UnsupportedPlatform`].
 pub fn run_web_wallpaper(

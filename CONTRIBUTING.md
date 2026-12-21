@@ -23,13 +23,13 @@ cargo test -p fe-audio -p fe-video -p fe-scene -p fe-web -p fe-host -p fe-ui -p 
 Useful commands:
 
 ```bash
-# Run the UI on Linux with built-in demo data
-cargo run -p fe-ui --bin rustpaper-ui
+# Run the UI on Linux with built-in demo data (single `rustpaper` executable)
+cargo run -p fe-cli
 
 # Regenerate the screenshots with the headless renderer
-cargo run -p fe-ui --bin rustpaper-snapshot -- docs/screenshots
+cargo run -p fe-cli -- --snapshot docs/screenshots
 
-# Build the CLI in release mode
+# Build the executable in release mode
 cargo build --release -p fe-cli
 
 # Cross-check Windows code from Linux
@@ -45,11 +45,11 @@ cargo check --target x86_64-pc-windows-msvc -p fe-audio -p fe-video -p fe-web -p
 | `.pkg` reader/writer | `crates/fe-pkg` | Pure Rust, strict path safety. |
 | Audio capture and spectrum | `crates/fe-audio` | WASAPI on Windows; DSP is tested everywhere. |
 | Video and image engines | `crates/fe-video` | Media Foundation + wgpu, `#[cfg(windows)]` gated. |
-| Web engine | `crates/fe-web` | wry/WebView2 host on Windows, bridge scripts are pure. |
+| Web engine | `crates/fe-web` | Built-in pure-Rust engine (Boa JS, tiny-skia canvas, fontdue text); HTML/CSS/layout/canvas/bridge tests are pure, the Win32 + wgpu presenter is `#[cfg(windows)]`. |
 | Scene engine | `crates/fe-scene` | Model + CPU renderer everywhere, wgpu runner for Windows. |
 | Desktop host | `crates/fe-host` | WorkerW/Progman/layered windows, daemon loop, probes. |
-| Window UI | `crates/fe-ui` | Custom-painted egui app, demo art, snapshot rasterizer. |
-| CLI | `crates/fe-cli` | clap-based `rustpaper` binary; must not link engines or UI. |
+| Window UI | `crates/fe-ui` | Custom-painted egui app library, demo art, snapshot rasterizer. |
+| Executable | `crates/fe-cli` | clap-based `rustpaper` binary: window, CLI commands and host daemon in one executable. |
 
 Design notes and per-crate contracts live in `docs/CONTRACTS.md` and `docs/contracts/`.
 
@@ -60,7 +60,7 @@ Design notes and per-crate contracts live in `docs/CONTRACTS.md` and `docs/contr
 - Never panic on untrusted input: wallpaper folders, `project.json`, `scene.json` and `.pkg` files are data. Return errors or warnings instead.
 - Validate all paths before joining or writing. Use the existing helpers (`is_safe_relative_path`, `canonical_entry_path`, `safe_join` pattern).
 - New behaviour needs a focused unit test. Pure logic belongs in testable functions, not inside Win32 callbacks.
-- UI changes should keep the "obsidian and ember" visual language in `crates/fe-ui/src/theme.rs` and must keep the 1440×900 screenshots tidy (`cargo run -p fe-ui --bin rustpaper-snapshot -- docs/screenshots`).
+- UI changes should keep the "obsidian and ember" visual language in `crates/fe-ui/src/theme.rs` and must keep the 1440×900 screenshots tidy (`cargo run -p fe-cli -- --snapshot docs/screenshots`).
 
 ## Windows changes
 

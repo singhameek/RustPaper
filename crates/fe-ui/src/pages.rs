@@ -496,7 +496,7 @@ fn sidebar(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut UiSta
     p.line_segment([pos2(fx, by - 78.0), pos2(w - 22.0, by - 78.0)], Stroke::new(1.0, rgba(255, 255, 255, 8)));
     p.text(pos2(fx, by - 66.0), Align2::LEFT_TOP, "LOCAL ONLY", f_mono(9.0), MUTED);
     p.text(pos2(fx, by - 48.0), Align2::LEFT_TOP, "No account. No telemetry.", f_body(11.5), TEXT_2);
-    p.text(pos2(fx, by - 26.0), Align2::LEFT_TOP, "v0.1.0 · MIT License", f_mono(9.0), MUTED);
+    p.text(pos2(fx, by - 26.0), Align2::LEFT_TOP, "v1.0.0 · MIT License", f_mono(9.0), MUTED);
 }
 
 // ---------------------------------------------------------------------------

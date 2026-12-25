@@ -14,6 +14,7 @@ fe-web = { path = "../fe-web" }
 fe-scene = { path = "../fe-scene" }
 fe-audio = { path = "../fe-audio" }
 log.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

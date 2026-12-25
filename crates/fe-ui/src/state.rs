@@ -618,7 +618,7 @@ impl UiState {
                 }
             })
             .collect();
-        items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        items.sort_by_key(|a| a.title.to_lowercase());
         self.wallpapers = items;
 
         // Drop textures for wallpapers that vanished or whose preview failed.

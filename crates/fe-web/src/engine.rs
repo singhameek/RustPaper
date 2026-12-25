@@ -32,6 +32,9 @@ const MAX_IMAGES: usize = 256;
 const MAX_CANVAS_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CANVASES: usize = 256;
 
+/// One laid-out hit-test rectangle: the node and its `(x, y, width, height)`.
+type LayoutRect = (NodeId, (f32, f32, f32, f32));
+
 #[derive(Trace, Finalize)]
 struct HostCapture {
     #[unsafe_ignore_trace]
@@ -61,7 +64,7 @@ struct HostState {
     resolved_images: HashMap<String, u32>,
     failed_images: HashSet<String>,
     next_image: u32,
-    rects_cache: Option<Vec<(NodeId, (f32, f32, f32, f32))>>,
+    rects_cache: Option<Vec<LayoutRect>>,
     repaint: bool,
     canvas_bytes: usize,
     image_bytes: usize,
@@ -327,7 +330,7 @@ impl HostState {
             return None;
         }
         if self.images.len() >= MAX_IMAGES {
-            log::warn!("fe-web: image count budget reached; skipping {}", &key.chars().take(80).collect::<String>());
+            log::warn!("fe-web: image count budget reached; skipping {}", key.chars().take(80).collect::<String>());
             self.failed_images.insert(key);
             return None;
         }
@@ -779,7 +782,7 @@ impl HostState {
                 };
                 let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
                 let value = req.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                if id >= self.dom.nodes.len() || self.dom.nodes[id].is_element() == false {
+                if id >= self.dom.nodes.len() || !self.dom.nodes[id].is_element() {
                     return Value::Null;
                 }
                 self.dom.set_attr(id, &name, value);
@@ -848,8 +851,8 @@ impl HostState {
                 let Some(cid) = node_u32(&req, "id") else {
                     return Value::Null;
                 };
-                let w = arg_f32(&req, "w").max(0.0).min(65535.0) as u32;
-                let h = arg_f32(&req, "h").max(0.0).min(65535.0) as u32;
+                let w = arg_f32(&req, "w").clamp(0.0, 65535.0) as u32;
+                let h = arg_f32(&req, "h").clamp(0.0, 65535.0) as u32;
                 self.resize_canvas(cid, w, h);
                 Value::Null
             }

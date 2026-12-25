@@ -11,7 +11,7 @@ pub use config::{
     config_dir, config_path, library_dir, Config, PauseRules, CONFIG_VERSION, DEFAULT_FPS_CAP,
     MAX_FPS_CAP, MIN_FPS_CAP,
 };
-pub use control::PlaybackControl;
+pub use control::{PlaybackControl, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE};
 pub use error::CoreError;
 pub use library::{import_wallpaper, slugify, Library, LibraryEntry};
 pub use project::{

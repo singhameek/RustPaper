@@ -257,8 +257,8 @@ fn render_layer(text: &str, spec: &TextSpec, color: Color, alpha: f32) -> Option
     let width = measure(text, spec).ceil() + spec.size.ceil() + 4.0;
     let (ascent, descent, _) = line_metrics(spec);
     let height = (ascent + descent).ceil() + 4.0;
-    let w = width.max(1.0).min(MAX_LAYER_W as f32) as u32;
-    let h = height.max(1.0).min(MAX_LAYER_H as f32) as u32;
+    let w = width.clamp(1.0, MAX_LAYER_W as f32) as u32;
+    let h = height.clamp(1.0, MAX_LAYER_H as f32) as u32;
     let mut layer = Pixmap::new(w, h)?;
     let baseline = ascent + 2.0;
     let sr = color.r * 255.0;

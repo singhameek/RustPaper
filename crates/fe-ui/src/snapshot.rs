@@ -388,7 +388,7 @@ mod tests {
             ..Default::default()
         };
         let mut full = ctx.run(raw, |ctx| pages::render(ctx, state));
-        apply_textures(textures, &mut full.textures_delta);
+        apply_textures(textures, &full.textures_delta);
     }
 
     #[test]

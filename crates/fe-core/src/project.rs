@@ -99,7 +99,7 @@ pub struct GeneralSettings {
 }
 
 /// Parsed `project.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Project {
     #[serde(default)]
     pub title: Option<String>,
@@ -123,24 +123,6 @@ pub struct Project {
     pub version: Option<u32>,
     #[serde(default, rename = "contentrating", alias = "content_rating")]
     pub content_rating: Option<String>,
-}
-
-impl Default for Project {
-    fn default() -> Self {
-        Self {
-            title: None,
-            description: None,
-            wallpaper_type: WallpaperType::default(),
-            file: None,
-            preview: None,
-            thumbnail: None,
-            author: None,
-            tags: Vec::new(),
-            general: GeneralSettings::default(),
-            version: None,
-            content_rating: None,
-        }
-    }
 }
 
 impl Project {
@@ -241,7 +223,7 @@ impl ValidationReport {
 /// Windows and may resolve to a device instead.
 fn is_reserved_windows_name(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or(part);
-    let upper = stem.trim_end_matches(|c| c == ' ' || c == '.').to_ascii_uppercase();
+    let upper = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
     if matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"

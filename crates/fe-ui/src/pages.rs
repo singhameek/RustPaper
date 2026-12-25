@@ -375,7 +375,7 @@ fn sidebar(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut UiSta
             Align2::LEFT_CENTER,
             label,
             f_semibold(14.0),
-            if active { TEXT } else if hovered { TEXT } else { TEXT_2 },
+            if active || hovered { TEXT } else { TEXT_2 },
         );
         if page == Page::Library {
             p.text(
@@ -1976,7 +1976,7 @@ fn fit_lines(
     let mut hi = chars.len();
     let mut best: Option<Arc<egui::Galley>> = None;
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let mut candidate: String = chars[..mid].iter().collect();
         let trimmed = candidate.trim_end().len();
         candidate.truncate(trimmed);

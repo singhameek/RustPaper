@@ -569,7 +569,7 @@ fn parse_compound(s: &str) -> Option<(Compound, usize, bool)> {
                 compound.classes.push(s[start..i].to_string());
             }
             b'[' => {
-                let Some(close) = s[i..].find(']').map(|p| i + p) else { return None };
+                let close = s[i..].find(']').map(|p| i + p)?;
                 let inner = s[i + 1..close].trim();
                 let (name, op, value) = if let Some(eq) = inner.find('=') {
                     // handle ~= |= ^= $= *=
@@ -633,7 +633,7 @@ fn parse_compound(s: &str) -> Option<(Compound, usize, bool)> {
                     "root" => Pseudo::Root,
                     "empty" => Pseudo::Empty,
                     "nth-child" | "nth-last-child" => {
-                        let Some((a, b)) = arg.as_deref().and_then(parse_nth) else { return None };
+                        let (a, b) = arg.as_deref().and_then(parse_nth)?;
                         if name == "nth-child" {
                             Pseudo::NthChild(a, b)
                         } else {
@@ -1061,16 +1061,12 @@ pub enum TransformOp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[derive(Default)]
 pub struct Transform2D {
     pub ops: Vec<TransformOp>,
     pub origin: (Option<Length>, Option<Length>),
 }
 
-impl Default for Transform2D {
-    fn default() -> Self {
-        Self { ops: Vec::new(), origin: (None, None) }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GradientKind {
@@ -1368,11 +1364,10 @@ fn media_branch_matches(branch: &str, viewport: (f32, f32)) -> bool {
                         return false;
                     }
                 }
-                "prefers-reduced-motion" => {
-                    if value == Some("reduce") {
+                "prefers-reduced-motion"
+                    if value == Some("reduce") => {
                         return false;
                     }
-                }
                 _ => {}
             }
         } else if part == "screen" || part.is_empty() || part == "only screen" || part == "only" {
@@ -1795,11 +1790,10 @@ fn parse_stop_position(token: &str) -> Option<f32> {
     let t = token.trim();
     let v = if let Some(p) = t.strip_suffix('%') {
         p.trim().parse::<f32>().ok()? / 100.0
-    } else if let Some(p) = t.strip_suffix("px") {
+    } else {
+        let p = t.strip_suffix("px")?;
         // Positions in px are treated as a fraction of a nominal 1000px span.
         p.trim().parse::<f32>().ok()? / 1000.0
-    } else {
-        return None;
     };
     if v.is_finite() {
         Some(v.clamp(0.0, 1.0))
@@ -2477,9 +2471,11 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_fon
             "border-style" => {
                 let visible = !matches!(lower.as_str(), "none" | "hidden");
                 style.border_visible = [visible; 4];
-                for i in 0..4 {
-                    if visible && style.border_width[i] <= 0.0 {
-                        style.border_width[i] = 3.0;
+                if visible {
+                    for width in style.border_width.iter_mut() {
+                        if *width <= 0.0 {
+                            *width = 3.0;
+                        }
                     }
                 }
             }
@@ -2590,7 +2586,7 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_fon
             }
             "transform" => {
                 // Keep the origin from an earlier `transform-origin` declaration.
-                let origin = style.transform.origin.clone();
+                let origin = style.transform.origin;
                 style.transform = if lower == "none" {
                     Transform2D::default()
                 } else {
@@ -2799,6 +2795,7 @@ pub fn compute_styles(dom: &Dom, rules: &[Rule], viewport: (u32, u32)) -> Vec<Op
     let vh = viewport.1.max(1) as f32;
     let root_font_size = 16.0f32;
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         dom: &Dom,
         node: NodeId,
@@ -2843,8 +2840,8 @@ pub fn compute_styles(dom: &Dom, rules: &[Rule], viewport: (u32, u32)) -> Vec<Op
             // (important, inline, specificity, rule order, declaration order).
             // This keeps author `!important` rules above normal inline
             // styles, as in CSS, instead of appending inline styles last.
-            let mut matched: Vec<((bool, bool, (u32, u32, u32), usize, usize), &Declaration)> =
-                Vec::new();
+            type MatchedDecl<'a> = ((bool, bool, (u32, u32, u32), usize, usize), &'a Declaration);
+            let mut matched: Vec<MatchedDecl> = Vec::new();
             for rule in rules {
                 let mut best: Option<(u32, u32, u32)> = None;
                 for sel in &rule.selectors {
@@ -2868,7 +2865,7 @@ pub fn compute_styles(dom: &Dom, rules: &[Rule], viewport: (u32, u32)) -> Vec<Op
             for (di, decl) in inline_decls.iter().enumerate() {
                 matched.push(((decl.important, true, (0, 0, 0), usize::MAX, di), decl));
             }
-            matched.sort_by(|a, b| a.0.cmp(&b.0));
+            matched.sort_by_key(|a| a.0);
             let decls: Vec<Declaration> = matched.into_iter().map(|(_, d)| d.clone()).collect();
             if !decls.is_empty() {
                 apply_declarations(&mut style, &decls, root_font_size, viewport);

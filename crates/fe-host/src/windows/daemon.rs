@@ -19,8 +19,9 @@
 //!   dead daemon can never look alive.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -195,6 +196,9 @@ struct MonitorShared {
     desired: Mutex<Option<String>>,
     paused: AtomicBool,
     fps_cap: AtomicU32,
+    /// The monitor worker's desktop host window handle, or 0 when no window
+    /// exists. Passed to the fullscreen probe so it can ignore our own window.
+    hwnd: AtomicIsize,
     /// Bumped by the daemon whenever a library rescan sees different content,
     /// so a running engine reloads its wallpaper instead of using stale files.
     library_generation: AtomicU64,
@@ -207,6 +211,7 @@ impl MonitorShared {
             desired: Mutex::new(None),
             paused: AtomicBool::new(false),
             fps_cap: AtomicU32::new(fps_cap.clamp(1, 240)),
+            hwnd: AtomicIsize::new(0),
             library_generation: AtomicU64::new(library_generation),
             stop: AtomicBool::new(false),
         }
@@ -409,7 +414,11 @@ fn worker_main(
             None => true,
         };
         if needs_window {
-            if desktop.take().is_some() {
+            if desktop.is_some() {
+                // Clear the published handle before the old window is dropped
+                // so the daemon's fullscreen probe never reads a dead HWND.
+                shared.hwnd.store(0, Ordering::Release);
+                desktop = None;
                 log::info!(
                     "desktop host for {} was lost (Explorer restart?); rebuilding",
                     monitor.id
@@ -418,6 +427,9 @@ fn worker_main(
             match DesktopWindow::create(&monitor) {
                 Ok(window) => {
                     log::info!("host window for {} ready ({:?})", monitor.id, window.mode());
+                    // Publish the handle for the daemon's fullscreen probe. The
+                    // worker is the only writer; 0 means "no window".
+                    shared.hwnd.store(window.hwnd(), Ordering::Release);
                     desktop = Some(window);
                     last_problem = None;
                 }
@@ -488,6 +500,7 @@ fn worker_main(
         // The window may have died between the check above and starting the
         // engine; re-check cheaply so wgpu never sees a dead HWND.
         if !window.is_valid() {
+            shared.hwnd.store(0, Ordering::Release);
             desktop = None;
             continue;
         }
@@ -554,6 +567,7 @@ fn worker_main(
         }
         if controller_state.invalid.load(Ordering::Acquire) {
             // Window or desktop parent is gone: rebuild on the next iteration.
+            shared.hwnd.store(0, Ordering::Release);
             desktop = None;
             continue;
         }
@@ -571,6 +585,7 @@ fn worker_main(
         }
     }
 
+    shared.hwnd.store(0, Ordering::Release);
     drop(desktop);
     log::info!("worker stopped for {}", monitor.id);
 }
@@ -818,11 +833,18 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
             if let Ok(mut desired) = worker.shared.desired.lock() {
                 *desired = config.assignment_for(&worker.monitor.id).map(str::to_string);
             }
+            // Pass this monitor's own host window to the probe (0 = the worker
+            // has not created its window yet). The probe ignores RustPaper's
+            // windows in any case; the real handle also covers the case of a
+            // probe seeing the host window as the foreground window.
+            let published_hwnd = worker.shared.hwnd.load(Ordering::Acquire);
+            let own_hwnd = if published_hwnd != 0 {
+                windows::Win32::Foundation::HWND(published_hwnd as *mut c_void)
+            } else {
+                windows::Win32::Foundation::HWND::default()
+            };
             let input = PauseInput {
-                fullscreen_on_monitor: probes::fullscreen_on_monitor(
-                    &worker.monitor,
-                    windows::Win32::Foundation::HWND::default(),
-                ),
+                fullscreen_on_monitor: probes::fullscreen_on_monitor(&worker.monitor, own_hwnd),
                 session_locked,
                 on_battery,
             };

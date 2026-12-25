@@ -2,6 +2,14 @@
 //! the library window; subcommands import, validate, list, assign, pack and
 //! inspect scene packages; flags launch the window, render headless snapshots
 //! or run the Windows host daemon.
+//!
+//! On Windows this is a GUI-subsystem executable (no console window when the
+//! app is opened normally). Terminal commands attach to the parent console or
+//! take `--console`; normal launches send stdout/stderr to the rotating log
+//! file `%APPDATA%\RustPaper\logs\rustpaper.log` (see [`launch`] and
+//! [`logfile`]).
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +19,9 @@ use fe_pkg::Package;
 use fe_ui::app::{self, UiOptions};
 use serde_json::json;
 
+mod launch;
+mod logfile;
+
 type AnyError = Box<dyn std::error::Error>;
 
 #[derive(Parser, Debug)]
@@ -19,7 +30,7 @@ type AnyError = Box<dyn std::error::Error>;
     version,
     about = "RustPaper: free, local live wallpapers for Windows 10/11",
     long_about = "RustPaper opens the wallpaper library window when run without a command.\n\nUse a subcommand for scripted library, assignment and scene package tasks, or the top-level flags to control the host daemon and headless snapshots.",
-    after_help = "Run with no arguments to open the library window.\n\nExamples:\n  rustpaper                              Open the RustPaper window\n  rustpaper --snapshot docs/screenshots  Render UI screenshots headlessly\n  rustpaper --daemon                     Run only the wallpaper host\n  rustpaper import .\\MyScene\n  rustpaper list\n  rustpaper set aurora --monitor \\\\.\\DISPLAY1"
+    after_help = "Run with no arguments to open the library window.\n\nExamples:\n  rustpaper                              Open the RustPaper window\n  rustpaper --console                    Open the window with a console for logs (Windows)\n  rustpaper --snapshot docs/screenshots  Render UI screenshots headlessly\n  rustpaper --daemon                     Run only the wallpaper host\n  rustpaper import .\\MyScene\n  rustpaper list\n  rustpaper set aurora --monitor \\\\.\\DISPLAY1"
 )]
 struct Cli {
     /// Path to config.json (defaults to the RustPaper data folder)
@@ -41,6 +52,10 @@ struct Cli {
     /// Render library.png, monitors.png and settings.png into DIR (headless)
     #[arg(long, value_name = "DIR")]
     snapshot: Option<PathBuf>,
+
+    /// Attach to the parent console or open a new console window (Windows)
+    #[arg(long, global = true)]
+    console: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -239,25 +254,42 @@ enum PkgCommand {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = launch::detect_mode(&raw_args);
+    let force_console = raw_args.iter().any(|arg| arg == "--console");
+    // Windows: attach/open a console for terminal tasks, or send stdio to the
+    // log file for the normal windowed launch. No-op on other platforms.
+    let stdio = launch::prepare(mode, force_console);
+    let log_path = logfile::init_session(mode.label(), &raw_args);
+    launch::bind_stdio(stdio, &log_path);
+    std::panic::set_hook(Box::new(|info| {
+        // In GUI mode stderr already points at the log file on Windows.
+        let message = format!("panic: {info}");
+        eprintln!("{message}");
+    }));
     match run() {
         Ok(code) => {
             if code != 0 {
+                logfile::append_line(&format!("exit code {code}"));
                 std::process::exit(code);
             }
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            if stdio == launch::StdioMode::Console {
+                eprintln!("error: {err}");
+            } else {
+                logfile::append_line(&format!("error: {err}"));
+            }
             std::process::exit(1);
         }
     }
 }
 
 fn run() -> Result<i32, AnyError> {
-    // `try_init` keeps repeated initialisation harmless (for example when the
-    // window launches the host in-process).
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-        .try_init();
     let cli = Cli::parse();
+    // The flag is handled before parsing from the raw arguments (console
+    // attach must happen before clap prints anything).
+    let _ = cli.console;
     let cfg_path = cli.config.clone().unwrap_or_else(fe_core::config_path);
 
     let Some(command) = cli.command.clone() else {
@@ -329,6 +361,9 @@ fn parse_ui_args(args: &[String]) -> Result<UiOptions, String> {
         match arg {
             "--live" => options.live = true,
             "--no-host" => options.no_host = true,
+            // Handled from the raw arguments before parsing; accepted here so
+            // `rustpaper ui --console` does not fail.
+            "--console" => {}
             "--snapshot" => {
                 index += 1;
                 let Some(dir) = args.get(index) else {
@@ -1354,6 +1389,7 @@ fn doctor_value(cfg_path: &Path) -> Result<serde_json::Value, AnyError> {
         "config": cfg_path.display().to_string(),
         "config_version": config.version,
         "library_dir": fe_core::library_dir().display().to_string(),
+        "log_file": logfile::log_file_path().display().to_string(),
         "library_folders": config.library_folders.len(),
         "wallpapers": total,
         "valid": valid,
@@ -1375,6 +1411,7 @@ fn cmd_doctor(cfg_path: &Path, json_output: bool) -> Result<i32, AnyError> {
     }
     println!("Config:     {} (version {})", value["config"].as_str().unwrap_or("?"), value["config_version"]);
     println!("Library:    {}", value["library_dir"].as_str().unwrap_or("?"));
+    println!("Log file:   {}", value["log_file"].as_str().unwrap_or("?"));
     println!(
         "Wallpapers: {} total, {} valid, {} invalid",
         value["wallpapers"], value["valid"], value["invalid"].as_array().map(|a| a.len()).unwrap_or(0)

@@ -18,10 +18,14 @@ clap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
-env_logger.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 fe-host = { path = "../fe-host" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -376,3 +376,50 @@ fn config_flag_and_broken_config_are_handled() {
     assert_eq!(sb.code(&["--config", broken.to_str().unwrap(), "doctor"]), 1);
     assert_eq!(sb.code(&["--config", broken.to_str().unwrap(), "settings", "show"]), 1);
 }
+
+#[test]
+fn version_log_file_and_doctor_report_the_log_path() {
+    let sb = Sandbox::new();
+    // --version still prints to stdout.
+    let version = sb.ok(&["--version"]);
+    assert_eq!(version.trim(), "rustpaper 1.0.0");
+
+    // The session log exists under <RUSTPAPER_HOME>/logs/rustpaper.log.
+    let log_path = sb.home().join("logs").join("rustpaper.log");
+    assert!(log_path.is_file(), "missing log file {}", log_path.display());
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("session start"), "{log}");
+    assert!(log.contains("mode=console"), "{log}");
+    assert!(log.contains("rustpaper 1.0.0"), "{log}");
+
+    // doctor text and JSON report the log path.
+    let text = sb.ok(&["doctor"]);
+    assert!(text.contains("Log file:"), "{text}");
+    assert!(text.contains(&log_path.display().to_string()), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&sb.ok(&["doctor", "--json"])).unwrap();
+    assert_eq!(doc["log_file"].as_str().unwrap(), log_path.display().to_string());
+}
+
+#[test]
+fn console_flag_is_accepted_and_log_rotates() {
+    let sb = Sandbox::new();
+    // --console is accepted on every platform (a no-op on Linux) in both
+    // positions: before and after the subcommand.
+    assert!(sb.ok(&["--console", "doctor"]).contains("Result:"));
+    assert!(sb.ok(&["doctor", "--console"]).contains("Result:"));
+    assert!(sb.ok(&["ui", "--console", "--version"]).contains("rustpaper 1.0.0"));
+
+    // An oversized log rotates to rustpaper.log.1 before the new session.
+    let logs = sb.home().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let log_path = logs.join("rustpaper.log");
+    let old = vec![b'x'; 1_100_000];
+    fs::write(&log_path, &old).unwrap();
+    sb.ok(&["list", "--json"]);
+    let rotated = logs.join("rustpaper.log.1");
+    assert!(rotated.is_file(), "expected rotated log at {}", rotated.display());
+    assert_eq!(fs::read(&rotated).unwrap(), old);
+    let fresh = fs::read_to_string(&log_path).unwrap();
+    assert!(fresh.contains("session start"), "{fresh}");
+    assert!(fresh.len() < 4096, "fresh log should be small, got {}", fresh.len());
+}

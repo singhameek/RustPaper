@@ -2445,4 +2445,252 @@ mod tests {
             let _ = img.save(out);
         }
     }
+    #[test]
+    fn grid_layout_auto_placement_spans_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #101010; }
+              #grid { display: grid; width: 400px; height: 200px; grid-template-columns: 100px 1fr 2fr; grid-template-rows: 60px 1fr; gap: 10px 20px; }
+              #a { background: #ff0000; grid-column: 1 / span 2; }
+              #b { background: #00ff00; }
+              #c { background: #0000ff; width: 20px; height: 20px; justify-self: center; align-self: center; }
+              #d { background: #ffff00; height: 30px; grid-column: 1 / 4; }
+            </style></head><body><div id="grid"><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div></div></body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (600, 400))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        let red = pixel(&pixmap, 20, 20);
+        assert!(red[0] > 200 && red[1] < 40, "a spans columns 1-2 (red): {red:?}");
+        let red2 = pixel(&pixmap, 150, 20);
+        assert!(red2[0] > 200 && red2[1] < 40, "a covers the 1fr column: {red2:?}");
+        let green = pixel(&pixmap, 250, 20);
+        assert!(green[1] > 200 && green[0] < 40, "b auto-places in column 3: {green:?}");
+        // A spanning item covers the gap between its own tracks, but the gap
+        // between column 2 (ends at ~206.7) and column 3 (starts at ~226.7)
+        // stays empty.
+        let col_gap = pixel(&pixmap, 215, 20);
+        assert!(
+            col_gap[0] < 40 && col_gap[1] < 40 && col_gap[2] < 40,
+            "column gap stays empty: {col_gap:?}"
+        );
+        let row_gap = pixel(&pixmap, 150, 65);
+        assert!(
+            row_gap[0] < 40 && row_gap[1] < 40 && row_gap[2] < 40,
+            "row gap stays empty: {row_gap:?}"
+        );
+        let blue = pixel(&pixmap, 50, 115);
+        assert!(
+            blue[2] > 200 && blue[0] < 40 && blue[1] < 40,
+            "c is centered in row 2 column 1 (90px fr row): {blue:?}"
+        );
+        let around_c = pixel(&pixmap, 10, 115);
+        assert!(
+            around_c[0] < 40 && around_c[2] < 40,
+            "c does not stretch across its cell: {around_c:?}"
+        );
+        let yellow = pixel(&pixmap, 150, 185);
+        assert!(
+            yellow[0] > 200 && yellow[1] > 200 && yellow[2] < 40,
+            "d lands in the implicit row below the template: {yellow:?}"
+        );
+    }
+
+    #[test]
+    fn grid_alignment_content_and_items() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #101010; }
+              #g1 { display: grid; width: 300px; height: 100px; grid-template-columns: 50px 50px; grid-template-rows: 20px; justify-content: space-between; align-content: center; align-items: center; }
+              #g1 .i { height: 20px; background: #ff8800; }
+              #g2 { display: grid; position: absolute; left: 0; top: 120px; width: 200px; height: 100px; grid-template-columns: 40px; grid-template-rows: 20px; justify-content: center; align-content: end; justify-items: end; align-items: start; }
+              #x { width: 10px; height: 10px; background: #00ccff; }
+            </style></head><body>
+              <div id="g1"><div class="i" id="i1"></div><div class="i" id="i2"></div></div>
+              <div id="g2"><div id="x"></div></div>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (400, 300))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        // g1: two 50px tracks with space-between -> x 0..50 and 250..300;
+        // the 20px row is centred vertically -> y 40..60.
+        let a = pixel(&pixmap, 25, 50);
+        assert!(a[0] > 200 && a[1] > 100 && a[2] < 60, "space-between first track: {a:?}");
+        let b = pixel(&pixmap, 275, 50);
+        assert!(b[0] > 200 && b[1] > 100 && b[2] < 60, "space-between second track: {b:?}");
+        let middle = pixel(&pixmap, 150, 50);
+        assert!(middle[0] < 60 && middle[1] < 60, "space between the tracks: {middle:?}");
+        let above = pixel(&pixmap, 25, 20);
+        assert!(above[0] < 60 && above[1] < 60, "align-content centers the row: {above:?}");
+        // g2 at y 120: 40px column centred -> x 80..120; 20px row at the
+        // bottom -> y 200..220; item is end-aligned (x 110..120) and
+        // start-aligned (y 200..210).
+        let cyan = pixel(&pixmap, 115, 205);
+        assert!(cyan[2] > 200 && cyan[1] > 150 && cyan[0] < 60, "justify-items end: {cyan:?}");
+        let left = pixel(&pixmap, 85, 205);
+        assert!(left[0] < 60 && left[2] < 60, "item shrinks inside the cell: {left:?}");
+        let below = pixel(&pixmap, 115, 215);
+        assert!(below[0] < 60 && below[2] < 60, "align-items start keeps the item at the top: {below:?}");
+    }
+
+    #[test]
+    fn grid_auto_rows_and_content_height() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #101010; }
+              #g { display: grid; width: 200px; grid-template-columns: 1fr 1fr; gap: 10px; }
+              .cell { height: 40px; background: #e04040; }
+            </style></head><body><div id="g"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+            <div id="info"></div>
+            <script>var r = document.getElementById('g').getBoundingClientRect();
+              document.getElementById('info').textContent = String(Math.round(r.height));</script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (320, 240))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "90", "two auto rows of 40px plus a 10px gap");
+        let pixmap = engine.render();
+        let first = pixel(&pixmap, 10, 10);
+        assert!(first[0] > 180 && first[1] < 90, "first auto row: {first:?}");
+        let gap = pixel(&pixmap, 10, 45);
+        assert!(gap[0] < 60 && gap[1] < 60, "row gap: {gap:?}");
+        let second = pixel(&pixmap, 10, 60);
+        assert!(second[0] > 180 && second[1] < 90, "second auto row: {second:?}");
+        let after = pixel(&pixmap, 10, 95);
+        assert!(after[0] < 60 && after[1] < 60, "container ends after the second row: {after:?}");
+    }
+
+    #[test]
+    fn grid_render_writes_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0a0e1a; color: #e8eefc; font-family: sans-serif; }
+              #layout { display: grid; width: 800px; height: 500px; padding: 18px; box-sizing: border-box; grid-template-columns: 200px 1fr 1fr; grid-template-rows: 64px 1fr 1fr 56px; gap: 14px; }
+              .card { border-radius: 12px; padding: 14px 16px; }
+              #head { grid-column: 1 / 4; background: linear-gradient(90deg, #ff8a4c, #ff4f8b); color: #14101f; font-size: 26px; font-weight: bold; padding: 12px 20px; border-radius: 12px; }
+              #side { grid-column: 1; grid-row: 2 / 4; background: #151d38; font-size: 15px; }
+              #a { grid-column: 2; grid-row: 2; background: #1b2a5e; }
+              #b { grid-column: 3; grid-row: 2; background: #14364a; }
+              #c { grid-column: 2; grid-row: 3; background: #2a1b4e; justify-self: center; align-self: center; width: 170px; height: 86px; text-align: center; font-size: 15px; }
+              #d { grid-column: 3; grid-row: 3; background: #1c3a2a; }
+              #foot { grid-column: 1 / 4; background: #111827; color: #9fb2d8; font-size: 14px; padding: 16px 20px; border-radius: 12px; }
+              h3 { margin: 0 0 8px 0; font-size: 18px; }
+              p { margin: 0; color: #b7c6ea; font-size: 13px; }
+            </style></head><body>
+              <div id="layout">
+                <div id="head">CSS GRID &middot; tracks, gaps, spans, alignment</div>
+                <div id="side" class="card"><h3>Sidebar</h3><p>grid-column: 1; grid-row: 2 / 4 &mdash; one cell spanning two rows.</p></div>
+                <div id="a" class="card"><h3>1fr</h3><p>grid-column: 2; grid-row: 2</p></div>
+                <div id="b" class="card"><h3>1fr</h3><p>grid-column: 3; grid-row: 2</p></div>
+                <div id="c" class="card"><h3>centred</h3><p>justify-self / align-self: center</p></div>
+                <div id="d" class="card"><h3>1fr</h3><p>grid-column: 3; grid-row: 3</p></div>
+                <div id="foot">grid-template-columns: 200px 1fr 1fr &middot; grid-template-rows: 64px 1fr 1fr 56px &middot; gap: 14px &middot; header and footer span 1 / 4</div>
+              </div>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (800, 500))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        let header = pixel(&pixmap, 400, 50);
+        assert!(header[0] > 180 && header[1] < 180, "header spans all columns: {header:?}");
+        let side = pixel(&pixmap, 100, 300);
+        assert!(side[2] > 40 && side[0] < 60, "sidebar spans rows 2-3: {side:?}");
+        let centred = pixel(&pixmap, 330, 330);
+        assert!(centred[2] > 60 && centred[0] > 30 && centred[1] < 50, "centred card: {centred:?}");
+        let outside_card = pixel(&pixmap, 250, 275);
+        assert!(outside_card[0] < 40 && outside_card[2] < 60, "card does not fill its cell: {outside_card:?}");
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-grid.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
+    }
+
+    #[test]
+    fn woff_font_face_renders_and_writes_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttf = include_bytes!("../../../assets/fonts/SpaceGrotesk-Bold.ttf");
+        write(dir.path(), "fonts/custom.woff", &crate::fonts::make_woff_for_test(ttf));
+        let page = br##"<!doctype html><html><head><style>
+              @font-face { font-family: "Woff Display"; src: url("fonts/custom.woff"); }
+              html, body { margin: 0; background: #0b1020; color: #e8eefc; font-family: sans-serif; }
+              body { padding: 34px; }
+              #title { font-family: "Woff Display", sans-serif; font-size: 62px; font-weight: 400; color: #ffb37a; line-height: 1.05; }
+              #sub { font-size: 21px; margin-top: 12px; color: #9fb2d8; }
+              #tag { display: inline-block; margin-top: 24px; padding: 10px 16px; border-radius: 10px; background: #16213f; font-size: 16px; color: #cfe0ff; }
+            </style></head><body>
+              <div id="title">WOFF Font</div>
+              <div id="sub">Rendered from a local WOFF 1.0 @font-face file</div>
+              <div id="tag">zlib tables rebuilt into sfnt &middot; no system fonts &middot; no WebView2</div>
+            </body></html>"##;
+        write(dir.path(), "index.html", page);
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (800, 360))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        // Text pixels exist in the title area.
+        let lit = (60u32..340).flat_map(|x| (40u32..110).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixel(&pixmap, x, y);
+                p[0] > 120 && p[1] > 60
+            })
+            .count();
+        assert!(lit > 400, "WOFF title text should be visible, got {lit} lit pixels");
+        // The same page with a missing family falls back to the built-in face:
+        // the rendered title area must differ, proving the WOFF was used.
+        let fallback_page = String::from_utf8(page.to_vec()).unwrap().replace("Woff Display", "Missing Family");
+        let dir2 = tempfile::tempdir().unwrap();
+        write(dir2.path(), "index.html", fallback_page.as_bytes());
+        let mut fallback =
+            WebEngine::new(dir2.path(), Path::new("index.html"), &WebOptions::default(), (800, 360))
+                .unwrap();
+        let fallback_pixmap = fallback.render();
+        let mut differing = 0;
+        for x in 60..340 {
+            for y in 40..110 {
+                if pixel(&pixmap, x, y) != pixel(&fallback_pixmap, x, y) {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 150, "WOFF glyphs must differ from the fallback face, differing={differing}");
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-fonts.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
+    }
+
 }

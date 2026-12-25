@@ -63,9 +63,174 @@ fn custom_fonts() -> &'static Mutex<CustomFonts> {
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 /// Custom families kept before the registry resets.
 const MAX_CUSTOM_FONTS: usize = 64;
+/// Upper bounds for WOFF table decoding.
+const WOFF_MAX_TABLES: usize = 512;
+const WOFF_MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
+const WOFF_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// Registers a local font file for `family` (`@font-face`). Returns false when
-/// the data is not a usable TrueType/OpenType font.
+fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let b = bytes.get(at..at + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let b = bytes.get(at..at + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// OpenType table checksum: sum of big-endian u32 words, zero padded.
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut word = [0u8; 4];
+        word[..rem.len()].copy_from_slice(rem);
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    sum
+}
+
+/// Decodes a WOFF 1.0 font into a plain sfnt (TrueType/OpenType) byte stream
+/// that `fontdue` can parse. WOFF2 is intentionally not handled here: it needs
+/// Brotli and the glyph-table transform, and no WOFF2 crate is available
+/// offline, so callers reject `wOF2` with a warning.
+pub fn decode_woff(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() < 44 {
+        return Err("WOFF file is shorter than the 44-byte header".to_string());
+    }
+    if &bytes[0..4] != b"wOFF" {
+        return Err("missing wOFF signature".to_string());
+    }
+    let flavor = be_u32(bytes, 4).ok_or("missing WOFF flavor")?;
+    // 0x00010000 = TrueType, 'OTTO' = CFF OpenType, 'true' = Apple TrueType.
+    if !matches!(flavor, 0x0001_0000 | 0x4F54_544F | 0x7472_7565) {
+        return Err(format!("unsupported WOFF flavor 0x{flavor:08X}"));
+    }
+    let declared_len = be_u32(bytes, 8).ok_or("missing WOFF length")? as usize;
+    if declared_len < 44 || declared_len > bytes.len() {
+        return Err("WOFF length field is out of range".to_string());
+    }
+    let num_tables = be_u16(bytes, 12).ok_or("missing WOFF table count")? as usize;
+    if num_tables == 0 || num_tables > WOFF_MAX_TABLES {
+        return Err(format!("WOFF table count {num_tables} is out of range"));
+    }
+    let dir_end = 44 + num_tables * 20;
+    if dir_end > declared_len {
+        return Err("WOFF table directory is truncated".to_string());
+    }
+    struct Entry {
+        tag: [u8; 4],
+        checksum: u32,
+        data: Vec<u8>,
+    }
+    let mut entries: Vec<Entry> = Vec::with_capacity(num_tables);
+    let mut total_orig = 0usize;
+    for i in 0..num_tables {
+        let rec = 44 + i * 20;
+        let tag = [bytes[rec], bytes[rec + 1], bytes[rec + 2], bytes[rec + 3]];
+        let offset = be_u32(bytes, rec + 4).ok_or("truncated WOFF directory")? as usize;
+        let comp_len = be_u32(bytes, rec + 8).ok_or("truncated WOFF directory")? as usize;
+        let orig_len = be_u32(bytes, rec + 12).ok_or("truncated WOFF directory")? as usize;
+        let _orig_checksum = be_u32(bytes, rec + 16).ok_or("truncated WOFF directory")?;
+        if orig_len == 0 || orig_len > WOFF_MAX_TABLE_BYTES {
+            return Err(format!("WOFF table size {orig_len} is out of range"));
+        }
+        // Per the WOFF spec an uncompressed table stores compLength == origLength;
+        // a compressed table must be strictly smaller.
+        if comp_len == 0 || comp_len > orig_len {
+            return Err("WOFF table length is invalid".to_string());
+        }
+        let end = offset.checked_add(comp_len).ok_or("WOFF table offset overflow")?;
+        if end > declared_len {
+            return Err("WOFF table data is truncated".to_string());
+        }
+        total_orig = total_orig.checked_add(orig_len).ok_or("WOFF size overflow")?;
+        if total_orig > WOFF_MAX_TOTAL_BYTES {
+            return Err("WOFF tables exceed the size limit".to_string());
+        }
+        let raw = &bytes[offset..end];
+        let data = if comp_len < orig_len {
+            use std::io::Read;
+            let mut out = Vec::with_capacity(orig_len.min(1 << 20));
+            flate2::read::ZlibDecoder::new(raw)
+                .take(orig_len as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("WOFF zlib error: {e}"))?;
+            if out.len() != orig_len {
+                return Err(format!(
+                    "WOFF table decompressed to {} bytes, expected {orig_len}",
+                    out.len()
+                ));
+            }
+            out
+        } else {
+            raw.to_vec()
+        };
+        entries.push(Entry { tag, checksum: 0, data });
+    }
+    entries.sort_by_key(|e| e.tag);
+    if entries.windows(2).any(|w| w[0].tag == w[1].tag) {
+        return Err("WOFF contains duplicate table tags".to_string());
+    }
+    // Compute table checksums; the `head` table checksum is defined over a
+    // zeroed checkSumAdjustment field.
+    let dir_size = 12 + 16 * entries.len();
+    let mut cursor = dir_size;
+    let mut offsets = Vec::with_capacity(entries.len());
+    for e in entries.iter_mut() {
+        offsets.push(cursor);
+        let padded = (e.data.len() + 3) & !3;
+        cursor += padded;
+    }
+    let mut head_patch: Option<usize> = None;
+    for (i, e) in entries.iter_mut().enumerate() {
+        if &e.tag == b"head" && e.data.len() >= 12 {
+            e.data[8..12].fill(0);
+            head_patch = Some(offsets[i] + 8);
+        }
+        e.checksum = sfnt_checksum(&e.data);
+    }
+    let sfnt_len = cursor;
+    let mut out = vec![0u8; sfnt_len];
+    out[0..4].copy_from_slice(&flavor.to_be_bytes());
+    out[4..6].copy_from_slice(&(entries.len() as u16).to_be_bytes());
+    // searchRange, entrySelector and rangeShift describe the binary search
+    // over the table records.
+    let n = entries.len() as u16;
+    let mut pow2 = 1u16;
+    let mut selector = 0u16;
+    while pow2.saturating_mul(2) <= n {
+        pow2 = pow2.saturating_mul(2);
+        selector += 1;
+    }
+    out[6..8].copy_from_slice(&(pow2 * 16).to_be_bytes());
+    out[8..10].copy_from_slice(&selector.to_be_bytes());
+    out[10..12].copy_from_slice(&(n.saturating_mul(16).saturating_sub(pow2 * 16)).to_be_bytes());
+    for (i, e) in entries.iter().enumerate() {
+        let rec = 12 + i * 16;
+        out[rec..rec + 4].copy_from_slice(&e.tag);
+        out[rec + 4..rec + 8].copy_from_slice(&e.checksum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&(offsets[i] as u32).to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&(e.data.len() as u32).to_be_bytes());
+        let start = offsets[i];
+        out[start..start + e.data.len()].copy_from_slice(&e.data);
+    }
+    // Whole-font checkSumAdjustment for the head table.
+    if let Some(at) = head_patch {
+        let whole = sfnt_checksum(&out);
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(whole);
+        out[at..at + 4].copy_from_slice(&adj.to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// Registers a local font file for `family` (`@font-face`). Accepts TrueType,
+/// OpenType and WOFF 1.0 (decoded to sfnt first). Returns false when the data
+/// is not a usable font; WOFF2 is rejected with a warning.
 pub fn register_custom_font(family: &str, bytes: Vec<u8>) -> bool {
     let family = family
         .trim()
@@ -76,6 +241,25 @@ pub fn register_custom_font(family: &str, bytes: Vec<u8>) -> bool {
     if family.is_empty() || family.len() > 128 || bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
         return false;
     }
+    let bytes = if bytes.starts_with(b"wOFF") {
+        match decode_woff(&bytes) {
+            Ok(sfnt) => sfnt,
+            Err(e) => {
+                log::warn!("fe-web: invalid WOFF font for '{family}': {e}");
+                return false;
+            }
+        }
+    } else if bytes.starts_with(b"wOF2") {
+        // WOFF2 needs Brotli decompression plus the glyf/loca table
+        // transform. No WOFF2/Brotli decoder is available offline here, so
+        // the file is skipped with a clear warning instead of being misread.
+        log::warn!(
+            "fe-web: WOFF2 font for '{family}' is not supported (WOFF2 needs a Brotli decoder); convert it to WOFF or TTF"
+        );
+        return false;
+    } else {
+        bytes
+    };
     let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) else {
         return false;
     };
@@ -449,6 +633,77 @@ pub fn draw_text(
 }
 
 #[cfg(test)]
+/// Builds a WOFF 1.0 file from a plain TTF: tables are zlib-compressed when
+/// that makes them smaller, otherwise stored raw, exactly as the spec says.
+pub(crate) fn make_woff_for_test(ttf: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    assert!(ttf.len() > 12);
+    let flavor = &ttf[0..4];
+    let num = u16::from_be_bytes([ttf[4], ttf[5]]) as usize;
+    struct T {
+        tag: [u8; 4],
+        orig: Vec<u8>,
+        comp: Vec<u8>,
+        checksum: u32,
+    }
+    let mut tables = Vec::new();
+    let mut total_sfnt = 12 + 16 * num;
+    for i in 0..num {
+        let rec = 12 + i * 16;
+        let tag = [ttf[rec], ttf[rec + 1], ttf[rec + 2], ttf[rec + 3]];
+        let checksum = u32::from_be_bytes([ttf[rec + 4], ttf[rec + 5], ttf[rec + 6], ttf[rec + 7]]);
+        let off = u32::from_be_bytes([ttf[rec + 8], ttf[rec + 9], ttf[rec + 10], ttf[rec + 11]]) as usize;
+        let len = u32::from_be_bytes([ttf[rec + 12], ttf[rec + 13], ttf[rec + 14], ttf[rec + 15]]) as usize;
+        let orig = ttf[off..off + len].to_vec();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&orig).unwrap();
+        let mut comp = enc.finish().unwrap();
+        if comp.len() >= orig.len() {
+            comp = orig.clone();
+        }
+        total_sfnt += (len + 3) & !3;
+        tables.push(T { tag, orig, comp, checksum });
+    }
+    tables.sort_by_key(|t| t.tag);
+    let dir_end = 44 + 20 * num;
+    let mut data_off = dir_end;
+    let mut offsets = Vec::new();
+    for t in &tables {
+        offsets.push(data_off);
+        data_off += (t.comp.len() + 3) & !3;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"wOFF");
+    out.extend_from_slice(flavor);
+    out.extend_from_slice(&(data_off as u32).to_be_bytes());
+    out.extend_from_slice(&(num as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(total_sfnt as u32).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for _ in 0..5 {
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+    for (i, t) in tables.iter().enumerate() {
+        out.extend_from_slice(&t.tag);
+        out.extend_from_slice(&(offsets[i] as u32).to_be_bytes());
+        out.extend_from_slice(&(t.comp.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(t.orig.len() as u32).to_be_bytes());
+        out.extend_from_slice(&t.checksum.to_be_bytes());
+    }
+    for (i, t) in tables.iter().enumerate() {
+        out.extend_from_slice(&t.comp);
+        while out.len() < offsets[i] + ((t.comp.len() + 3) & !3) {
+            out.push(0);
+        }
+    }
+    out
+}
+
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -505,6 +760,76 @@ mod tests {
         draw_text(&mut pixmap, "Rotate", 0.0, 10.0, Color::WHITE, 0.8, &spec, transform, None);
         let opaque = pixmap.data().chunks(4).filter(|p| p[3] > 40).count();
         assert!(opaque > 50, "expected rotated glyph pixels, got {opaque}");
+    }
+
+    #[test]
+    fn woff_decodes_to_usable_sfnt_and_renders() {
+        let woff = make_woff_for_test(SPACE_GROTESK_BOLD);
+        assert_eq!(&woff[0..4], b"wOFF");
+        let sfnt = decode_woff(&woff).expect("WOFF should decode");
+        assert_eq!(sfnt.len(), woff_total_sfnt_for_test(&woff));
+        assert!(Font::from_bytes(sfnt.clone(), FontSettings::default()).is_ok());
+        // Registered under a custom family, the WOFF font measures and draws
+        // real glyphs through the normal @font-face path.
+        clear_custom_fonts();
+        assert!(register_custom_font("Woff Display", woff.clone()));
+        let spec = TextSpec {
+            size: 30.0,
+            weight: 400,
+            mono: false,
+            family: Some("woff display".into()),
+            letter_spacing: 0.0,
+        };
+        let width = measure("Woff", &spec);
+        assert!(width > 30.0, "WOFF font should measure text: {width}");
+        let mut pixmap = Pixmap::new(180, 64).unwrap();
+        draw_text(&mut pixmap, "Woff", 4.0, 42.0, Color::WHITE, 1.0, &spec, Transform::identity(), None);
+        let opaque = pixmap.data().chunks(4).filter(|p| p[3] > 128).count();
+        assert!(opaque > 100, "expected glyph pixels from the WOFF font, got {opaque}");
+        clear_custom_fonts();
+    }
+
+    fn woff_total_sfnt_for_test(woff: &[u8]) -> usize {
+        u32::from_be_bytes([woff[16], woff[17], woff[18], woff[19]]) as usize
+    }
+
+    #[test]
+    fn woff_rejects_bad_and_woff2_fonts_safely() {
+        let woff = make_woff_for_test(SPACE_GROTESK_BOLD);
+        // Truncated files and bad signatures are clean errors, never panics.
+        for cut in [0usize, 4, 20, 44, 60, woff.len() / 2, woff.len() - 1] {
+            assert!(decode_woff(&woff[..cut]).is_err(), "truncated at {cut} must fail");
+        }
+        let mut bad = woff.clone();
+        bad[0] = b'X';
+        assert!(decode_woff(&bad).is_err());
+        // A corrupt zlib stream fails to decompress.
+        let mut corrupt = woff.clone();
+        let num = u16::from_be_bytes([woff[12], woff[13]]) as usize;
+        let mut flipped = false;
+        for i in 0..num {
+            let rec = 44 + i * 20;
+            let off = u32::from_be_bytes([woff[rec + 4], woff[rec + 5], woff[rec + 6], woff[rec + 7]]) as usize;
+            let comp = u32::from_be_bytes([woff[rec + 8], woff[rec + 9], woff[rec + 10], woff[rec + 11]]) as usize;
+            let orig = u32::from_be_bytes([woff[rec + 12], woff[rec + 13], woff[rec + 14], woff[rec + 15]]) as usize;
+            if comp < orig {
+                corrupt[off + comp / 2] ^= 0xFF;
+                flipped = true;
+                break;
+            }
+        }
+        assert!(flipped, "the test font must have at least one compressed table");
+        assert!(decode_woff(&corrupt).is_err());
+        // WOFF2 magic is rejected with a warning and a false result.
+        clear_custom_fonts();
+        let mut woff2 = woff.clone();
+        woff2[3] = b'2';
+        assert_eq!(&woff2[0..4], b"wOF2");
+        assert!(!register_custom_font("Woff Two", woff2));
+        // A WOFF with an absurd table count is rejected before allocating.
+        let mut many = woff.clone();
+        many[12..14].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        assert!(decode_woff(&many).is_err());
     }
 
     #[test]

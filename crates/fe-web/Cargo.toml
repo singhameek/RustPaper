@@ -17,6 +17,7 @@ boa_engine.workspace = true
 boa_gc.workspace = true
 tiny-skia.workspace = true
 fontdue.workspace = true
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 wgpu.workspace = true

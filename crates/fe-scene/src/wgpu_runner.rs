@@ -10,8 +10,14 @@
 //! (fit, brightness, reduced motion, GPU preference, source rectangle for span
 //! mode, playback rate) and uses a layer's validated custom WGSL fragment
 //! shader when it compiles, falling back to the built-in pipeline otherwise.
-//! CPU-only effects (`blur`, `bloom`, `twist`, `wave`) are applied by the CPU
-//! compositor preview and are not reproduced by this GPU path.
+//!
+//! Spatial effects (`blur`, `bloom`, `twist`/`warp`, `wave`/`water`) run live
+//! on the GPU: a layer with any of them is rendered alone into an offscreen
+//! target (same pixels as the CPU patch), filtered by full-frame post-process
+//! shaders from [`crate::effects`] in listed order, and composited over the
+//! scene with premultiplied-alpha blending. `pulse`, `tint` and `shake` stay
+//! folded into the vertex path. The CPU compositor remains the fallback and
+//! preview renderer, and its effect maths are unchanged.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -27,6 +33,7 @@ use wgpu::util::DeviceExt;
 
 use crate::audio::band_level;
 use crate::cpu::{parallax_offset, SceneRuntime};
+use crate::effects::{self, EffectUniform};
 use crate::model::{timeline_value, LayerKind, SceneDocument, SceneLayer};
 use crate::particles::simulate;
 use crate::{SceneError, SceneOptions};
@@ -115,6 +122,23 @@ struct DrawCall {
     count: u32,
 }
 
+/// Pipelines for the GPU effect passes (full-screen triangle-list quads).
+struct EffectPipelines {
+    bright: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+    bloom_add: wgpu::RenderPipeline,
+    twist: wgpu::RenderPipeline,
+    wave: wgpu::RenderPipeline,
+    composite: wgpu::RenderPipeline,
+}
+
+/// One offscreen effect render target (same pixel format as the surface).
+struct EffectTarget {
+    width: u32,
+    height: u32,
+    view: wgpu::TextureView,
+}
+
 pub(crate) struct SceneRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -127,6 +151,11 @@ pub(crate) struct SceneRenderer {
     vertex_capacity: usize,
     textures: Vec<Option<GpuTexture>>,
     max_dimension: u32,
+    sampler: wgpu::Sampler,
+    effect_bind_layout: wgpu::BindGroupLayout,
+    effect_pipelines: EffectPipelines,
+    fullscreen_quad: wgpu::Buffer,
+    targets: [Option<EffectTarget>; 3],
 }
 
 /// Picks an adapter honouring the user's [`GpuPreference`], falling back to
@@ -292,6 +321,131 @@ impl SceneRenderer {
 
         let pipeline = build_pipeline("RustPaper scene pipeline", SHADER);
 
+        // GPU effect passes: a shared full-screen bind layout (source texture,
+        // sampler, uniform, optional glow texture + sampler) and one pipeline
+        // per effect shader. Intermediate passes replace the target; the final
+        // composite blends premultiplied alpha over the scene surface.
+        let effect_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("RustPaper scene effect layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let effect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("RustPaper scene effect pipeline layout"),
+            bind_group_layouts: &[&effect_bind_layout],
+            push_constant_ranges: &[],
+        });
+        let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("RustPaper scene effect vertex shader"),
+            source: wgpu::ShaderSource::Wgsl(effects::EFFECT_VS.into()),
+        });
+        let build_effect_pipeline =
+            |label: &str, source: &str, blend: Option<wgpu::BlendState>| -> wgpu::RenderPipeline {
+                let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&effect_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &vs_module,
+                        entry_point: "vs_main",
+                        buffers: &[SceneVertex::LAYOUT],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &fs_module,
+                        entry_point: "fs_main",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                })
+            };
+        let effect_pipelines = EffectPipelines {
+            bright: build_effect_pipeline("RustPaper scene bright pass", effects::BRIGHT_FS, None),
+            blur: build_effect_pipeline("RustPaper scene blur pass", effects::BLUR_FS, None),
+            bloom_add: build_effect_pipeline(
+                "RustPaper scene bloom add pass",
+                effects::BLOOM_ADD_FS,
+                None,
+            ),
+            twist: build_effect_pipeline("RustPaper scene twist pass", effects::TWIST_FS, None),
+            wave: build_effect_pipeline("RustPaper scene wave pass", effects::WAVE_FS, None),
+            composite: build_effect_pipeline(
+                "RustPaper scene effect composite",
+                effects::COMPOSITE_FS,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+        };
+        let fullscreen_quad_vertices: [SceneVertex; 6] = [
+            SceneVertex { position: [-1.0, 1.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4] },
+            SceneVertex { position: [1.0, 1.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4] },
+            SceneVertex { position: [1.0, -1.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4] },
+            SceneVertex { position: [-1.0, 1.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4] },
+            SceneVertex { position: [1.0, -1.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4] },
+            SceneVertex { position: [-1.0, -1.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4] },
+        ];
+        let fullscreen_quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("RustPaper scene fullscreen quad"),
+            contents: bytemuck::cast_slice(&fullscreen_quad_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
         // Custom shader pipelines: a bad shader is reported by the GPU
         // validation scope and falls back to the built-in pipeline.
         let mut custom_pipelines: Vec<Option<wgpu::RenderPipeline>> =
@@ -387,7 +541,313 @@ impl SceneRenderer {
             vertex_capacity,
             textures,
             max_dimension: max_dim,
+            sampler,
+            effect_bind_layout,
+            effect_pipelines,
+            fullscreen_quad,
+            targets: [None, None, None],
         })
+    }
+
+    /// Creates (or reuses) the three offscreen targets used by effect layers.
+    /// They match the surface pixel format so the scene pipelines and the
+    /// final premultiplied composite work in the same colour space.
+    fn ensure_targets(&mut self) {
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        if let Some(target) = &self.targets[0] {
+            if target.width == width && target.height == height {
+                return;
+            }
+        }
+        let mut targets: [Option<EffectTarget>; 3] = [None, None, None];
+        for slot in targets.iter_mut() {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("RustPaper scene effect target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            *slot = Some(EffectTarget {
+                width,
+                height,
+                view,
+            });
+        }
+        self.targets = targets;
+    }
+
+    /// Builds the bind group for one effect pass (source view, sampler, uniform
+    /// buffer, optional glow view and sampler).
+    fn effect_bind_group(
+        &self,
+        src: &wgpu::TextureView,
+        glow: Option<&wgpu::TextureView>,
+        uniform: &EffectUniform,
+    ) -> wgpu::BindGroup {
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("RustPaper scene effect uniform"),
+            contents: bytemuck::bytes_of(uniform),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let glow = glow.unwrap_or(src);
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("RustPaper scene effect bind group"),
+            layout: &self.effect_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(glow),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Records one full-screen effect pass from `src` (and optional `glow`) into
+    /// `dst`, clearing the target first.
+    #[allow(clippy::too_many_arguments)]
+    fn run_effect_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        src: &wgpu::TextureView,
+        glow: Option<&wgpu::TextureView>,
+        dst: &wgpu::TextureView,
+        uniform: &EffectUniform,
+    ) {
+        let bind_group = self.effect_bind_group(src, glow, uniform);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("RustPaper scene effect pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_vertex_buffer(0, self.fullscreen_quad.slice(..));
+        pass.draw(0..6, 0..1);
+    }
+
+    /// Renders one layer with spatial effects: layer to offscreen target,
+    /// effect chain in listed order, then premultiplied composite over the
+    /// scene surface (within the layer's screen bounding box).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_effect_layer(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        surface_view: &wgpu::TextureView,
+        call: &DrawCall,
+        vertices: &[SceneVertex],
+        usable: u32,
+        layer: &SceneLayer,
+        time: f32,
+    ) {
+        let start = call.start.min(usable);
+        let end = (call.start + call.count).min(usable);
+        if end <= start {
+            return;
+        }
+        let slice = &vertices[start as usize..end as usize];
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for v in slice {
+            min[0] = min[0].min(v.position[0]);
+            min[1] = min[1].min(v.position[1]);
+            max[0] = max[0].max(v.position[0]);
+            max[1] = max[1].max(v.position[1]);
+        }
+        let Some(rect) = effects::pixel_bounds_from_ndc(min, max, self.config.width, self.config.height)
+        else {
+            return;
+        };
+        let tex_size = [self.config.width, self.config.height];
+        let (Some(t0), Some(t1), Some(t2)) = (
+            self.targets[0].as_ref(),
+            self.targets[1].as_ref(),
+            self.targets[2].as_ref(),
+        ) else {
+            return;
+        };
+        let views = [&t0.view, &t1.view, &t2.view];
+
+        // 1. Render the layer alone into target 0 (transparent clear).
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("RustPaper scene effect layer"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: views[0],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            match self.custom_pipelines.get(call.layer).and_then(|p| p.as_ref()) {
+                Some(custom) => pass.set_pipeline(custom),
+                None => pass.set_pipeline(&self.pipeline),
+            }
+            if call.white {
+                pass.set_bind_group(0, &self.white_bind_group, &[]);
+            } else if let Some(Some(gpu)) = self.textures.get(call.layer) {
+                pass.set_bind_group(0, &gpu.bind_group, &[]);
+            } else {
+                return;
+            }
+            pass.draw(start..end, 0..1);
+        }
+
+        // 2. Apply blur/bloom/twist/wave in the order the scene lists them.
+        let mut src = 0usize;
+        for effect in effects::spatial_effects(layer) {
+            match effect {
+                effects::GpuEffect::Blur { amount } => {
+                    let radius = effects::blur_radius(amount);
+                    if radius == 0 {
+                        continue;
+                    }
+                    let dst = (src + 1) % 3;
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.blur,
+                        views[src],
+                        None,
+                        views[dst],
+                        &effects::blur_uniform(rect, tex_size, radius, [1.0, 0.0]),
+                    );
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.blur,
+                        views[dst],
+                        None,
+                        views[src],
+                        &effects::blur_uniform(rect, tex_size, radius, [0.0, 1.0]),
+                    );
+                }
+                effects::GpuEffect::Bloom { amount } => {
+                    let glow = (src + 1) % 3;
+                    let scratch = (src + 2) % 3;
+                    let radius = effects::blur_radius(amount).max(1);
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.bright,
+                        views[src],
+                        None,
+                        views[glow],
+                        &effects::bright_uniform(rect, tex_size),
+                    );
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.blur,
+                        views[glow],
+                        None,
+                        views[scratch],
+                        &effects::blur_uniform(rect, tex_size, radius, [1.0, 0.0]),
+                    );
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.blur,
+                        views[scratch],
+                        None,
+                        views[glow],
+                        &effects::blur_uniform(rect, tex_size, radius, [0.0, 1.0]),
+                    );
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.bloom_add,
+                        views[src],
+                        Some(views[glow]),
+                        views[scratch],
+                        &effects::bloom_add_uniform(rect, tex_size, amount),
+                    );
+                    src = scratch;
+                }
+                effects::GpuEffect::Twist { amount } => {
+                    let dst = (src + 1) % 3;
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.twist,
+                        views[src],
+                        None,
+                        views[dst],
+                        &effects::twist_uniform(rect, tex_size, amount),
+                    );
+                    src = dst;
+                }
+                effects::GpuEffect::Wave { amount } => {
+                    let dst = (src + 1) % 3;
+                    self.run_effect_pass(
+                        encoder,
+                        &self.effect_pipelines.wave,
+                        views[src],
+                        None,
+                        views[dst],
+                        &effects::wave_uniform(rect, tex_size, amount, time),
+                    );
+                    src = dst;
+                }
+            }
+        }
+
+        // 3. Composite the filtered layer over the scene surface within its
+        // bounding box (premultiplied alpha, preserving the surface contents).
+        let bind_group = self.effect_bind_group(views[src], None, &effects::composite_uniform(rect, tex_size));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("RustPaper scene effect composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: surface_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.effect_pipelines.composite);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_vertex_buffer(0, self.fullscreen_quad.slice(..));
+        pass.draw(0..6, 0..1);
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -442,62 +902,110 @@ impl SceneRenderer {
         } else {
             1.0
         };
+        let needs_effects = calls
+            .iter()
+            .any(|c| effects::has_spatial_effects(&runtime.document.layers[c.layer]));
+        if needs_effects {
+            self.ensure_targets();
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("RustPaper scene encoder"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("RustPaper scene pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: (clear[0] as f64 * clear[3] as f64 * brightness).clamp(0.0, 1.0),
-                            g: (clear[1] as f64 * clear[3] as f64 * brightness).clamp(0.0, 1.0),
-                            b: (clear[2] as f64 * clear[3] as f64 * brightness).clamp(0.0, 1.0),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            let mut current_pipeline: Option<usize> = None;
-            for call in &calls {
-                if call.start >= usable as u32 {
-                    break;
-                }
-                let end = (call.start + call.count).min(usable as u32);
-                if end <= call.start {
-                    continue;
-                }
-                // `None` means the built-in pipeline; `Some(i)` the custom one.
-                let pipeline_key = if self.custom_pipelines.get(call.layer).map(|p| p.is_some()).unwrap_or(false) {
-                    Some(call.layer)
+        // Layers are drawn in order. Consecutive plain layers share one surface
+        // pass; a layer with spatial effects ends that pass, renders through
+        // the offscreen effect chain and composites itself, then the next
+        // surface pass resumes with `Load` so the order is preserved.
+        let mut index = 0usize;
+        let mut first_pass = true;
+        loop {
+            {
+                let load = if first_pass {
+                    wgpu::LoadOp::Clear(wgpu::Color {
+                        r: (clear[0] as f64 * clear[3] as f64 * brightness).clamp(0.0, 1.0),
+                        g: (clear[1] as f64 * clear[3] as f64 * brightness).clamp(0.0, 1.0),
+                        b: (clear[2] as f64 * clear[3] as f64 * brightness).clamp(0.0, 1.0),
+                        a: 1.0,
+                    })
                 } else {
-                    None
+                    wgpu::LoadOp::Load
                 };
-                if current_pipeline != pipeline_key {
-                    match pipeline_key {
-                        Some(index) => pass.set_pipeline(self.custom_pipelines[index].as_ref().unwrap()),
-                        None => pass.set_pipeline(&self.pipeline),
+                first_pass = false;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("RustPaper scene pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                let mut current_pipeline: Option<usize> = None;
+                while index < calls.len() {
+                    let call = &calls[index];
+                    if call.start >= usable as u32 {
+                        index = calls.len();
+                        break;
                     }
-                    current_pipeline = pipeline_key;
+                    if effects::has_spatial_effects(&runtime.document.layers[call.layer]) {
+                        break;
+                    }
+                    let end = (call.start + call.count).min(usable as u32);
+                    if end <= call.start {
+                        index += 1;
+                        continue;
+                    }
+                    // `None` means the built-in pipeline; `Some(i)` the custom one.
+                    let pipeline_key = if self.custom_pipelines.get(call.layer).map(|p| p.is_some()).unwrap_or(false) {
+                        Some(call.layer)
+                    } else {
+                        None
+                    };
+                    if current_pipeline != pipeline_key {
+                        match pipeline_key {
+                            Some(layer_index) => {
+                                pass.set_pipeline(self.custom_pipelines[layer_index].as_ref().unwrap())
+                            }
+                            None => pass.set_pipeline(&self.pipeline),
+                        }
+                        current_pipeline = pipeline_key;
+                    }
+                    if call.white {
+                        pass.set_bind_group(0, &self.white_bind_group, &[]);
+                    } else if let Some(Some(gpu)) = self.textures.get(call.layer) {
+                        pass.set_bind_group(0, &gpu.bind_group, &[]);
+                    } else {
+                        index += 1;
+                        continue;
+                    }
+                    pass.draw(call.start..end, 0..1);
+                    index += 1;
                 }
-                if call.white {
-                    pass.set_bind_group(0, &self.white_bind_group, &[]);
-                } else if let Some(Some(gpu)) = self.textures.get(call.layer) {
-                    pass.set_bind_group(0, &gpu.bind_group, &[]);
-                } else {
-                    continue;
-                }
-                pass.draw(call.start..end, 0..1);
+            }
+            if index >= calls.len() {
+                break;
+            }
+            let call = &calls[index];
+            let layer = &runtime.document.layers[call.layer];
+            self.encode_effect_layer(
+                &mut encoder,
+                &view,
+                call,
+                &vertices,
+                usable as u32,
+                layer,
+                time,
+            );
+            index += 1;
+            if index >= calls.len() {
+                break;
             }
         }
         self.queue.submit(Some(encoder.finish()));
@@ -1255,5 +1763,54 @@ mod tests {
         let (small, calls) = build_frame(&runtime, 10, 10, 1.0, &inputs, 18);
         assert_eq!(small.len(), 18);
         assert!(calls.iter().all(|c| c.start + c.count <= 18));
+    }
+
+    #[test]
+    fn gpu_shaders_parse_and_validate_with_naga() {
+        // Headless compile proof: every WGSL module used by the GPU scene
+        // runner (base layer shader, all effect passes, a custom-shader sample)
+        // parses and passes naga validation without a GPU adapter.
+        let custom_source = "@group(0) @binding(0) var layer_texture: texture_2d<f32>;\n\
+@group(0) @binding(1) var layer_sampler: sampler;\n\
+@fragment\n\
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+    return textureSample(layer_texture, layer_sampler, uv) * 0.5;\n\
+}\n";
+        let validated = crate::shader::validate_wgsl(custom_source).expect("custom sample validates");
+        let mut sources: Vec<(&str, &str)> = vec![("base", SHADER)];
+        sources.extend(crate::effects::shader_sources());
+        sources.push(("custom_sample", validated.source.as_str()));
+        assert_eq!(sources.len(), 9, "base + 7 effect modules + custom sample");
+        for (label, source) in &sources {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|err| panic!("{label}: WGSL parse failed: {err:?}"));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("{label}: WGSL validation failed: {err:?}"));
+        }
+        // The proof is real: a syntax error and a type error are both rejected.
+        assert!(naga::front::wgsl::parse_str("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0);").is_err());
+        let bad_type = naga::front::wgsl::parse_str(
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0) + vec3<f32>(0.0); }",
+        )
+        .expect("parses");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        assert!(
+            validator.validate(&bad_type).is_err(),
+            "naga validation must reject a type error"
+        );
+        // The effect shaders are real WGSL modules with the expected entry points.
+        for (label, source) in crate::effects::fragment_shader_sources() {
+            assert!(source.contains("fn fs_main"), "{label} lacks fs_main");
+            assert!(source.contains("textureSample"), "{label} does not sample");
+        }
+        assert!(crate::effects::EFFECT_VS.contains("fn vs_main"));
     }
 }

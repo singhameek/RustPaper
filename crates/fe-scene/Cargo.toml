@@ -25,3 +25,5 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsA
 
 [dev-dependencies]
 tempfile.workspace = true
+# Headless WGSL parse + validation proof for the GPU shaders (already in Cargo.lock via wgpu).
+naga = { version = "0.20", features = ["wgsl-in"] }

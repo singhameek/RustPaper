@@ -19,6 +19,9 @@ pub struct PauseInput {
     pub on_battery: bool,
     /// A normal (not fullscreen) window covers this monitor.
     pub covered_by_window: bool,
+    /// No keyboard or mouse input for a while (`IDLE_AFTER_SECS`). The
+    /// wallpaper keeps playing at `performance.idle_fps`.
+    pub machine_idle: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +116,7 @@ mod tests {
             session_locked: false,
             on_battery: false,
             covered_by_window: false,
+            machine_idle: false,
         };
         assert_eq!(evaluate_pause(&rules(true, true, true), false, &other_monitor), None);
     }
@@ -150,6 +154,7 @@ mod tests {
             session_locked: true,
             on_battery: true,
             covered_by_window: true,
+            machine_idle: false,
         };
         let r = rules(true, true, true);
         assert_eq!(evaluate_pause(&r, true, &all), Some(PauseReason::Manual));
@@ -160,6 +165,7 @@ mod tests {
             session_locked: true,
             on_battery: true,
             covered_by_window: false,
+            machine_idle: false,
         };
         assert_eq!(
             evaluate_pause(&r, false, &lock_and_battery),
@@ -182,6 +188,7 @@ mod tests {
             session_locked: true,
             on_battery: true,
             covered_by_window: true,
+            machine_idle: false,
         };
         assert_eq!(evaluate_pause(&none, false, &all), None);
     }

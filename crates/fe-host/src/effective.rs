@@ -10,6 +10,10 @@ use fe_core::{AppAction, Config, Fit, ForegroundApp, GpuPreference};
 use crate::pause::{PauseInput, PauseReason};
 use crate::rules::app_rule_action;
 
+/// Seconds without keyboard or mouse input after which the machine counts as
+/// idle and wallpapers drop to `performance.idle_fps`.
+pub const IDLE_AFTER_SECS: u32 = 60;
+
 /// What a monitor worker should do right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveState {
@@ -17,7 +21,9 @@ pub struct EffectiveState {
     pub paused: bool,
     /// Why it is paused (for logs and the UI); `None` while playing.
     pub reason: Option<PauseReason>,
-    /// Frame rate cap to use (config cap, possibly lowered by a throttle rule).
+    /// Frame rate cap to use: the config cap, lowered by a throttle rule
+    /// and/or by `performance.idle_fps` while the machine is idle or a window
+    /// covers the monitor.
     pub fps_cap: u32,
 }
 
@@ -37,6 +43,13 @@ pub struct EffectiveState {
 /// An [`AppAction::Throttle`] rule keeps playing and caps the frame rate at
 /// `min(config.fps_cap, rule fps)`; it does not suppress the fullscreen, lock,
 /// covered or battery pauses.
+///
+/// The frame rate cap starts at `config.fps_cap`. A matching throttle rule
+/// lowers it first, then `input.machine_idle` or `input.covered_by_window`
+/// lowers it to `min(fps, performance.idle_fps)` (clamped to 1..=60). The
+/// wallpaper keeps playing at that idle rate; it only freezes when a pause
+/// reason above applies (for example `pause_on_covered` turns the covered
+/// window into a pause instead).
 pub fn effective_state(
     config: &Config,
     input: &PauseInput,
@@ -44,10 +57,14 @@ pub fn effective_state(
 ) -> EffectiveState {
     let action = app_rule_action(&config.rules.apps, app);
     let base_fps = config.effective_fps_cap();
-    let fps_cap = match action.as_ref().and_then(AppAction::throttle_fps) {
+    let mut fps_cap = match action.as_ref().and_then(AppAction::throttle_fps) {
         Some(rule_fps) => base_fps.min(rule_fps),
         None => base_fps,
     };
+    if input.machine_idle || input.covered_by_window {
+        let idle_fps = config.performance.idle_fps.clamp(1, 60);
+        fps_cap = fps_cap.min(idle_fps);
+    }
     let app_play = action == Some(AppAction::Play);
 
     let reason = if config.manual_pause {
@@ -78,6 +95,11 @@ pub fn effective_state(
 pub struct PlaybackSettings {
     pub fit: Fit,
     pub brightness: f32,
+    pub align_x: f32,
+    pub align_y: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub hdr: bool,
     pub gpu: GpuPreference,
     pub reduced_motion: bool,
     pub rate: f32,
@@ -137,6 +159,11 @@ pub fn playback_settings(
     PlaybackSettings {
         fit,
         brightness,
+        align_x: config.display.align_x,
+        align_y: config.display.align_y,
+        saturation: config.display.saturation,
+        contrast: config.display.contrast,
+        hdr: config.display.hdr,
         gpu: config.performance.gpu,
         reduced_motion: config.performance.reduced_motion,
         rate,
@@ -169,6 +196,14 @@ mod tests {
             session_locked: locked,
             on_battery: battery,
             covered_by_window: covered,
+            machine_idle: false,
+        }
+    }
+
+    fn idle_input() -> PauseInput {
+        PauseInput {
+            machine_idle: true,
+            ..PauseInput::default()
         }
     }
 
@@ -333,10 +368,97 @@ mod tests {
     }
 
     #[test]
+    fn idle_fps_caps_fps_when_machine_idle_or_covered() {
+        let mut config = Config {
+            fps_cap: 120,
+            ..Config::default()
+        };
+        config.performance.idle_fps = 12;
+        // Machine idle: still playing, capped to idle_fps.
+        let idle = effective_state(&config, &idle_input(), None);
+        assert!(!idle.paused);
+        assert_eq!(idle.reason, None);
+        assert_eq!(idle.fps_cap, 12);
+        // Covered window with pause_on_covered off: capped, not paused.
+        assert!(!config.performance.pause_on_covered);
+        let covered = effective_state(&config, &input(false, false, false, true), None);
+        assert!(!covered.paused);
+        assert_eq!(covered.fps_cap, 12);
+        // Covered window with pause_on_covered on: paused (the pause wins).
+        config.performance.pause_on_covered = true;
+        let paused = effective_state(&config, &input(false, false, false, true), None);
+        assert!(paused.paused);
+        assert_eq!(paused.reason, Some(PauseReason::Covered));
+        assert_eq!(paused.fps_cap, 12);
+        // Fullscreen pause still pauses even while the machine is idle.
+        config.pause.on_fullscreen = true;
+        let full = effective_state(&config, &PauseInput { fullscreen_on_monitor: true, ..idle_input() }, None);
+        assert!(full.paused);
+        assert_eq!(full.reason, Some(PauseReason::Fullscreen));
+        // Not idle and not covered: full configured fps.
+        assert_eq!(effective_state(&config, &PauseInput::default(), None).fps_cap, 120);
+        // idle_fps clamps to 1..=60 and never raises the cap; the idle cap is
+        // a minimum with the configured cap.
+        config.performance.idle_fps = 200;
+        assert_eq!(effective_state(&config, &idle_input(), None).fps_cap, 60);
+        config.performance.idle_fps = 60;
+        config.fps_cap = 30;
+        assert_eq!(effective_state(&config, &idle_input(), None).fps_cap, 30);
+        config.performance.idle_fps = 0;
+        assert_eq!(effective_state(&config, &idle_input(), None).fps_cap, 1);
+        config.performance.idle_fps = 999;
+        config.fps_cap = 240;
+        assert_eq!(effective_state(&config, &idle_input(), None).fps_cap, 60);
+    }
+
+    #[test]
+    fn idle_fps_combines_with_throttle_rules_by_minimum() {
+        let mut config = Config {
+            fps_cap: 90,
+            ..Config::default()
+        };
+        config.performance.idle_fps = 15;
+        config
+            .rules
+            .apps
+            .push(rule("browser.exe", "", AppAction::Throttle(20)));
+        let browser = app("browser.exe", "");
+        // Throttle 20 beats idle 15? No: minimum of both = 15.
+        assert_eq!(
+            effective_state(&config, &idle_input(), Some(&browser)).fps_cap,
+            15
+        );
+        // A lower throttle rule wins while idle.
+        config
+            .rules
+            .apps
+            .push(rule("other.exe", "", AppAction::Throttle(8)));
+        assert_eq!(
+            effective_state(&config, &idle_input(), Some(&app("other.exe", ""))).fps_cap,
+            10,
+            "throttle clamps to 10, then min(90, 10, 15) = 10"
+        );
+        // Idle cap also applies to a Play rule.
+        config
+            .rules
+            .apps
+            .push(rule("game.exe", "", AppAction::Play));
+        assert_eq!(
+            effective_state(&config, &idle_input(), Some(&app("game.exe", ""))).fps_cap,
+            15
+        );
+    }
+
+    #[test]
     fn playback_settings_apply_overrides_over_global_options() {
         let mut config = Config::default();
         config.display.fit = Fit::Contain;
         config.display.brightness = 0.8;
+        config.display.align_x = -0.5;
+        config.display.align_y = 0.25;
+        config.display.saturation = 1.3;
+        config.display.contrast = 0.9;
+        config.display.hdr = true;
         config.performance.gpu = GpuPreference::LowPower;
         config.performance.reduced_motion = true;
         config.overrides.insert(
@@ -358,6 +480,11 @@ mod tests {
         assert_eq!(s.gpu, GpuPreference::LowPower);
         assert!(s.reduced_motion);
         assert_eq!(s.source_rect, [0.5, 0.0, 1.0, 1.0]);
+        assert!((s.align_x + 0.5).abs() < 1e-6);
+        assert!((s.align_y - 0.25).abs() < 1e-6);
+        assert!((s.saturation - 1.3).abs() < 1e-6);
+        assert!((s.contrast - 0.9).abs() < 1e-6);
+        assert!(s.hdr);
 
         // Wallpapers without overrides inherit global options; video is muted by default.
         let plain = playback_settings(&config, Some("moon"), None);
@@ -369,6 +496,12 @@ mod tests {
         assert_eq!(plain.source_rect, [0.0, 0.0, 1.0, 1.0]);
         assert_eq!(plain.gpu, GpuPreference::LowPower);
         assert!(plain.reduced_motion);
+        // Global colour/alignment/HDR settings are not overridden per wallpaper.
+        assert!((plain.align_x + 0.5).abs() < 1e-6);
+        assert!((plain.align_y - 0.25).abs() < 1e-6);
+        assert!((plain.saturation - 1.3).abs() < 1e-6);
+        assert!((plain.contrast - 0.9).abs() < 1e-6);
+        assert!(plain.hdr);
 
         // No wallpaper id (nothing assigned) still yields valid global settings.
         let idle = playback_settings(&config, None, None);

@@ -27,7 +27,9 @@ pub mod resolve;
 pub mod retry;
 pub mod rules;
 
-pub use effective::{effective_state, playback_settings, EffectiveState, PlaybackSettings};
+pub use effective::{
+    effective_state, playback_settings, EffectiveState, PlaybackSettings, IDLE_AFTER_SECS,
+};
 pub use pause::{evaluate_pause, PauseInput, PauseReason};
 pub use playlist::PlaylistPlan;
 pub use resolve::{

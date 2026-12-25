@@ -7,6 +7,7 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
     DESKTOP_SWITCHDESKTOP,
@@ -14,6 +15,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -241,4 +243,32 @@ pub fn on_battery() -> bool {
     // SAFETY: plain out-structure query.
     let ok = unsafe { GetSystemPowerStatus(&mut status) }.is_ok();
     ok && status.ACLineStatus == 0
+}
+
+/// Seconds since the last keyboard or mouse input in this session. Uses the
+/// wrapping subtraction of two millisecond tick counts, so it stays correct
+/// across the 49-day tick wrap. `None` when Windows refuses the query.
+pub fn seconds_since_last_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: plain out-structure query on a stack LASTINPUTINFO.
+    let ok = unsafe { GetLastInputInfo(&mut info) }.as_bool();
+    if !ok {
+        return None;
+    }
+    // SAFETY: GetTickCount takes no arguments and cannot fail.
+    let now = unsafe { GetTickCount() };
+    Some(now.wrapping_sub(info.dwTime) / 1000)
+}
+
+/// True when the machine has had no keyboard or mouse input for at least
+/// `threshold_secs` seconds. A failed probe returns `false`, so the host never
+/// slows wallpapers down because a query failed.
+pub fn machine_idle(threshold_secs: u32) -> bool {
+    match seconds_since_last_input() {
+        Some(elapsed) => elapsed >= threshold_secs,
+        None => false,
+    }
 }

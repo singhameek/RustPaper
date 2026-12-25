@@ -280,6 +280,10 @@ impl MonitorShared {
 fn apply_settings(control: &PlaybackControl, settings: &PlaybackSettings) {
     control.set_fit(settings.fit);
     control.set_brightness(settings.brightness);
+    control.set_alignment(settings.align_x, settings.align_y);
+    control.set_saturation(settings.saturation);
+    control.set_contrast(settings.contrast);
+    control.set_hdr(settings.hdr);
     control.set_gpu(settings.gpu);
     control.set_reduced_motion(settings.reduced_motion);
     control.set_rate(settings.rate);
@@ -1025,6 +1029,9 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
         let session_locked = probes::session_locked();
         let on_battery = probes::on_battery();
         let foreground = probes::foreground_app();
+        // No keyboard or mouse input for a minute: wallpapers keep playing
+        // but drop to `performance.idle_fps`.
+        let machine_idle = probes::machine_idle(crate::effective::IDLE_AFTER_SECS);
         let now = Instant::now();
         let mut pause_now: Vec<(String, bool)> = Vec::with_capacity(workers.len());
         let mut active_timers: Vec<String> = Vec::with_capacity(workers.len());
@@ -1075,13 +1082,16 @@ pub fn run(config_path: &Path) -> Result<(), HostError> {
             } else {
                 windows::Win32::Foundation::HWND::default()
             };
-            let covered_by_window = config.performance.pause_on_covered
-                && probes::covered_by_window(&worker.monitor);
+            // The probe is needed even when `pause_on_covered` is off: a
+            // covered monitor still drops to `performance.idle_fps`. The
+            // pause itself is gated inside `effective_state`.
+            let covered_by_window = probes::covered_by_window(&worker.monitor);
             let input = PauseInput {
                 fullscreen_on_monitor: probes::fullscreen_on_monitor(&worker.monitor, own_hwnd),
                 session_locked,
                 on_battery,
                 covered_by_window,
+                machine_idle,
             };
             let state = effective_state(&config, &input, foreground.as_ref());
             worker.shared.paused.store(state.paused, Ordering::Relaxed);

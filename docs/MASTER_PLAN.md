@@ -256,3 +256,51 @@ behaviour as "compile-checked, not run on Windows" until the owner runs it on a 
 - First workstreams started in this pass: W3 (fe-web clippy + CSS animation/transition/calc
   fixes), W1 (host lifecycle audit/fixes), W2 (video pure helpers), W4 (scene writer/particles
   groundwork), W9/W10 (UI shell + CLI/docs fixes). Results are recorded when the pass closes.
+
+### N1 — 2026-12-25/26 night pass (continuation chat)
+
+The previous chat stopped at a disk limit; its uncommitted tree was recovered from the
+workspace snapshot ref `bea076f` and committed as `a2e8fc0` (audit, master plan, flaky
+`fe-pkg` test fix, clippy fixes, early `PlaybackControl`/rules/playlist groundwork). Disk at
+restart: 16 GB free, tree 3.6 MB, no `target/` to clean. The toolchain was reinstalled
+(Rust 1.101.0 + clippy + `x86_64-pc-windows-gnu` + `x86_64-pc-windows-msvc`).
+
+- `d737eda` — **fe-core contract bump**: config v2 (`playlists`, `display`, `performance`,
+  `audio`, `rules`, `desktop`, `theme`, `overrides`), `Fit`, `GpuPreference`, app rules /
+  schedules / opt-in local weather rule, `Playlist` model with tag/type filters and
+  deterministic pick, `PlaybackControl` rate/volume/seek/fit/brightness, application
+  wallpapers (`ApplicationTarget`), `.pkg` scene import and `.rpkg` share bundles.
+  `fe-core`: 64 tests, clippy clean. `fe-pkg`: 21 tests, clippy clean.
+- `7665afe` — fe-core: `MultiMonitorMode` (independent/clone/span), `PlaybackControl` GPU
+  preference, reduced motion and span source-rect controls. 65 tests, clippy clean.
+- `1d0c60f` — **W4 scene** (particles, 5x7 text layers, pulse/tint/bloom/blur/twist/wave/
+  shake effects, parallax, audio bands, WGSL custom-shader validation + wgpu pipeline,
+  `SceneDocument::to_json`; 56 tests, headless `docs/screenshots/scene-particles.png`),
+  **W3 web** (CSS `@keyframes`/animations, transitions, `calc()`, local `@font-face`,
+  `prefers-reduced-motion`/`matchMedia`, software WebGL 1 subset with GLSL ES interpreter and
+  triangle rasteriser; 113 tests, headless `docs/screenshots/web-demo.png`), **W2/W6 media**
+  (video rate/seek/volume audio thread/GIF/fit/brightness/GPU/reduced motion/span crop,
+  application capture via GDI BitBlt + window matching, audio capture config with loopback,
+  microphone, both, gain, smoothing, device listing; fe-video 32 tests, fe-audio 15 tests).
+  Clippy clean; Windows gnu + msvc checks clean for all three.
+- `db03629` — **W1 host** (`resolve_for_monitor` for independent/clone/span + playlists +
+  schedules + weather, `effective_state` with per-app Pause/Play/Throttle and covered-window
+  pause, Windows foreground and covered-window probes, daemon wiring for all v2 settings,
+  audio capture restart, application dispatch; 37 tests), **W4b/W9 UI** (pages Playlists,
+  Audio, Performance, Customise, Editor, About; scene editor model with layers, particles,
+  effects, keyframe timeline and save/reopen; desktop extras with tray, autostart, hotkeys,
+  crash log and last-known-good recovery — Windows parts compile-checked only; tag filter;
+  profiles/settings export-import; regenerated nine UI snapshots; 53 tests), **W7/W10 CLI +
+  docs** (`share`, `playlist`, `settings`, `profile`, `weather`, `doctor`, CLI integration
+  tests, `docs/FORMATS.md`, refreshed `README.md` and `docs/PLAN_DEVIATIONS.md`).
+
+Gate results for this pass are recorded in the next section once the integration run
+finishes (`/tmp/gate.log`): workspace tests, workspace clippy `-D warnings`, and both
+Windows target checks.
+
+Remaining gaps after this pass (reported honestly): Windows runtime behaviour is
+compile-checked only (no Windows/GPU/display in this VM); WebGL is a CPU subset; scene
+`bloom`/`blur`/`twist`/`wave` are CPU-only; application capture is GDI `BitBlt`, not
+Windows Graphics Capture; `.tex` textures, CSS grid, ES modules, `<video>`/`<audio>` web
+elements, HDR/colour plumbing to the presenters, and playback-speed-synced video audio
+are not implemented.

@@ -15,7 +15,7 @@ The screenshots above are rendered at 1440×900 from the real egui UI code by th
 
 ## Status
 
-**v0.2.0-nightly — night pass of 2026-12-25/26.** The single `rustpaper` executable contains the library window, the CLI and the Windows host daemon. All engines, the `config.json` version 2 model, playlists, automation rules, the scene editor, the share-bundle format and the new CLI commands are implemented and unit-tested on Linux; the Windows-only code is compile-checked for `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`.
+**v0.1.0 + night pass of 2026-12-25/26 (nightly build).** The single `rustpaper` executable contains the library window, the CLI and the Windows host daemon. All engines, the `config.json` version 2 model, playlists, automation rules, the scene editor, the share-bundle format and the new CLI commands are implemented and unit-tested on Linux; the Windows-only code is compile-checked for `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`.
 
 > **Honest scope note:** this build was produced in a Linux VM without Windows, a GPU or a display server. Everything Windows-only — the WorkerW/Progman host, Media Foundation video, WASAPI loopback and microphone capture, the built-in web engine's Win32 window and wgpu presentation, application capture, the tray icon, global hotkeys and wgpu presentation on a real GPU — is **compile-checked but has not been run on Windows yet**. See [Verification](#verification) for what was actually executed.
 

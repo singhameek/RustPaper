@@ -14,8 +14,12 @@ use boa_engine::{Context, Finalize, JsString, JsValue, NativeFunction, Source, T
 use serde_json::{json, Value};
 use tiny_skia::{IntSize, Pixmap};
 
+use crate::animation::{
+    any_animation_running, apply_animation_layer, Keyframes, Stylesheet, TransitionState,
+};
 use crate::canvas::{Canvas, ImageAsset, MAX_CANVAS_DIMENSION};
-use crate::css::{compute_styles, parse_stylesheet, ComputedStyle};
+use crate::css::{compute_styles, parse_stylesheet_full, ComputedStyle};
+use crate::webgl::GlContext;
 use crate::html::{Dom, NodeId, NodeKind};
 use crate::prelude::PRELUDE_JS;
 use crate::render::{normalize_url, RenderCtx};
@@ -48,6 +52,8 @@ pub struct FrameOutcome {
     pub raf: bool,
     /// Earliest deadline (milliseconds on the virtual clock) of a pending timer.
     pub next_timer_ms: Option<f64>,
+    /// True while a CSS animation or transition needs repaints.
+    pub css_animating: bool,
 }
 
 struct HostState {
@@ -69,6 +75,26 @@ struct HostState {
     canvas_bytes: usize,
     image_bytes: usize,
     warned_canvas_budget: bool,
+    /// Motion preference: enables `prefers-reduced-motion: reduce`.
+    reduced_motion: bool,
+    /// Virtual clock in milliseconds (set by every frame tick).
+    now_ms: f64,
+    /// Keyframes collected from `<style>` blocks.
+    keyframes: BTreeMap<String, Keyframes>,
+    /// Styles before CSS animations/transitions.
+    base_styles: Vec<Option<ComputedStyle>>,
+    /// Running CSS transitions.
+    transitions: TransitionState,
+    /// True when the animated style layer must be recomputed.
+    styles_stale: bool,
+    /// Time at which the animated styles were computed.
+    styles_time: f64,
+    /// True while CSS animations or transitions need ticks.
+    css_animating: bool,
+    /// `@font-face` rules already loaded into the font registry.
+    loaded_font_faces: HashSet<String>,
+    /// WebGL contexts keyed by canvas id.
+    gl: HashMap<u32, GlContext>,
 }
 
 fn node_id(req: &Value, key: &str) -> Option<NodeId> {
@@ -249,6 +275,16 @@ impl HostState {
             canvas_bytes: 0,
             image_bytes: 0,
             warned_canvas_budget: false,
+            reduced_motion: false,
+            now_ms: 0.0,
+            keyframes: BTreeMap::new(),
+            base_styles: Vec::new(),
+            transitions: TransitionState::default(),
+            styles_stale: true,
+            styles_time: 0.0,
+            css_animating: false,
+            loaded_font_faces: HashSet::new(),
+            gl: HashMap::new(),
         }
     }
 
@@ -451,40 +487,134 @@ impl HostState {
         }
     }
 
-    fn ensure_styles(&mut self) {
-        if !self.layout_dirty {
+    /// Loads a local font file for an `@font-face` rule into the font
+    /// registry. Missing, escaping or unsupported files are logged and skipped.
+    fn load_font_face(&mut self, family: &str, src: &str) {
+        let rel = src.replace('\\', "/");
+        if rel.to_ascii_lowercase().starts_with("http:")
+            || rel.to_ascii_lowercase().starts_with("https:")
+            || rel.starts_with("//")
+        {
+            log::warn!("fe-web: @font-face url must be a local file in the wallpaper folder: {src}");
             return;
         }
-        self.layout_dirty = false;
-        self.rects_cache = None;
-        let vp = (self.viewport.0 as f32, self.viewport.1 as f32);
-        let mut rules = Vec::new();
-        for css in self.dom.collect_styles() {
-            rules.extend(parse_stylesheet(&css, vp));
+        let Some(path) = resolve_asset(&self.folder, &rel) else {
+            log::warn!("fe-web: @font-face font is missing or outside the wallpaper folder: {src}");
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("fe-web: cannot read @font-face font {src}: {e}");
+                return;
+            }
+        };
+        if !crate::fonts::register_custom_font(family, bytes) {
+            log::warn!("fe-web: @font-face font {src} is not a usable TrueType/OpenType font");
         }
-        self.styles = compute_styles(&self.dom, &rules, self.viewport);
-        self.ensure_canvas_elements();
+    }
 
-        // Preload images referenced from HTML and CSS so layout and painting
-        // can use them synchronously.
-        let mut urls: Vec<String> = Vec::new();
-        let mut all = Vec::new();
-        self.dom.walk_elements(self.dom.root, &mut |id| all.push(id));
-        for id in all {
-            if self.dom.tag(id) == Some("img") {
-                if let Some(src) = self.dom.attr(id, "src") {
-                    urls.push(src.to_string());
+    fn ensure_styles(&mut self) {
+        if self.layout_dirty {
+            self.layout_dirty = false;
+            self.rects_cache = None;
+            let vp = (self.viewport.0 as f32, self.viewport.1 as f32);
+            let mut sheet = Stylesheet::default();
+            for css in self.dom.collect_styles() {
+                let parsed = parse_stylesheet_full(&css, vp, self.reduced_motion);
+                sheet.rules.extend(parsed.rules);
+                sheet.font_faces.extend(parsed.font_faces);
+                for (name, kf) in parsed.keyframes {
+                    sheet.keyframes.insert(name, kf);
                 }
             }
+            let faces = sheet.font_faces.clone();
+            for face in faces {
+                if self
+                    .loaded_font_faces
+                    .insert(format!("{}|{}", face.family, face.src))
+                {
+                    self.load_font_face(&face.family, &face.src);
+                }
+            }
+            self.keyframes = sheet.keyframes;
+            let new_base = compute_styles(&self.dom, &sheet.rules, self.viewport);
+            self.transitions
+                .on_base_change(&self.base_styles, &new_base, self.now_ms);
+            self.base_styles = new_base;
+            self.styles_stale = true;
+            self.ensure_canvas_elements();
         }
-        for style in self.styles.iter().flatten() {
-            if let Some(crate::css::BackgroundImage::Url(u)) = &style.background_image {
-                urls.push(u.clone());
+        if self.styles_stale || (self.css_animating && self.styles_time != self.now_ms) {
+            let vp = (self.viewport.0 as f32, self.viewport.1 as f32);
+            let (styles, animating) = apply_animation_layer(
+                &self.base_styles,
+                &self.keyframes,
+                &mut self.transitions,
+                self.now_ms,
+                16.0,
+                vp,
+            );
+            self.styles = styles;
+            self.styles_time = self.now_ms;
+            self.styles_stale = false;
+            self.css_animating = animating;
+            self.rects_cache = None;
+
+            // Preload images referenced from HTML and CSS so layout and painting
+            // can use them synchronously.
+            let mut urls: Vec<String> = Vec::new();
+            let mut all = Vec::new();
+            self.dom.walk_elements(self.dom.root, &mut |id| all.push(id));
+            for id in all {
+                if self.dom.tag(id) == Some("img") {
+                    if let Some(src) = self.dom.attr(id, "src") {
+                        urls.push(src.to_string());
+                    }
+                }
+            }
+            for style in self.styles.iter().flatten() {
+                if let Some(crate::css::BackgroundImage::Url(u)) = &style.background_image {
+                    urls.push(u.clone());
+                }
+            }
+            for url in urls {
+                let _ = self.load_image(&url);
             }
         }
-        for url in urls {
-            let _ = self.load_image(&url);
+    }
+
+    /// True when any CSS animation or transition still needs time ticks at
+    /// `time_ms`.
+    fn css_running_at(&self, time_ms: f64) -> bool {
+        any_animation_running(&self.base_styles, time_ms) || self.transitions.is_active(time_ms)
+    }
+
+    /// Advances the CSS clock to `now_ms`. Returns true while CSS animations or
+    /// transitions keep repainting.
+    fn set_time(&mut self, now_ms: f64) -> bool {
+        if (now_ms - self.now_ms).abs() < 1e-9 {
+            return self.css_animating;
         }
+        let was = self.css_animating;
+        self.now_ms = now_ms;
+        let active = self.layout_dirty || self.css_running_at(now_ms);
+        if active || was {
+            self.styles_stale = true;
+            self.rects_cache = None;
+            self.repaint = true;
+        }
+        self.css_animating = active;
+        active
+    }
+
+    /// Sets the reduced-motion preference and reparses media queries.
+    fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.reduced_motion == reduced {
+            return;
+        }
+        self.reduced_motion = reduced;
+        self.mark_dirty();
     }
 
     fn ensure_rects(&mut self) {
@@ -870,6 +1000,52 @@ impl HostState {
                 self.repaint = true;
                 result
             }
+            "gl" => {
+                let Some(cid) = node_u32(&req, "id") else {
+                    return Value::Null;
+                };
+                let method = req.get("m").and_then(|v| v.as_str()).unwrap_or("");
+                let mut args = req
+                    .get("a")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                // Resolve image sources for texImage2D before borrowing the GL
+                // context, so the texture reads the same decoded pixels that
+                // <img> elements use.
+                if method == "texImage2D" {
+                    if let Some(src) = args.get_mut(3).and_then(|v| v.as_object_mut()) {
+                        if let Some(url) = src
+                            .get("src")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                        {
+                            match self.load_image(&url) {
+                                Some((img, w, h)) => {
+                                    src.remove("src");
+                                    src.insert("img".into(), json!(img));
+                                    src.insert("width".into(), json!(w));
+                                    src.insert("height".into(), json!(h));
+                                }
+                                None => {
+                                    src.insert("failed".into(), json!(true));
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(mut canvas) = self.canvases.remove(&cid) else {
+                    return Value::Null;
+                };
+                self.gl.entry(cid).or_default();
+                let result = match self.gl.get_mut(&cid) {
+                    Some(gl) => gl.apply(method, &args, &mut canvas, &self.images, &self.canvases),
+                    None => Value::Null,
+                };
+                self.canvases.insert(cid, canvas);
+                self.repaint = true;
+                result
+            }
             "image" => {
                 let src = req.get("src").and_then(|v| v.as_str()).unwrap_or("");
                 match self.load_image(src) {
@@ -966,6 +1142,7 @@ impl WebEngine {
                 "w": h.viewport.0,
                 "h": h.viewport.1,
                 "title": h.dom.title,
+                "reducedMotion": h.reduced_motion,
                 "html": h.dom.serialize_tree(h.dom.root),
             })
         };
@@ -1119,8 +1296,22 @@ impl WebEngine {
         self.host_event("audio", &Value::Array(values).to_string());
     }
 
-    /// Runs timers and animation-frame callbacks for the virtual time `now_ms`.
+    /// Sets the reduced-motion preference. CSS `@media (prefers-reduced-motion:
+    /// reduce)` rules and the `matchMedia` JS API follow this flag.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.host.borrow_mut().set_reduced_motion(reduced);
+        self.host_event("reducedMotion", &json!({ "reduce": reduced }).to_string());
+    }
+
+    /// True while a CSS animation or transition needs repaints.
+    pub fn css_animating(&self) -> bool {
+        self.host.borrow().css_animating
+    }
+
+    /// Runs timers, animation-frame callbacks and CSS animations for the
+    /// virtual time `now_ms`.
     pub fn frame(&mut self, now_ms: f64) -> FrameOutcome {
+        let css_animating = self.host.borrow_mut().set_time(now_ms);
         let value = match call_global(
             &mut self.context,
             "__rpFrame",
@@ -1130,7 +1321,10 @@ impl WebEngine {
             Err(err) => {
                 self.errors += 1;
                 log::warn!("fe-web: {err}");
-                return FrameOutcome::default();
+                return FrameOutcome {
+                    css_animating,
+                    ..FrameOutcome::default()
+                };
             }
         };
         self.context.run_jobs();
@@ -1139,6 +1333,7 @@ impl WebEngine {
         FrameOutcome {
             raf: parsed.get("raf").and_then(|v| v.as_bool()).unwrap_or(false),
             next_timer_ms: parsed.get("nextTimer").and_then(|v| v.as_f64()),
+            css_animating: css_animating || self.host.borrow().css_animating,
         }
     }
 
@@ -1945,5 +2140,309 @@ mod tests {
         // assigning the listener later must replay both.
         engine.frame(10.0);
         assert_eq!(engine.dom_summary(), "mode=dark fps=60");
+    }
+
+    #[test]
+    fn css_animation_advances_with_engine_time() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; height: 100%; background: rgb(255, 255, 255); }
+              @keyframes slide { from { left: 0px; opacity: 1; } to { left: 120px; opacity: 1; } }
+              #box { position: absolute; top: 10px; left: 0px; width: 30px; height: 30px; background: rgb(200, 30, 30); animation: slide 1000ms linear infinite; }
+            </style></head><body><div id="box"></div></body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 60))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let start = engine.render();
+        assert_eq!(pixel(&start, 10, 20)[0], 200, "the box starts at the left edge");
+        assert_eq!(pixel(&start, 100, 20), [255, 255, 255, 255]);
+
+        let outcome = engine.frame(500.0);
+        assert!(outcome.css_animating, "a running CSS animation keeps the frame loop busy");
+        let mid = engine.render();
+        let mid_px = pixel(&mid, 70, 20);
+        assert!(
+            mid_px[0] > 150 && mid_px[1] < 90,
+            "box moved to the middle at 500 ms: {mid_px:?}"
+        );
+        assert_eq!(
+            pixel(&mid, 10, 20),
+            [255, 255, 255, 255],
+            "the old position is clear again"
+        );
+
+        // One full cycle plus 400 ms: the animation wraps around.
+        let outcome = engine.frame(1400.0);
+        assert!(outcome.css_animating);
+        let later = engine.render();
+        assert_eq!(pixel(&later, 115, 20), [255, 255, 255, 255]);
+        let later_px = pixel(&later, 60, 20);
+        assert!(later_px[0] > 150 && later_px[1] < 90, "{later_px:?}");
+    }
+
+    #[test]
+    fn css_transition_interpolates_after_script_style_change() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; height: 100%; background: rgb(255, 255, 255); }
+              #box { width: 40px; height: 40px; background: rgb(0, 0, 0); opacity: 0; transition: opacity 400ms linear; }
+            </style></head><body><div id="box"></div><script>
+              var started = false;
+              function tick(t) {
+                if (!started && t >= 100) {
+                  started = true;
+                  document.getElementById('box').style.opacity = '1';
+                }
+                requestAnimationFrame(tick);
+              }
+              requestAnimationFrame(tick);
+            </script></body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (100, 60))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        engine.frame(0.0);
+        assert_eq!(pixel(&engine.render(), 20, 20), [255, 255, 255, 255]);
+
+        // At t = 100 ms the page sets opacity: 1. The transition starts there.
+        engine.frame(100.0);
+        assert_eq!(
+            pixel(&engine.render(), 20, 20),
+            [255, 255, 255, 255],
+            "the transition has not advanced yet"
+        );
+        engine.frame(300.0);
+        let mid = pixel(&engine.render(), 20, 20);
+        assert!(
+            mid[0] > 80 && mid[0] < 175 && mid[0] == mid[1],
+            "halfway through the opacity transition the box is mid grey: {mid:?}"
+        );
+        engine.frame(600.0);
+        let end = pixel(&engine.render(), 20, 20);
+        assert_eq!(end, [0, 0, 0, 255], "the transition ends at the target style");
+        assert!(!engine.css_animating(), "no animation left after the transition ends");
+    }
+
+    #[test]
+    fn reduced_motion_switches_media_query_and_match_media() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; height: 100%; background: rgb(255, 255, 255); }
+              #box { width: 20px; height: 20px; background: rgb(0, 0, 0); }
+              @media (prefers-reduced-motion: reduce) { #box { opacity: 0.25; } }
+            </style></head><body><div id="box"></div><div id="d"></div><script>
+              function tick() {
+                document.getElementById('d').textContent = String(matchMedia('(prefers-reduced-motion: reduce)').matches);
+                requestAnimationFrame(tick);
+              }
+              requestAnimationFrame(tick);
+            </script></body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (60, 40))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        engine.frame(16.0);
+        assert_eq!(engine.dom_summary(), "false");
+        assert_eq!(pixel(&engine.render(), 10, 10), [0, 0, 0, 255]);
+
+        engine.set_reduced_motion(true);
+        engine.frame(32.0);
+        assert_eq!(
+            engine.dom_summary(),
+            "true",
+            "matchMedia follows the reduced-motion flag"
+        );
+        let px = pixel(&engine.render(), 10, 10);
+        assert!(px[0] > 170 && px[0] < 210, "the media query applied opacity 0.25: {px:?}");
+
+        engine.set_reduced_motion(false);
+        engine.frame(48.0);
+        assert_eq!(engine.dom_summary(), "false");
+        assert_eq!(pixel(&engine.render(), 10, 10), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn webgl_page_draws_through_the_js_facade() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; background: rgb(0, 0, 0); }
+              canvas { display: block; }
+            </style></head><body>
+            <canvas id="c" width="64" height="64"></canvas>
+            <div id="s"></div>
+            <script>
+              var out = document.getElementById('s');
+              var gl = document.getElementById('c').getContext('webgl');
+              if (!gl) { out.textContent = 'no-webgl'; }
+              else {
+                var vs = gl.createShader(gl.VERTEX_SHADER);
+                gl.shaderSource(vs, 'attribute vec2 aPos; attribute vec3 aCol; varying vec3 vCol; void main() { gl_Position = vec4(aPos, 0.0, 1.0); vCol = aCol; }');
+                gl.compileShader(vs);
+                var fs = gl.createShader(gl.FRAGMENT_SHADER);
+                gl.shaderSource(fs, 'precision mediump float; varying vec3 vCol; uniform float uGain; void main() { gl_FragColor = vec4(vCol * uGain, 1.0); }');
+                gl.compileShader(fs);
+                var prog = gl.createProgram();
+                gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+                gl.linkProgram(prog);
+                var ok = gl.getProgramParameter(prog, gl.LINK_STATUS);
+                gl.useProgram(prog);
+                var buf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+                gl.bufferData(gl.ARRAY_BUFFER, [-1, -1, 1, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1], gl.STATIC_DRAW);
+                var aPos = gl.getAttribLocation(prog, 'aPos');
+                var aCol = gl.getAttribLocation(prog, 'aCol');
+                gl.enableVertexAttribArray(aPos);
+                gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 20, 0);
+                gl.enableVertexAttribArray(aCol);
+                gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 20, 8);
+                gl.uniform1f(gl.getUniformLocation(prog, 'uGain'), 1.0);
+                gl.viewport(0, 0, 64, 64);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                out.textContent = ok ? 'linked' : 'link-failed';
+              }
+            </script></body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (64, 64))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "linked");
+        let pixmap = engine.render();
+        let bl = pixel(&pixmap, 8, 55);
+        let br = pixel(&pixmap, 50, 58);
+        let tl = pixel(&pixmap, 8, 8);
+        assert!(bl[0] > 150 && bl[1] < 60, "bottom-left red: {bl:?}");
+        assert!(br[1] > 150 && br[0] < 60, "bottom-right green: {br:?}");
+        assert!(tl[2] > 150 && tl[0] < 60, "top-left blue: {tl:?}");
+    }
+
+    #[test]
+    fn renders_web_demo_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #06080f; color: #e8eefc; font-family: sans-serif; }
+              #sky { position: absolute; left: 0; top: 0; width: 100%; height: 100%; background: linear-gradient(160deg, #0b1026 0%, #1b2a5e 45%, #3a1c71 100%); }
+              @keyframes drift {
+                0% { transform: translate(0px, 0px) rotate(0deg); opacity: 0.35; }
+                50% { transform: translate(-140px, 70px) rotate(24deg); opacity: 0.9; }
+                100% { transform: translate(0px, 0px) rotate(0deg); opacity: 0.35; }
+              }
+              .orb { position: absolute; border-radius: 50%; left: 120px; top: 110px; width: 400px; height: 400px; background: radial-gradient(circle at 35% 35%, #ffd36e 0%, #ff7a3c 45%, rgba(255, 60, 90, 0) 72%); animation: drift 6s ease-in-out infinite; }
+              .orb2 { position: absolute; border-radius: 50%; left: 560px; top: 80px; width: 300px; height: 300px; background: radial-gradient(circle at 40% 40%, #7cf7ff 0%, #2f6bff 45%, rgba(20, 20, 90, 0) 74%); animation: drift 9s ease-in-out 1200ms infinite reverse; }
+              #badge { position: absolute; left: 64px; top: 560px; padding: 18px 26px; border-radius: 18px; background: rgba(8, 12, 24, 0.72); font-size: 42px; font-weight: bold; letter-spacing: 1px; }
+              #sub { position: absolute; left: 66px; top: 652px; font-size: 20px; color: #9fb2d8; }
+              #gl { position: absolute; left: 756px; top: 150px; width: 460px; height: 360px; display: block; border-radius: 24px; }
+              #bars { position: absolute; left: 756px; top: 548px; width: 460px; height: 96px; display: block; }
+            </style></head><body>
+              <div id="sky"></div>
+              <div class="orb"></div>
+              <div class="orb2"></div>
+              <canvas id="gl" width="230" height="180"></canvas>
+              <canvas id="bars" width="460" height="96"></canvas>
+              <div id="badge">RUSTPAPER WEB ENGINE</div>
+              <div id="sub">CSS animation | Canvas 2D | WebGL 1 subset | no WebView2</div>
+              <script>
+                // WebGL: animated plasma disc on a full-screen quad.
+                var gl = document.getElementById('gl').getContext('webgl');
+                var uTime = 0;
+                if (gl) {
+                  var vs = gl.createShader(gl.VERTEX_SHADER);
+                  gl.shaderSource(vs, 'attribute vec2 aPos; varying vec2 vUv; void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }');
+                  gl.compileShader(vs);
+                  var fs = gl.createShader(gl.FRAGMENT_SHADER);
+                  gl.shaderSource(fs, 'precision mediump float; varying vec2 vUv; uniform float uTime; void main() { vec2 p = vUv - vec2(0.5); float r = length(p); float a = atan(p.y, p.x); float ring = 0.5 + 0.5 * sin(r * 30.0 - uTime * 2.0 + a * 3.0); vec3 col = mix(vec3(0.08, 0.05, 0.30), vec3(0.30, 0.88, 1.0), ring); col = col * (1.15 - r * 1.2) + vec3(1.0, 0.45, 0.2) * (0.30 + 0.30 * sin(uTime + r * 14.0)); gl_FragColor = vec4(col, 1.0); }');
+                  gl.compileShader(fs);
+                  var prog = gl.createProgram();
+                  gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+                  gl.linkProgram(prog);
+                  gl.useProgram(prog);
+                  var buf = gl.createBuffer();
+                  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+                  gl.bufferData(gl.ARRAY_BUFFER, [-1, -1, 1, -1, -1, 1, 1, 1], gl.STATIC_DRAW);
+                  var aPos = gl.getAttribLocation(prog, 'aPos');
+                  gl.enableVertexAttribArray(aPos);
+                  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+                  var uLoc = gl.getUniformLocation(prog, 'uTime');
+                  function paintGl(t) {
+                    uTime = t / 1000;
+                    gl.viewport(0, 0, 230, 180);
+                    gl.clearColor(0.02, 0.03, 0.08, 1.0);
+                    gl.clear(gl.COLOR_BUFFER_BIT);
+                    gl.uniform1f(uLoc, uTime);
+                    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                  }
+                  window.__paintGl = paintGl;
+                }
+                // Canvas 2D: a small spectrum-style bar chart.
+                var c2 = document.getElementById('bars');
+                var g2 = c2.getContext('2d');
+                g2.clearRect(0, 0, 460, 96);
+                for (var i = 0; i < 32; i++) {
+                  var h = 12 + 74 * Math.abs(Math.sin(i * 0.55 + 0.8));
+                  g2.fillStyle = i % 2 === 0 ? 'rgba(94, 242, 255, 0.9)' : 'rgba(255, 138, 76, 0.9)';
+                  g2.fillRect(6 + i * 14, 92 - h, 9, h);
+                }
+                g2.fillStyle = '#cfe0ff';
+                g2.font = 'bold 15px sans-serif';
+                g2.fillText('audio spectrum mock', 8, 18);
+                function tick(t) {
+                  if (window.__paintGl) window.__paintGl(t);
+                  requestAnimationFrame(tick);
+                }
+                if (window.__paintGl) window.__paintGl(0);
+                requestAnimationFrame(tick);
+              </script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (1280, 720))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let outcome = engine.frame(2600.0);
+        assert!(outcome.css_animating, "the CSS orb animation is running");
+        let pixmap = engine.render();
+        assert_eq!((pixmap.width(), pixmap.height()), (1280, 720));
+        let data = pixmap.data();
+        let opaque = data.chunks(4).filter(|p| p[3] == 255).count();
+        assert_eq!(opaque, 1280 * 720, "the page fills the whole frame");
+        // The WebGL disc has bright cyan/orange pixels in the middle.
+        let gl_center = pixel(&pixmap, 756 + 230, 150 + 180);
+        assert!(
+            gl_center[0] as u16 + gl_center[1] as u16 + gl_center[2] as u16 > 120,
+            "WebGL disc should be visible: {gl_center:?}"
+        );
+        // The badge box is drawn near the bottom-left.
+        let badge = pixel(&pixmap, 70, 590);
+        assert!(badge[0] < 90 && badge[1] < 90, "badge panel backdrop: {badge:?}");
+        // Write the proof image next to the other UI screenshots.
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-demo.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
     }
 }

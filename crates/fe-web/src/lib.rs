@@ -9,9 +9,12 @@
 //! `PlaybackControl::is_stopped()`. Other platforms get the pure bridge
 //! builders and an [`WebError::UnsupportedPlatform`] result.
 //!
-//! Network access, WebGL, audio/video elements and web fonts are not
-//! supported. Canvas 2D, DOM manipulation, CSS layout (block, inline, basic
-//! flexbox, absolute/fixed positioning) and local images are supported.
+//! Network access and `<audio>`/`<video>` media elements are not supported.
+//! Canvas 2D, DOM manipulation, CSS layout (block, inline, basic flexbox,
+//! absolute/fixed positioning), CSS `calc()`, `@keyframes` animations,
+//! transitions, local `@font-face` fonts, local images, and a software WebGL 1
+//! subset (GLSL ES interpreter + CPU triangle rasteriser) are supported.
+//! `prefers-reduced-motion` follows the host's reduced-motion setting.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,6 +22,7 @@ use std::path::Path;
 use fe_audio::AudioBus;
 use fe_core::PlaybackControl;
 
+mod animation;
 mod bridge;
 mod canvas;
 mod css;
@@ -27,12 +31,17 @@ mod fonts;
 mod html;
 mod prelude;
 mod render;
+mod webgl;
 
 #[cfg(windows)]
 mod present;
 #[cfg(windows)]
 mod windows_host;
 
+pub use animation::{
+    AnimationDirection, AnimationFill, AnimationSpec, FontFace, KeyframeStop, Keyframes,
+    Stylesheet, TimingFunction, TransitionSpec,
+};
 pub use bridge::{
     bridge_script, build_audio_script, build_general_property_script, build_user_property_script,
     general_properties_script,

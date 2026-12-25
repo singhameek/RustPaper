@@ -166,6 +166,7 @@ fn text_spec(style: &ComputedStyle) -> TextSpec {
         size: style.font_size,
         weight: style.font_weight,
         mono: style.mono,
+        family: style.font_family.clone(),
         letter_spacing: style.letter_spacing,
     }
 }
@@ -1805,10 +1806,13 @@ pub fn layout_rects(ctx: &RenderCtx<'_>) -> Vec<(NodeId, (f32, f32, f32, f32))> 
 pub fn hit_test(ctx: &RenderCtx<'_>, x: f32, y: f32) -> Option<NodeId> {
     let rects = layout_rects(ctx);
     for (node, (rx, ry, rw, rh)) in rects.iter().rev() {
-        if x >= *rx && x <= rx + rw && y >= *ry && y <= ry + rh {
-            if ctx.dom.nodes.get(*node).map(|n| n.is_element()).unwrap_or(false) {
-                return Some(*node);
-            }
+        if x >= *rx
+            && x <= rx + rw
+            && y >= *ry
+            && y <= ry + rh
+            && ctx.dom.nodes.get(*node).map(|n| n.is_element()).unwrap_or(false)
+        {
+            return Some(*node);
         }
     }
     None
@@ -2503,7 +2507,7 @@ mod tests {
 
     #[test]
     fn adjacent_inline_elements_do_not_gain_a_space() {
-        let spec = TextSpec { size: 20.0, weight: 400, mono: false, letter_spacing: 0.0 };
+        let spec = TextSpec { size: 20.0, weight: 400, mono: false, family: None, letter_spacing: 0.0 };
         let ab = fonts::measure("A", &spec) + fonts::measure("B", &spec);
         let space = fonts::measure(" ", &spec);
         assert!(space > 1.0);

@@ -201,6 +201,8 @@ pub(crate) fn run(
     }
     let initial = query_client_size(hwnd, (1280, 720));
     let mut engine = WebEngine::new(folder, entry_file, &options, initial)?;
+    let mut last_reduced_motion = control.reduced_motion();
+    engine.set_reduced_motion(last_reduced_motion);
     let mut presenter = create_presenter(hwnd, initial).map_err(WebError::from)?;
     log::info!(
         "web wallpaper started (built-in engine): {} ({}x{})",
@@ -237,6 +239,12 @@ pub(crate) fn run(
             last_fps_cap = fps_cap;
             audio_interval = Duration::from_secs_f64(1.0 / fps_cap.min(60) as f64);
             engine.host_event("generalProps", &json!({ "fps": fps_cap }).to_string());
+        }
+        let reduced_motion = control.reduced_motion();
+        if reduced_motion != last_reduced_motion {
+            last_reduced_motion = reduced_motion;
+            engine.set_reduced_motion(reduced_motion);
+            dirty = true;
         }
 
         if control.is_paused() && painted_once {
@@ -360,7 +368,7 @@ pub(crate) fn run(
         let t_ms = start.elapsed().as_secs_f64() * 1000.0;
         let outcome = engine.frame(t_ms);
         let repaint = engine.take_repaint();
-        if outcome.raf || repaint || dirty {
+        if outcome.raf || outcome.css_animating || repaint || dirty {
             let pixmap = engine.render();
             if presenter.size() != (pixmap.width(), pixmap.height()) {
                 // The surface and the engine viewport disagreed (for example a
@@ -379,7 +387,7 @@ pub(crate) fn run(
 
         // Frame pacing: run at the fps cap while animating, poll gently when idle.
         let elapsed = frame_started.elapsed();
-        let budget = if outcome.raf {
+        let budget = if outcome.raf || outcome.css_animating {
             Duration::from_secs_f64(1.0 / fps_cap as f64)
         } else {
             Duration::from_millis(8)

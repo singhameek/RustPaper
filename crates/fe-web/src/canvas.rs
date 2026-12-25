@@ -893,6 +893,7 @@ impl Canvas {
                     size: self.state.font_size,
                     weight: self.state.font_weight,
                     mono: self.state.font_mono,
+                    family: None,
                     letter_spacing: 0.0,
                 };
                 let width = fonts::measure(text, &spec);
@@ -939,6 +940,7 @@ impl Canvas {
                     size: self.state.font_size,
                     weight: self.state.font_weight,
                     mono: self.state.font_mono,
+                    family: None,
                     letter_spacing: 0.0,
                 };
                 let width = fonts::measure(text, &spec);

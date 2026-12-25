@@ -1,24 +1,38 @@
 //! RustPaper scene model, CPU reference renderer and wgpu runner.
 //!
-//! Scope of this first pass:
-//! - tolerant `scene.json` parsing from a `.pkg` or a folder,
-//! - a per-wallpaper compatibility report for unsupported layers/effects,
-//! - textured image layers rendered by a tested CPU compositor and by a wgpu
-//!   0.20 pipeline on Windows.
+//! Scope:
+//! - tolerant `scene.json` parsing from a `.pkg` or a folder, and a writer that
+//!   round-trips the same subset (used by the scene editor),
+//! - image, text (built-in 5x7 bitmap font) and particle layers,
+//! - layer effects: `pulse`, `tint`, `bloom`, `blur`, `twist`/`warp`,
+//!   `wave`/`water`, `shake`, applied by the CPU compositor,
+//! - layer timelines (`scale`, `alpha`, `rotation`), parallax, audio bands,
+//! - custom WGSL fragment shaders (validated, compiled by wgpu on the GPU with
+//!   fallback to the built-in pipeline),
+//! - a per-wallpaper compatibility report for anything unsupported.
 //!
-//! Not supported yet: `.tex` textures, text, particles, effects, puppet warp,
-//! timelines and SceneScript. Unsupported items never fail the whole scene; they
-//! are recorded in [`CompatibilityReport`].
+//! Not supported yet: `.tex` textures, puppet warp and SceneScript. Unsupported
+//! items never fail the whole scene; they are recorded in [`CompatibilityReport`].
 
 mod cpu;
 mod model;
 mod wgpu_runner;
+pub mod audio;
+pub mod particles;
+pub mod shader;
+pub mod text;
 
-pub use model::{CompatibilityReport, LayerKind, SceneDocument, SceneLayer};
+pub use audio::{band_level, band_range, low_level, overall_level, BAND_NAMES};
+pub use model::{
+    canonical_effect, timeline_value, CompatibilityReport, EffectSpec, Keyframe, LayerKind,
+    SceneDocument, SceneLayer, TextSpec, DEFAULT_FONT_SIZE, MAX_KEYFRAMES, SUPPORTED_EFFECTS,
+};
+pub use particles::{Particle, ParticleSpec};
+pub use shader::{validate_wgsl, ValidatedShader};
 
 use std::path::Path;
 
-use fe_audio::AudioBus;
+use fe_audio::{AudioBus, Spectrum};
 use fe_core::PlaybackControl;
 
 /// Options for the live scene runner.
@@ -62,8 +76,8 @@ pub enum SceneError {
 }
 
 /// Renders a scene to an RGBA image using the CPU compositor. Works on every
-/// platform and genuinely renders textured layers from a parsed `.pkg` or from
-/// a folder containing `scene.json` and its textures.
+/// platform and genuinely renders textured, text and particle layers from a
+/// parsed `.pkg` or from a folder containing `scene.json` and its assets.
 pub fn render_scene_preview(
     content: &Path,
     width: u32,
@@ -71,6 +85,20 @@ pub fn render_scene_preview(
     time: f32,
 ) -> Result<image::RgbaImage, SceneError> {
     cpu::render_preview(content, width, height, time)
+}
+
+/// Like [`render_scene_preview`], with an optional audio spectrum that drives
+/// `pulse` effects, per-layer audio bands and particle emitters. Used for
+/// headless proof renders; the live runner reads the spectrum from the shared
+/// [`AudioBus`].
+pub fn render_scene_frame(
+    content: &Path,
+    width: u32,
+    height: u32,
+    time: f32,
+    spectrum: Option<&Spectrum>,
+) -> Result<image::RgbaImage, SceneError> {
+    cpu::render_preview_with_audio(content, width, height, time, spectrum)
 }
 
 /// Loads the scene and returns its compatibility report (including texture
@@ -193,18 +221,25 @@ mod tests {
         assert_eq!(sky.effects, vec!["bloom", "shimmer"]);
 
         assert_eq!(doc.layers[1].kind, LayerKind::Text);
+        assert_eq!(doc.layers[1].text.as_ref().unwrap().text, "hello");
         assert_eq!(doc.layers[2].kind, LayerKind::Particle);
+        assert_eq!(doc.layers[2].particle_ref.as_deref(), Some("particles/snow.json"));
         assert!(matches!(doc.layers[3].kind, LayerKind::Unsupported(_)));
-        assert_eq!(doc.unsupported_effects, vec!["bloom", "shimmer"]);
-        assert!(doc.warnings.iter().any(|w| w.contains("text")));
-        assert!(doc.warnings.iter().any(|w| w.contains("particle")));
+        // `bloom` is implemented now; only the unknown `shimmer` is reported.
+        assert_eq!(doc.unsupported_effects, vec!["shimmer"]);
+        assert!(doc.warnings.iter().any(|w| w.contains("shimmer")));
+        assert!(doc.warnings.iter().any(|w| w.contains("unsupported layer")));
+        assert!(!doc.warnings.iter().any(|w| w.contains("text layers")));
+        assert!(!doc.warnings.iter().any(|w| w.contains("particle layers")));
 
         let report = doc.report();
         assert_eq!(report.image_layers, 1);
-        assert_eq!(report.rendered_layers, 1);
-        assert_eq!(report.unsupported_layers.len(), 3);
-        assert_eq!(report.skipped_layers, 3);
-        assert_eq!(report.unsupported_effects, vec!["bloom", "shimmer"]);
+        assert_eq!(report.text_layers, 1);
+        assert_eq!(report.particle_layers, 1);
+        assert_eq!(report.rendered_layers, 3, "image + text + particle");
+        assert_eq!(report.unsupported_layers.len(), 1);
+        assert_eq!(report.skipped_layers, 1);
+        assert_eq!(report.unsupported_effects, vec!["shimmer"]);
     }
 
     #[test]
@@ -251,8 +286,10 @@ mod tests {
         let runtime = cpu::SceneRuntime {
             document: doc,
             textures: vec![],
+            shaders: vec![],
             drawable_layers: 0,
             unsupported_textures: vec![],
+            unsupported_shaders: vec![],
             runtime_warnings: vec![],
         };
         let img = cpu::render_runtime(&runtime, 2, 2, 0.0).unwrap();
@@ -540,12 +577,21 @@ mod tests {
             visible: true,
             parallax: [0.0, 0.0],
             effects: vec![],
+            effect_specs: vec![],
+            text: None,
+            particle: None,
+            particle_ref: None,
+            shader: None,
+            audio_band: None,
+            timeline: vec![],
         });
         let runtime = cpu::SceneRuntime {
             document: runtime_doc,
             textures: vec![Some(cpu::solid(2, 2, [0, 255, 0, 255]))],
+            shaders: vec![None],
             drawable_layers: 1,
             unsupported_textures: vec![],
+            unsupported_shaders: vec![],
             runtime_warnings: vec![],
         };
         let img = cpu::render_runtime(&runtime, 2, 2, 0.0).unwrap();
@@ -635,5 +681,395 @@ mod tests {
         .unwrap();
         assert_eq!(doc.layers[0].scale, [2.0, 2.0]);
         assert_eq!(doc.layers[0].parallax, [0.5, 0.5]);
+    }
+
+    fn scene_dir(width: u32, height: u32, objects: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let json = format!(
+            r#"{{"general":{{"orthogonalprojection":{{"width":{width},"height":{height}}},"clearcolor":"0 0 0 1"}},"objects":[{objects}]}}"#
+        );
+        std::fs::write(dir.path().join("scene.json"), json).unwrap();
+        dir
+    }
+
+    fn lit_pixels(img: &RgbaImage) -> usize {
+        img.pixels().filter(|p| p.0 != [0, 0, 0, 255]).count()
+    }
+
+    #[test]
+    fn text_layer_draws_tinted_pixels_and_alpha_timeline() {
+        let scene = r#"{
+            "general": {"orthogonalprojection": {"width": 64, "height": 64}, "clearcolor": "0 0 0 1"},
+            "objects": [
+                {"name": "caption", "text": {"value": "HI", "font_size": 21}, "origin": "32 32 0", "color": "1 0.25 0 1", "alpha": 1,
+                 "timeline": [{"property": "alpha", "time": 0, "value": 0}, {"property": "alpha", "time": 1, "value": 1}]}
+            ]
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scene.json"), scene).unwrap();
+        // Timeline alpha is 0 at t = 0: nothing is drawn.
+        let dark = render_scene_preview(dir.path(), 64, 64, 0.0).unwrap();
+        assert_eq!(lit_pixels(&dark), 0);
+        // At t = 1 the text is drawn in the layer colour.
+        let lit = render_scene_preview(dir.path(), 64, 64, 1.0).unwrap();
+        assert!(lit_pixels(&lit) > 30, "lit pixels: {}", lit_pixels(&lit));
+        let sample = lit.pixels().find(|p| p.0 != [0, 0, 0, 255]).unwrap().0;
+        assert!(
+            sample[0] > 150 && sample[1] < 120 && sample[2] < 40,
+            "expected a red-orange glyph pixel, got {sample:?}"
+        );
+        // The glyphs are centred around the origin and cover both letters.
+        let xs: Vec<u32> = lit.enumerate_pixels().filter(|(_, _, p)| p.0 != [0, 0, 0, 255]).map(|(x, _, _)| x).collect();
+        let min_x = *xs.iter().min().unwrap();
+        let max_x = *xs.iter().max().unwrap();
+        assert!(max_x - min_x > 20 && min_x > 5 && max_x < 58, "x range {min_x}..{max_x}");
+
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.text_layers, 1);
+        assert_eq!(report.rendered_layers, 1);
+        assert!(report.unsupported_layers.is_empty());
+    }
+
+    #[test]
+    fn particle_layer_renders_soft_dots_and_audio_boost() {
+        let dir = scene_dir(
+            64,
+            64,
+            r#"{"name":"sparks","particle":{"rate":30,"lifetime":2,"max_particles":60,"size":4,"velocity":"0 0","jitter":10,"gravity":"0 0","emit_radius":10,"color":"1 0.9 0.6","alpha":1,"audio_band":"bass","audio_boost":1.0},"origin":"32 32 0","color":"1 1 1"}"#,
+        );
+        let frame = render_scene_preview(dir.path(), 64, 64, 3.0).unwrap();
+        let again = render_scene_preview(dir.path(), 64, 64, 3.0).unwrap();
+        assert_eq!(frame.as_raw(), again.as_raw(), "particles are deterministic");
+        let lit = lit_pixels(&frame);
+        assert!(lit > 40, "lit {lit}");
+
+        let mut spectrum = [0.0f32; fe_audio::SPECTRUM_BINS];
+        for bin in &mut spectrum[0..16] {
+            *bin = 1.0;
+        }
+        let loud = render_scene_frame(dir.path(), 64, 64, 3.0, Some(&spectrum)).unwrap();
+        assert!(lit_pixels(&loud) > lit, "loud {} vs silent {lit}", lit_pixels(&loud));
+        // Without a spectrum the frame equals the plain preview.
+        let none = render_scene_frame(dir.path(), 64, 64, 3.0, None).unwrap();
+        assert_eq!(none.as_raw(), frame.as_raw());
+
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.particle_layers, 1);
+        assert_eq!(report.rendered_layers, 1);
+    }
+
+    #[test]
+    fn cpu_effects_change_pixels_as_documented() {
+        // Transparent 16x16 texture with a white 4x4 square in the centre.
+        let mut square = RgbaImage::new(16, 16);
+        for y in 6..10 {
+            for x in 6..10 {
+                square.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+
+        // blur spreads the square into the transparent border.
+        let dir = scene_dir(16, 16, r#"{"image":"sq.png","origin":"8 8 0"}"#);
+        std::fs::write(dir.path().join("sq.png"), png_bytes(&square)).unwrap();
+        let plain = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert_eq!(px(&plain, 6, 8), [255, 255, 255, 255]);
+        assert_eq!(px(&plain, 3, 8), [0, 0, 0, 255]);
+        std::fs::write(
+            dir.path().join("scene.json"),
+            r#"{"general":{"orthogonalprojection":{"width":16,"height":16},"clearcolor":"0 0 0 1"},"objects":[{"image":"sq.png","origin":"8 8 0","effects":[{"name":"blur","amount":1.0}]}]}"#,
+        )
+        .unwrap();
+        let blurred = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert!(px(&blurred, 6, 8)[0] < 255, "blur softens the edge");
+        assert!(px(&blurred, 4, 8)[0] > 0, "blur spreads outside the square");
+        assert!(lit_pixels(&blurred) > lit_pixels(&plain));
+
+        // bloom lights the pixels next to a bright dot.
+        let mut dot = RgbaImage::new(16, 16);
+        dot.put_pixel(8, 8, Rgba([255, 255, 255, 255]));
+        dot.put_pixel(9, 8, Rgba([255, 255, 255, 255]));
+        let dir = scene_dir(16, 16, r#"{"image":"dot.png","origin":"8 8 0"}"#);
+        std::fs::write(dir.path().join("dot.png"), png_bytes(&dot)).unwrap();
+        let plain = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert_eq!(px(&plain, 10, 8), [0, 0, 0, 255]);
+        std::fs::write(
+            dir.path().join("scene.json"),
+            r#"{"general":{"orthogonalprojection":{"width":16,"height":16},"clearcolor":"0 0 0 1"},"objects":[{"image":"dot.png","origin":"8 8 0","effects":[{"name":"bloom","amount":1.0}]}]}"#,
+        )
+        .unwrap();
+        let bloomed = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert!(px(&bloomed, 10, 8)[0] > 0, "bloom glows around the bright dot");
+        assert!(px(&bloomed, 8, 8)[0] >= px(&plain, 8, 8)[0]);
+
+        // tint multiplies white to the tint colour; warp/twist changes pixels;
+        // wave is time-driven; shake moves the layer; pulse scales with audio.
+        let white = solid_image(8, 8, [255, 255, 255, 255]);
+        let dir = scene_dir(
+            16,
+            16,
+            r#"{"image":"w.png","origin":"8 8 0","effects":[{"name":"tint","color":"1 0 0","amount":1.0}]}"#,
+        );
+        std::fs::write(dir.path().join("w.png"), png_bytes(&white)).unwrap();
+        let tinted = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert_eq!(px(&tinted, 8, 8), [255, 0, 0, 255]);
+
+        let lr = left_right_image(16, 16);
+        let dir = scene_dir(16, 16, r#"{"image":"lr.png","origin":"8 8 0"}"#);
+        std::fs::write(dir.path().join("lr.png"), png_bytes(&lr)).unwrap();
+        let plain = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        std::fs::write(
+            dir.path().join("scene.json"),
+            r#"{"general":{"orthogonalprojection":{"width":16,"height":16},"clearcolor":"0 0 0 1"},"objects":[{"image":"lr.png","origin":"8 8 0","effects":[{"name":"twist","amount":1.0}]}]}"#,
+        )
+        .unwrap();
+        let twisted = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert_ne!(twisted.as_raw(), plain.as_raw());
+        let twisted2 = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert_eq!(twisted.as_raw(), twisted2.as_raw(), "twist is deterministic");
+
+        let stripes = {
+            let mut img = RgbaImage::new(16, 16);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let c = if y % 4 == 0 { [255, 0, 0, 255] } else { [0, 0, 0, 255] };
+                    img.put_pixel(x, y, Rgba(c));
+                }
+            }
+            img
+        };
+        let dir = scene_dir(16, 16, r#"{"image":"s.png","origin":"8 8 0"}"#);
+        std::fs::write(dir.path().join("s.png"), png_bytes(&stripes)).unwrap();
+        let plain = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        std::fs::write(
+            dir.path().join("scene.json"),
+            r#"{"general":{"orthogonalprojection":{"width":16,"height":16},"clearcolor":"0 0 0 1"},"objects":[{"image":"s.png","origin":"8 8 0","effects":[{"name":"wave","amount":1.0}]}]}"#,
+        )
+        .unwrap();
+        let wave0 = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        let wave1 = render_scene_preview(dir.path(), 16, 16, 1.0).unwrap();
+        assert_ne!(wave0.as_raw(), plain.as_raw());
+        assert_ne!(wave0.as_raw(), wave1.as_raw());
+
+        let small = solid_image(4, 4, [255, 255, 255, 255]);
+        let dir = scene_dir(16, 16, r#"{"image":"w.png","origin":"8 8 0","effects":["shake"]}"#);
+        std::fs::write(dir.path().join("w.png"), png_bytes(&small)).unwrap();
+        let shaken = render_scene_preview(dir.path(), 16, 16, 1.0).unwrap();
+        // At t = 1 the layer is shifted left/up by several pixels.
+        assert_eq!(px(&shaken, 8, 8), [0, 0, 0, 255]);
+        assert_eq!(px(&shaken, 4, 3), [255, 255, 255, 255]);
+
+        let dir = scene_dir(
+            16,
+            16,
+            r#"{"image":"w.png","origin":"8 8 0","effects":[{"name":"pulse","amount":4.0}],"audio_band":"bass"}"#,
+        );
+        std::fs::write(dir.path().join("w.png"), png_bytes(&small)).unwrap();
+        let silent = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        assert_eq!(px(&silent, 5, 8), [0, 0, 0, 255]);
+        let mut spectrum = [0.0f32; fe_audio::SPECTRUM_BINS];
+        for bin in &mut spectrum[0..16] {
+            *bin = 1.0;
+        }
+        let pulsed = render_scene_frame(dir.path(), 16, 16, 0.0, Some(&spectrum)).unwrap();
+        // amount 4 * 10% at full bass grows the 6..10 span to 5.2..10.8.
+        assert!(px(&pulsed, 5, 8)[0] > 0, "pulse grows the layer with audio");
+        // Silence leaves the layer at its normal size.
+        let quiet = render_scene_frame(dir.path(), 16, 16, 0.0, Some(&[0.0; fe_audio::SPECTRUM_BINS])).unwrap();
+        assert_eq!(px(&quiet, 5, 8), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn timeline_animates_scale_and_rotation() {
+        let tex = solid_image(4, 4, [255, 255, 255, 255]);
+        let dir = scene_dir(
+            16,
+            16,
+            r#"{"image":"w.png","origin":"8 8 0","timeline":[{"property":"scale","time":0,"value":1},{"property":"scale","time":1,"value":3}]}"#,
+        );
+        std::fs::write(dir.path().join("w.png"), png_bytes(&tex)).unwrap();
+        let t0 = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        let t1 = render_scene_preview(dir.path(), 16, 16, 1.0).unwrap();
+        assert_eq!(px(&t0, 3, 8), [0, 0, 0, 255]);
+        assert_eq!(px(&t0, 8, 8), [255, 255, 255, 255]);
+        assert_eq!(px(&t1, 3, 8), [255, 255, 255, 255], "scale timeline grows the layer");
+
+        let lr = left_right_image(8, 2);
+        let dir = scene_dir(
+            16,
+            16,
+            r#"{"image":"lr.png","origin":"8 8 0","timeline":[{"property":"rotation","time":0,"value":0},{"property":"rotation","time":2,"value":90}]}"#,
+        );
+        std::fs::write(dir.path().join("lr.png"), png_bytes(&lr)).unwrap();
+        let t0 = render_scene_preview(dir.path(), 16, 16, 0.0).unwrap();
+        let t2 = render_scene_preview(dir.path(), 16, 16, 2.0).unwrap();
+        assert_eq!(px(&t0, 4, 8), [255, 0, 0, 255]);
+        assert_eq!(px(&t0, 8, 4), [0, 0, 0, 255]);
+        assert_eq!(px(&t2, 4, 8), [0, 0, 0, 255], "rotated layer leaves the horizontal strip");
+        assert_eq!(px(&t2, 8, 4), [255, 0, 0, 255], "rotation timeline turns the layer upright");
+    }
+
+    #[test]
+    fn custom_shader_is_validated_and_loaded_with_fallback() {
+        const VALID_SHADER: &str = r#"
+            @group(0) @binding(0) var layer_texture: texture_2d<f32>;
+            @group(0) @binding(1) var layer_sampler: sampler;
+            @fragment
+            fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+                return textureSample(layer_texture, layer_sampler, in.uv) * in.color;
+            }
+        "#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), png_bytes(&solid_image(4, 4, [255, 0, 0, 255]))).unwrap();
+        std::fs::create_dir_all(dir.path().join("shaders")).unwrap();
+        let write_scene = |shader: &str| {
+            std::fs::write(
+                dir.path().join("scene.json"),
+                format!(
+                    r#"{{"general":{{"orthogonalprojection":{{"width":4,"height":4}}}},"objects":[{{"image":"a.png","shader":"{shader}"}}]}}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // Missing shader file: warning, reported, built-in rendering continues.
+        write_scene("shaders/missing.wgsl");
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.shader_layers, 0);
+        assert_eq!(report.unsupported_shaders, vec!["shaders/missing.wgsl".to_string()]);
+        assert!(report.warnings.iter().any(|w| w.contains("shaders/missing.wgsl")));
+        assert_eq!(report.rendered_layers, 1);
+        let img = render_scene_preview(dir.path(), 4, 4, 0.0).unwrap();
+        assert_eq!(px(&img, 0, 0), [255, 0, 0, 255], "CPU preview still draws the layer");
+
+        // Invalid shader: rejected with a warning.
+        std::fs::write(dir.path().join("shaders/bad.wgsl"), "fn not_a_fragment() {}").unwrap();
+        write_scene("shaders/bad.wgsl");
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.shader_layers, 0);
+        assert_eq!(report.unsupported_shaders, vec!["shaders/bad.wgsl".to_string()]);
+        assert!(report.warnings.iter().any(|w| w.contains("invalid")));
+
+        // Valid shader: loaded and counted.
+        std::fs::write(dir.path().join("shaders/plasma.wgsl"), VALID_SHADER).unwrap();
+        write_scene("shaders/plasma.wgsl");
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.shader_layers, 1);
+        assert!(report.unsupported_shaders.is_empty());
+        assert!(!report.warnings.iter().any(|w| w.contains("shader")));
+        assert_eq!(report.rendered_layers, 1);
+
+        // A shader escaping the folder is rejected by the parser.
+        write_scene("../escape.wgsl");
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.shader_layers, 0);
+        assert!(report.warnings.iter().any(|w| w.contains("unsafe shader path")));
+    }
+
+    #[test]
+    fn particle_file_from_package_is_loaded() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0 1"},"objects":[{"name":"snow","particle":"particles/snow.json","origin":"32 32 0"}]}"#;
+        let snow = r#"{"rate": 50, "lifetime": 1.5, "max_particles": 80, "size": 6, "velocity": "0 5", "jitter": 15, "emit_radius": 20, "color": "0.8 0.9 1", "alpha": 1}"#;
+        let (_dir, path) = tmp_pkg(scene, &[("particles/snow.json", snow.as_bytes().to_vec())]);
+        let img = render_scene_preview(&path, 64, 64, 2.0).unwrap();
+        assert!(lit_pixels(&img) > 60, "lit {}", lit_pixels(&img));
+        let report = scene_compatibility_report(&path).unwrap();
+        assert_eq!(report.rendered_layers, 1);
+        assert_eq!(report.particle_layers, 1);
+
+        // Missing particle file keeps the default emitter and warns.
+        let (_dir2, path2) = tmp_pkg(scene, &[]);
+        let report = scene_compatibility_report(&path2).unwrap();
+        assert_eq!(report.rendered_layers, 1);
+        assert!(report.warnings.iter().any(|w| w.contains("particles/snow.json")));
+    }
+
+    #[test]
+    fn writer_roundtrip_preview_matches() {
+        let bg = left_right_image(8, 4);
+        let json = r#"{
+            "general": {"orthogonalprojection": {"width": 16, "height": 8}, "clearcolor": "0.1 0.1 0.2 1"},
+            "objects": [
+                {"name": "bg", "image": "bg.png", "origin": "8 4 0", "effects": [{"name": "twist", "amount": 0.4}], "parallaxDepth": "0.2 -0.1"},
+                {"name": "title", "text": {"value": "RUST", "font_size": 14}, "origin": "8 7 0", "color": "1 0.8 0.2", "alpha": 0.9},
+                {"name": "snow", "particle": {"rate": 20, "lifetime": 1, "max_particles": 30, "size": 2, "velocity": "0 0", "jitter": 5, "emit_radius": 4}, "origin": "8 4 0"}
+            ]
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bg.png"), png_bytes(&bg)).unwrap();
+        std::fs::write(dir.path().join("scene.json"), json).unwrap();
+        let doc = SceneDocument::load(dir.path()).unwrap();
+        let written = doc.to_json_pretty().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(dir2.path().join("bg.png"), png_bytes(&bg)).unwrap();
+        std::fs::write(dir2.path().join("scene.json"), &written).unwrap();
+        let a = render_scene_preview(dir.path(), 64, 32, 0.7).unwrap();
+        let b = render_scene_preview(dir2.path(), 64, 32, 0.7).unwrap();
+        assert_eq!(a.as_raw(), b.as_raw());
+        assert!(a.pixels().any(|p| p.0 != [25, 25, 51, 255]));
+        let report2 = scene_compatibility_report(dir2.path()).unwrap();
+        assert_eq!(report2.rendered_layers, 3);
+    }
+
+    #[test]
+    fn headless_demo_render_writes_proof_png() {
+        // Demo scene: starfield background, glowing title, drifting particles,
+        // wave text and a pulse driven by a synthetic audio spectrum.
+        let dir = tempfile::tempdir().unwrap();
+        let (bw, bh) = (320u32, 180u32);
+        let mut bg = RgbaImage::new(bw, bh);
+        for y in 0..bh {
+            for x in 0..bw {
+                let t = y as f32 / bh as f32;
+                bg.put_pixel(
+                    x,
+                    y,
+                    Rgba([(10.0 + 60.0 * t) as u8, (14.0 + 26.0 * t) as u8, (40.0 + 120.0 * t) as u8, 255]),
+                );
+            }
+        }
+        let mut seed = 12345u64;
+        for _ in 0..140 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let x = ((seed >> 33) % bw as u64) as u32;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let y = ((seed >> 33) % (bh as u64 / 2)) as u32;
+            bg.put_pixel(x, y, Rgba([220, 230, 255, 255]));
+        }
+        std::fs::write(dir.path().join("sky.png"), png_bytes(&bg)).unwrap();
+        let scene = r#"{
+            "general": {"orthogonalprojection": {"width": 320, "height": 180}, "clearcolor": "0.02 0.03 0.08 1"},
+            "objects": [
+                {"name": "sky", "image": "sky.png", "origin": "160 90 0"},
+                {"name": "title", "text": {"value": "RUSTPAPER", "font_size": 34}, "origin": "160 66 0", "color": "1 0.82 0.55", "effects": [{"name": "bloom", "amount": 1.2}, {"name": "pulse", "amount": 1.0}], "audio_band": "bass"},
+                {"name": "subtitle", "text": {"value": "PARTICLES - EFFECTS - WGSL", "font_size": 12}, "origin": "160 100 0", "color": "0.55 0.9 0.95", "alpha": 0.9},
+                {"name": "sparks", "particle": {"rate": 70, "lifetime": 4, "max_particles": 220, "size": 5, "velocity": "0 -14", "jitter": 18, "gravity": "0 -4", "emit_radius": 130, "color": "1 0.85 0.6", "alpha": 0.85, "audio_band": "bass", "audio_boost": 1.2}, "origin": "160 150 0"},
+                {"name": "wave-accent", "text": {"value": "LIVE SCENE", "font_size": 10}, "origin": "160 128 0", "color": "1 0.5 0.3", "alpha": 0.8, "effects": [{"name": "wave", "amount": 0.8}], "parallaxDepth": "0.4 0"}
+            ]
+        }"#;
+        std::fs::write(dir.path().join("scene.json"), scene).unwrap();
+        let mut spectrum = [0.0f32; fe_audio::SPECTRUM_BINS];
+        for (i, bin) in spectrum.iter_mut().enumerate() {
+            let f = i as f32 / 127.0;
+            *bin = (0.35 + 0.65 * (1.0 - f)).clamp(0.0, 1.0) * (0.75 + 0.25 * (i as f32 * 0.3).sin());
+        }
+        let frame = render_scene_frame(dir.path(), 640, 360, 1.6, Some(&spectrum)).unwrap();
+        let again = render_scene_frame(dir.path(), 640, 360, 1.6, Some(&spectrum)).unwrap();
+        assert_eq!(frame.as_raw(), again.as_raw());
+        let mut colors = std::collections::HashSet::new();
+        for p in frame.pixels() {
+            colors.insert(p.0);
+        }
+        assert!(colors.len() > 200, "demo frame has only {} colours", colors.len());
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/screenshots/scene-particles.png");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        frame.save(&out).unwrap();
+        assert!(out.is_file());
+        let report = scene_compatibility_report(dir.path()).unwrap();
+        assert_eq!(report.rendered_layers, 5);
+        assert_eq!(report.text_layers, 3);
+        assert_eq!(report.particle_layers, 1);
+        assert!(report.unsupported_effects.is_empty());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 }

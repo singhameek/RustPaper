@@ -8,6 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::animation::{
+    apply_animation_property, apply_transition_property, AnimationSpec, FontFace, KeyframeStop,
+    Keyframes, Stylesheet, TransitionSpec,
+};
 use crate::html::{Dom, NodeId};
 
 // ---------------------------------------------------------------------------
@@ -314,13 +318,186 @@ pub enum Length {
     Vmin(f32),
     Vmax(f32),
     Auto,
+    /// A `calc()` expression: a linear combination of up to eight units.
+    Calc(CalcLength),
+}
+
+/// Unit of one term in a `calc()` expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalcUnit {
+    Px,
+    Percent,
+    Em,
+    Rem,
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
+}
+
+impl CalcUnit {
+    fn from_length(length: Length) -> Option<(CalcUnit, f32)> {
+        Some(match length {
+            Length::Px(v) => (CalcUnit::Px, v),
+            Length::Percent(v) => (CalcUnit::Percent, v),
+            Length::Em(v) => (CalcUnit::Em, v),
+            Length::Rem(v) => (CalcUnit::Rem, v),
+            Length::Vw(v) => (CalcUnit::Vw, v),
+            Length::Vh(v) => (CalcUnit::Vh, v),
+            Length::Vmin(v) => (CalcUnit::Vmin, v),
+            Length::Vmax(v) => (CalcUnit::Vmax, v),
+            Length::Auto | Length::Calc(_) => return None,
+        })
+    }
+
+    fn to_length(self, value: f32) -> Length {
+        match self {
+            CalcUnit::Px => Length::Px(value),
+            CalcUnit::Percent => Length::Percent(value),
+            CalcUnit::Em => Length::Em(value),
+            CalcUnit::Rem => Length::Rem(value),
+            CalcUnit::Vw => Length::Vw(value),
+            CalcUnit::Vh => Length::Vh(value),
+            CalcUnit::Vmin => Length::Vmin(value),
+            CalcUnit::Vmax => Length::Vmax(value),
+        }
+    }
+}
+
+/// A parsed `calc()` expression: the sum of up to two unit terms (for
+/// example `100% - 10px`). Kept small because [`Length`] is stored inline in
+/// every computed style; expressions that need three or more different units
+/// are not supported and parse as `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalcLength {
+    units: [CalcUnit; 2],
+    values: [f32; 2],
+    len: u8,
+}
+
+impl CalcLength {
+    pub fn zero() -> Self {
+        Self {
+            units: [CalcUnit::Px; 2],
+            values: [0.0; 2],
+            len: 0,
+        }
+    }
+
+    pub fn from_unit(unit: CalcUnit, value: f32) -> Self {
+        let mut out = Self::zero();
+        if value.is_finite() && value != 0.0 {
+            out.units[0] = unit;
+            out.values[0] = value;
+            out.len = 1;
+        }
+        out
+    }
+
+    /// Adds another expression. Returns `None` when the sum would need more
+    /// than two different units.
+    pub fn add(mut self, other: CalcLength) -> Option<CalcLength> {
+        for i in 0..other.len as usize {
+            let unit = other.units[i];
+            let value = other.values[i];
+            let mut merged = false;
+            for j in 0..self.len as usize {
+                if self.units[j] == unit {
+                    let sum = self.values[j] + value;
+                    if sum == 0.0 || !sum.is_finite() {
+                        // Drop the term and compact the list.
+                        let last = self.len as usize - 1;
+                        self.units[j] = self.units[last];
+                        self.values[j] = self.values[last];
+                        self.len -= 1;
+                    } else {
+                        self.values[j] = sum;
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                if self.len as usize >= 2 {
+                    return None;
+                }
+                self.units[self.len as usize] = unit;
+                self.values[self.len as usize] = value;
+                self.len += 1;
+            }
+        }
+        Some(self)
+    }
+
+    pub fn scale(mut self, factor: f32) -> Self {
+        if !factor.is_finite() {
+            return Self::zero();
+        }
+        for i in 0..self.len as usize {
+            self.values[i] *= factor;
+        }
+        for i in 0..self.len as usize {
+            if self.values[i] == 0.0 || !self.values[i].is_finite() {
+                let last = self.len as usize - 1;
+                self.units[i] = self.units[last];
+                self.values[i] = self.values[last];
+                self.len -= 1;
+            }
+        }
+        self
+    }
+
+    /// Compact form when only one unit remains, otherwise `Calc`.
+    pub fn into_length(self) -> Length {
+        match self.len {
+            0 => Length::Px(0.0),
+            1 => self.units[0].to_length(self.values[0]),
+            _ => Length::Calc(self),
+        }
+    }
 }
 
 impl Length {
+    /// Linear interpolation used by CSS animations and transitions. Combines
+    /// different units into a `calc()` expression, so `left: 0` -> `left: 50%`
+    /// animates correctly.
+    pub fn lerp(a: Length, b: Length, t: f32) -> Length {
+        if a == b {
+            return a;
+        }
+        let t = t.clamp(0.0, 1.0);
+        let (Some((ua, va)), Some((ub, vb))) = (CalcUnit::from_length(a), CalcUnit::from_length(b)) else {
+            return if t < 0.5 { a } else { b };
+        };
+        let mut acc = CalcLength::zero();
+        if t < 1.0 {
+            match acc.add(CalcLength::from_unit(ua, va * (1.0 - t))) {
+                Some(next) => acc = next,
+                None => return if t < 0.5 { a } else { b },
+            }
+        }
+        if t > 0.0 {
+            match acc.add(CalcLength::from_unit(ub, vb * t)) {
+                Some(next) => acc = next,
+                None => return if t < 0.5 { a } else { b },
+            }
+        }
+        acc.into_length()
+    }
+
     pub fn parse(input: &str) -> Option<Length> {
         let s = input.trim().to_ascii_lowercase();
         if s.is_empty() {
             return None;
+        }
+        if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix(')')) {
+            let mut parser = CalcParser { s: inner.as_bytes(), pos: 0 };
+            let value = parser.expr()?;
+            parser.skip_ws();
+            if parser.pos != inner.len() {
+                return None;
+            }
+            return Some(value.into_length());
         }
         if s == "auto" {
             return Some(Length::Auto);
@@ -362,6 +539,137 @@ impl Length {
     }
 }
 
+/// Recursive-descent parser for the linear `calc()` subset: `+`, `-`, `*`
+/// (by a number), `/` (by a non-zero number) and parentheses.
+struct CalcParser<'a> {
+    s: &'a [u8],
+    pos: usize,
+}
+
+impl CalcParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.s.get(self.pos).copied()
+    }
+
+    fn expr(&mut self) -> Option<CalcLength> {
+        let mut value = self.term()?;
+        loop {
+            match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    value = value.add(self.term()?)?;
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    value = value.add(self.term()?.scale(-1.0))?;
+                }
+                _ => return Some(value),
+            }
+        }
+    }
+
+    fn term(&mut self) -> Option<CalcLength> {
+        let mut value = self.factor()?;
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    let factor = self.number()?;
+                    value = value.scale(factor);
+                }
+                Some(b'/') => {
+                    self.pos += 1;
+                    let divisor = self.number()?;
+                    if divisor == 0.0 || !divisor.is_finite() {
+                        return None;
+                    }
+                    value = value.scale(1.0 / divisor);
+                }
+                _ => return Some(value),
+            }
+        }
+    }
+
+    fn factor(&mut self) -> Option<CalcLength> {
+        match self.peek()? {
+            b'(' => {
+                self.pos += 1;
+                let inner = self.expr()?;
+                if self.peek()? != b')' {
+                    return None;
+                }
+                self.pos += 1;
+                Some(inner)
+            }
+            b'+' => {
+                self.pos += 1;
+                self.factor()
+            }
+            b'-' => {
+                self.pos += 1;
+                Some(self.factor()?.scale(-1.0))
+            }
+            _ => self.dimension(),
+        }
+    }
+
+    fn number(&mut self) -> Option<f32> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.s.len()
+            && (self.s[self.pos].is_ascii_digit() || self.s[self.pos] == b'.')
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        let text = std::str::from_utf8(&self.s[start..self.pos]).ok()?;
+        if text.matches('.').count() > 1 {
+            return None;
+        }
+        text.parse::<f32>().ok().filter(|v| v.is_finite())
+    }
+
+    fn dimension(&mut self) -> Option<CalcLength> {
+        let value = self.number()?;
+        self.skip_ws();
+        let start = self.pos;
+        if self.pos < self.s.len() && self.s[self.pos] == b'%' {
+            self.pos += 1;
+            return Some(CalcLength::from_unit(CalcUnit::Percent, value));
+        }
+        while self.pos < self.s.len() && self.s[self.pos].is_ascii_alphabetic() {
+            self.pos += 1;
+        }
+        let unit = std::str::from_utf8(&self.s[start..self.pos]).ok()?;
+        let (unit, factor) = match unit {
+            "" => (CalcUnit::Px, 1.0),
+            "px" => (CalcUnit::Px, 1.0),
+            "em" => (CalcUnit::Em, 1.0),
+            "rem" => (CalcUnit::Rem, 1.0),
+            "vw" => (CalcUnit::Vw, 1.0),
+            "vh" => (CalcUnit::Vh, 1.0),
+            "vmin" => (CalcUnit::Vmin, 1.0),
+            "vmax" => (CalcUnit::Vmax, 1.0),
+            "pt" => (CalcUnit::Px, 96.0 / 72.0),
+            "in" => (CalcUnit::Px, 96.0),
+            "cm" => (CalcUnit::Px, 96.0 / 2.54),
+            "mm" => (CalcUnit::Px, 96.0 / 25.4),
+            "ch" | "ex" => (CalcUnit::Px, 8.0),
+            _ => return None,
+        };
+        Some(CalcLength::from_unit(unit, value * factor))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LengthCtx {
     pub percent: Option<f32>,
@@ -387,6 +695,25 @@ impl LengthCtx {
             Length::Vmin(v) => v * self.vw.min(self.vh) / 100.0,
             Length::Vmax(v) => v * self.vw.max(self.vh) / 100.0,
             Length::Auto => return None,
+            Length::Calc(calc) => {
+                let mut total = 0.0f32;
+                for i in 0..calc.len as usize {
+                    let unit = calc.units[i];
+                    let value = calc.values[i];
+                    let resolved = match unit {
+                        CalcUnit::Px => value,
+                        CalcUnit::Percent => self.percent? * value / 100.0,
+                        CalcUnit::Em => value * self.font_size,
+                        CalcUnit::Rem => value * self.root_font_size,
+                        CalcUnit::Vw => value * self.vw / 100.0,
+                        CalcUnit::Vh => value * self.vh / 100.0,
+                        CalcUnit::Vmin => value * self.vw.min(self.vh) / 100.0,
+                        CalcUnit::Vmax => value * self.vw.max(self.vh) / 100.0,
+                    };
+                    total += resolved;
+                }
+                total
+            }
         };
         if v.is_finite() {
             Some(v.clamp(-MAX_RESOLVED_LENGTH, MAX_RESOLVED_LENGTH))
@@ -1171,6 +1498,13 @@ pub struct ComputedStyle {
     pub flex_wrap: bool,
     pub gap: f32,
     pub z_index: i32,
+    /// First family named in `font-family`, lower-cased, when it is a custom
+    /// (`@font-face`) or named family; `None` uses the built-in faces.
+    pub font_family: Option<String>,
+    /// CSS keyframe animations declared on the element.
+    pub animations: Vec<AnimationSpec>,
+    /// CSS transitions declared on the element.
+    pub transitions: Vec<TransitionSpec>,
     pub vars: BTreeMap<String, String>,
 }
 
@@ -1220,6 +1554,9 @@ impl Default for ComputedStyle {
             flex_wrap: false,
             gap: 0.0,
             z_index: 0,
+            font_family: None,
+            animations: Vec::new(),
+            transitions: Vec::new(),
             vars: BTreeMap::new(),
         }
     }
@@ -1237,8 +1574,12 @@ impl ComputedStyle {
         self.text_transform = parent.text_transform;
         self.white_space = parent.white_space;
         self.visibility = parent.visibility;
+        self.font_family = parent.font_family.clone();
         self.vars = parent.vars.clone();
         self.display = Display::Inline;
+        // animations and transitions are not inherited
+        self.animations.clear();
+        self.transitions.clear();
     }
 }
 
@@ -1296,7 +1637,7 @@ fn find_matching_brace(s: &str, open: usize) -> Option<usize> {
 }
 
 /// Evaluates one media query (already split on top-level commas).
-fn media_branch_matches(branch: &str, viewport: (f32, f32)) -> bool {
+fn media_branch_matches(branch: &str, viewport: (f32, f32), reduced_motion: bool) -> bool {
     let q = branch.trim();
     if q.is_empty() || q == "all" || q == "screen" || q == "only screen" {
         return true;
@@ -1364,10 +1705,14 @@ fn media_branch_matches(branch: &str, viewport: (f32, f32)) -> bool {
                         return false;
                     }
                 }
-                "prefers-reduced-motion"
-                    if value == Some("reduce") => {
+                "prefers-reduced-motion" => {
+                    if value == Some("reduce") && !reduced_motion {
                         return false;
                     }
+                    if value == Some("no-preference") && reduced_motion {
+                        return false;
+                    }
+                }
                 _ => {}
             }
         } else if part == "screen" || part.is_empty() || part == "only screen" || part == "only" {
@@ -1381,55 +1726,168 @@ fn media_branch_matches(branch: &str, viewport: (f32, f32)) -> bool {
 
 /// Evaluates a small subset of media queries against the viewport.
 /// Comma-separated queries are alternatives: any matching branch wins.
-fn media_matches(query: &str, viewport: (f32, f32)) -> bool {
+fn media_matches(query: &str, viewport: (f32, f32), reduced_motion: bool) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
     split_top_level_commas(&q)
         .into_iter()
-        .any(|branch| media_branch_matches(branch.trim(), viewport))
+        .any(|branch| media_branch_matches(branch.trim(), viewport, reduced_motion))
 }
 
-/// Parses a CSS stylesheet into rules. `@media` blocks are evaluated against
-/// the viewport; `@keyframes`, `@font-face`, `@import` and unknown at-rules are
-/// skipped.
-pub fn parse_stylesheet(css: &str, viewport: (f32, f32)) -> Vec<Rule> {
-    let clean = strip_comments(css);
-    let mut rules: Vec<Rule> = Vec::new();
-    let bytes = clean.as_bytes();
-    let mut i = 0usize;
-    let mut order = 0usize;
-    let parse_block = |block: &str, rules: &mut Vec<Rule>, order: &mut usize| {
-        let mut j = 0;
-        let bb = block.as_bytes();
-        while j < bb.len() {
-            let open = match block[j..].find('{') {
-                Some(p) => j + p,
-                None => break,
-            };
-            let prelude = block[j..open].trim();
-            let close = match find_matching_brace(block, open) {
-                Some(c) => c,
-                None => break,
-            };
-            let body = &block[open + 1..close];
+/// Parses the contents of a `@media` or top-level block into `sheet`.
+fn parse_rule_block(
+    block: &str,
+    sheet: &mut Stylesheet,
+    order: &mut usize,
+    viewport: (f32, f32),
+    reduced_motion: bool,
+) {
+    let mut j = 0;
+    let bb = block.as_bytes();
+    while j < bb.len() {
+        let open = match block[j..].find('{') {
+            Some(p) => j + p,
+            None => break,
+        };
+        let prelude = block[j..open].trim();
+        let close = match find_matching_brace(block, open) {
+            Some(c) => c,
+            None => break,
+        };
+        let body = &block[open + 1..close];
+        j = close + 1;
+        if prelude.is_empty() {
+            continue;
+        }
+        if let Some(inner) = prelude.strip_prefix('@') {
+            let lower = format!("@{}", inner.to_ascii_lowercase());
+            if let Some(cond) = lower.strip_prefix("@media") {
+                if media_matches(cond, viewport, reduced_motion) {
+                    parse_rule_block(body, sheet, order, viewport, reduced_motion);
+                }
+            } else {
+                parse_at_rule(&lower, body, &mut sheet.keyframes, &mut sheet.font_faces);
+            }
+            continue;
+        }
+        let selectors = parse_selector_list(prelude);
+        if selectors.is_empty() {
+            continue;
+        }
+        let decls = parse_declarations(body);
+        if decls.is_empty() {
+            continue;
+        }
+        sheet.rules.push(Rule { selectors, decls, order: *order });
+        *order += 1;
+    }
+}
+
+/// Handles `@keyframes` and `@font-face` rules; other at-rules are ignored.
+fn parse_at_rule(
+    lower_prelude: &str,
+    body: &str,
+    keyframes: &mut BTreeMap<String, Keyframes>,
+    font_faces: &mut Vec<FontFace>,
+) {
+    if let Some(rest) = lower_prelude
+        .strip_prefix("@keyframes")
+        .or_else(|| lower_prelude.strip_prefix("@-webkit-keyframes"))
+    {
+        let name = rest
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        let mut stops = Vec::new();
+        let mut j = 0usize;
+        while j < body.len() {
+            let Some(open) = body[j..].find('{').map(|p| j + p) else { break };
+            let selector = body[j..open].trim();
+            let Some(close) = find_matching_brace(body, open) else { break };
+            let decls = parse_declarations(&body[open + 1..close]);
             j = close + 1;
-            if prelude.is_empty() {
-                continue;
-            }
-            let selectors = parse_selector_list(prelude);
-            if selectors.is_empty() {
-                continue;
-            }
-            let decls = parse_declarations(body);
             if decls.is_empty() {
                 continue;
             }
-            rules.push(Rule { selectors, decls, order: *order });
-            *order += 1;
+            for part in selector.split(',') {
+                let p = part.trim().to_ascii_lowercase();
+                let offset = if p == "from" {
+                    Some(0.0)
+                } else if p == "to" {
+                    Some(1.0)
+                } else if let Some(num) = p.strip_suffix('%') {
+                    num.trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(|v| (v / 100.0).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                if let Some(offset) = offset {
+                    stops.push(KeyframeStop { offset, decls: decls.clone() });
+                }
+            }
         }
-    };
+        if !stops.is_empty() {
+            stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+            keyframes.insert(name, Keyframes { stops });
+        }
+    } else if lower_prelude.starts_with("@font-face") {
+        let decls = parse_declarations(body);
+        let family = decls
+            .iter()
+            .find(|d| d.name == "font-family")
+            .map(|d| {
+                d.value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        let src = decls.iter().find(|d| d.name == "src").and_then(|d| {
+            let v = &d.value;
+            let lower = v.to_ascii_lowercase();
+            let start = lower.find("url(")? + 4;
+            let rest = &v[start..];
+            let end = rest.find(')')?;
+            let url = rest[..end]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                None
+            } else {
+                Some(url)
+            }
+        });
+        if let (Some(family), Some(src)) = (family, src) {
+            if !family.is_empty() {
+                font_faces.push(FontFace { family, src });
+            }
+        }
+    }
+}
+
+/// Parses a stylesheet into rules, `@keyframes` and `@font-face` blocks.
+/// `@media` blocks are evaluated against the viewport and the reduced-motion
+/// preference. Unknown at-rules are skipped.
+pub fn parse_stylesheet_full(css: &str, viewport: (f32, f32), reduced_motion: bool) -> Stylesheet {
+    let clean = strip_comments(css);
+    let mut sheet = Stylesheet::default();
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    let mut order = 0usize;
     while i < bytes.len() {
         // Skip whitespace and stray semicolons
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';' || bytes[i] == b'}') {
@@ -1457,9 +1915,11 @@ pub fn parse_stylesheet(css: &str, viewport: (f32, f32)) -> Vec<Rule> {
             i = close + 1;
             let lower = prelude.to_ascii_lowercase();
             if let Some(cond) = lower.strip_prefix("@media") {
-                if media_matches(cond, viewport) {
-                    parse_block(body, &mut rules, &mut order);
+                if media_matches(cond, viewport, reduced_motion) {
+                    parse_rule_block(body, &mut sheet, &mut order, viewport, reduced_motion);
                 }
+            } else {
+                parse_at_rule(&lower, body, &mut sheet.keyframes, &mut sheet.font_faces);
             }
             continue;
         }
@@ -1482,10 +1942,22 @@ pub fn parse_stylesheet(css: &str, viewport: (f32, f32)) -> Vec<Rule> {
         if decls.is_empty() {
             continue;
         }
-        rules.push(Rule { selectors, decls, order });
+        sheet.rules.push(Rule { selectors, decls, order });
         order += 1;
     }
-    rules
+    sheet
+}
+
+/// Parses a stylesheet into plain rules with the default motion preference.
+#[allow(dead_code)]
+pub fn parse_stylesheet(css: &str, viewport: (f32, f32)) -> Vec<Rule> {
+    parse_stylesheet_full(css, viewport, false).rules
+}
+
+/// Parses a stylesheet with an explicit reduced-motion preference.
+#[allow(dead_code)]
+pub fn parse_stylesheet_reduced(css: &str, viewport: (f32, f32), reduced_motion: bool) -> Stylesheet {
+    parse_stylesheet_full(css, viewport, reduced_motion)
 }
 
 /// Splits a declaration block into declarations, honouring parentheses and
@@ -2262,7 +2734,7 @@ fn parse_border_shorthand(
 
 /// Applies a set of declarations to `style`. `root_font_size` and `viewport`
 /// provide the units context. `current_color` is used for `currentColor`.
-fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) {
+pub(crate) fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) {
     // Pass 1: custom properties.
     for decl in decls {
         if let Some(name) = decl.name.strip_prefix("--") {
@@ -2312,6 +2784,13 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_fon
             }
             "font-family" => {
                 style.mono = lower.contains("mono") || lower.contains("courier") || lower.contains("consolas");
+                let first = value.split(',').next().map(|f| {
+                    f.trim().trim_matches('"').trim_matches('\'').trim().to_ascii_lowercase()
+                });
+                style.font_family = first.filter(|f| {
+                    !f.is_empty()
+                        && !matches!(f.as_str(), "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy" | "system-ui")
+                });
             }
             "color" => {
                 if let Some(c) = parse_color(&lower) {
@@ -2697,6 +3176,15 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_fon
                     style.z_index = z;
                 }
             }
+            "animation" | "animation-name" | "animation-duration" | "animation-delay"
+            | "animation-iteration-count" | "animation-direction" | "animation-fill-mode"
+            | "animation-timing-function" | "animation-play-state" => {
+                apply_animation_property(&mut style.animations, decl.name.as_str(), &value);
+            }
+            "transition" | "transition-property" | "transition-duration" | "transition-delay"
+            | "transition-timing-function" => {
+                apply_transition_property(&mut style.transitions, decl.name.as_str(), &value);
+            }
             _ => {}
         }
     }
@@ -3046,8 +3534,16 @@ mod tests {
         assert_eq!(s.color, Color::from_u8(0xff, 0x6b, 0x3d, 255));
         assert_eq!(s.background_color, Color::BLACK);
         assert_eq!(s.padding[0], Length::Px(12.0));
-        // calc() is unsupported: width stays unset.
-        assert_eq!(s.width, None);
+        // calc() resolves to a linear combination of percent and pixels.
+        match s.width {
+            Some(Length::Calc(calc)) => {
+                let ctx = LengthCtx { percent: Some(1000.0), font_size: 16.0, root_font_size: 16.0, vw: 1000.0, vh: 1000.0 };
+                assert_eq!(ctx.resolve(Length::Calc(calc)), Some(990.0));
+                let none = LengthCtx { percent: None, ..ctx };
+                assert_eq!(none.resolve(Length::Calc(calc)), None);
+            }
+            other => panic!("expected calc width, got {other:?}"),
+        }
 
         let rules = parse_stylesheet("body { font: bold 20px/1.2 monospace; border: 2px solid #fff; transform: translate(-50%, -50%) rotate(45deg) scale(2); opacity: 0.5 }", (1000.0, 500.0));
         let styles = compute_styles(&dom, &rules, (1000, 500));

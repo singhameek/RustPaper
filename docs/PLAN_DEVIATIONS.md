@@ -76,3 +76,80 @@ The first Windows build of the single executable opened but was not functional e
 - The native Linux/Windows eframe window was not opened; the same layout code is exercised by the headless snapshot renderer, which uses egui tessellation plus a small software rasterizer for triangles, textures (nearest/bilinear), vertex colours and clip rectangles.
 - No CI workflows, installer, code signing, auto-update or crash reporting in 0.1.0.
 - The source was committed locally and **not pushed** to GitHub: the build environment has no GitHub push credentials (no token, no `gh` CLI, no SSH key). The connected GitHub app was used to create the repository, to enable Dependabot alerts and to read secret scanning alerts, but it could not edit branch protection or other security settings. The owner must push `main` and enable branch protection, push protection, Dependabot security updates and private vulnerability reporting (see `SECURITY.md`).
+
+## Night pass (2026-12-25 → 2026-12-26, unreleased v0.2.0-nightly)
+
+This pass worked through the 13-point feature checklist in `docs/MASTER_PLAN.md`.
+Formats are documented in `docs/FORMATS.md`; the code and that file are the
+reference for what exists.
+
+**What was added or changed**
+
+- **Config v2** (`fe-core`): playlists, display options (fit, alignment,
+  brightness, saturation, contrast, HDR preference, multi-monitor mode),
+  performance options (GPU preference, reduced motion, pause on covered, idle
+  FPS), audio options (loopback, microphone, devices, gain), automation rules
+  (per-app rules, time schedules, opt-in local weather mapping), desktop
+  options (tray, close-to-tray, autostart, hotkeys), theme accent and
+  per-wallpaper overrides. Version 1 files load unchanged. `PlaybackControl`
+  gained playback rate, volume/seek requests, fit, brightness, GPU preference,
+  reduced-motion and span source-rect controls. Settings export/import with a
+  `.bak` backup. Application wallpapers are now a supported type with an
+  `application` target block. Library import accepts `.pkg` scene packages and
+  `.rpkg` share bundles; export writes `.rpkg` bundles.
+- **Scene renderer** (`fe-scene`): `SceneDocument::to_json` writer, particle
+  layers with deterministic CPU simulation, text layers (built-in 5x7 font),
+  built-in effects in the CPU compositor (`pulse`, `tint`, `bloom`, `blur`,
+  `twist`/`warp`, `wave`/`water`, `shake`), audio bands, timeline keyframes, and
+  validated custom WGSL shader layers. The wgpu runner draws image, text and
+  particle layers, applies fit/brightness/reduced-motion/GPU preference/source
+  rect/rate, and uses custom shader pipelines with fallback. `bloom`, `blur`,
+  `twist` and `wave` are CPU-preview only on the GPU path.
+- **Web engine** (`fe-web`): CSS `@keyframes` animations, transitions, `calc()`,
+  local `@font-face` fonts, `prefers-reduced-motion` (also `matchMedia`),
+  `performance.now()`, and a software WebGL 1 subset (GLSL ES 1.00 interpreter,
+  buffers, textures, uniforms, triangle rasteriser, `drawArrays`/`drawElements`,
+  `readPixels`). Clippy is clean.
+- **Video and image** (`fe-video`): playback rate, seek, volume/mute with an
+  optional WASAPI audio thread, hardware transforms requested with fallback,
+  animated GIF playback, cover/contain/fill/tile UVs, brightness, source-rect
+  crop, GPU preference adapter selection, reduced motion, and application
+  window capture (`BitBlt` of the matched window; window enumeration and
+  process/title matching).
+- **Audio** (`fe-audio`): microphone capture, loopback + microphone mixing,
+  device selection, gain, spectrum smoothing and capture-device listing.
+- **Host** (`fe-host`): schedule/weather/playlist resolution helpers and
+  effective pause/FPS evaluation with per-app rules and covered-window pause;
+  daemon wiring for config v2, playlists, audio capture options and application
+  wallpaper dispatch.
+- **UI** (`fe-ui`): new pages (Playlists, Audio, Performance, Customise, Editor,
+  About), tag filters, profiles and settings export/import, accent colour, the
+  scene/particle/timeline editor, tray icon, close-to-tray, autostart, global
+  hotkeys, crash log and last-known-good recovery, and updated headless
+  snapshots.
+- **CLI** (`fe-cli`): `share`, `playlist` (list/show/set/assign/remove/pick),
+  `settings` (export/import/show), `profile` (list/save/apply), `doctor`, and
+  `weather` (set/off/map/clear); `set` accepts `playlist:<name>`; `validate
+  --json` includes application targets; integration tests run the real binary
+  against a temporary `RUSTPAPER_HOME`.
+
+**Not done or limited in this pass**
+
+- Windows runtime was still unavailable: every Windows-only behaviour (host,
+  probes, Media Foundation, WASAPI capture/playback, application capture, Win32
+  web presenter, wgpu presentation, tray, hotkeys, autostart) is compile-checked
+  for `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc` only.
+- Application capture uses GDI `BitBlt`, not Windows Graphics Capture; a
+  minimized source window keeps its last frame.
+- Video sound plays at 1x and restarts on seek/loop; display alignment and HDR
+  are not plumbed into the video presenter.
+- Audio playback-device listing (loopback) is not exposed yet; capture-device
+  listing covers microphones.
+- WebGL is a CPU-rasterised subset (no depth buffer, FBOs, mipmaps, multiple
+  texture units, line/point primitives or uniform arrays); the web engine has
+  no CSS grid, ES modules, `<video>`/`<audio>` or WOFF fonts.
+- Scene GPU rendering does not reproduce `bloom`/`blur`/`twist`/`wave`; `.tex`
+  textures, puppet warp, SceneScript and true 3D perspective remain unsupported
+  and are reported rather than faked.
+- A Windows release binary was not linked; the release build and size report
+  are Linux-only in this environment.

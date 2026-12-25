@@ -11,7 +11,10 @@
 
 pub mod app;
 pub mod art;
+pub mod desktop;
+pub mod editor;
 pub mod pages;
+pub mod pages_more;
 pub mod snapshot;
 pub mod state;
 pub mod theme;

@@ -17,15 +17,15 @@ use egui::{pos2, vec2};
 
 use crate::art;
 use crate::state::{
-    fps_fraction, fps_from_fraction, kind_color, Action, Filter, Page, RuleKind, UiState,
-    WallpaperItem, UI_MAX_FPS, UI_MIN_FPS,
+    fps_fraction, fps_from_fraction, kind_color, Action, DesktopToggle, Filter, Page, RuleKind,
+    UiState, WallpaperItem, UI_MAX_FPS, UI_MIN_FPS,
 };
 use crate::theme::*;
 use crate::widgets::{self, BtnKind};
 
 /// Height of the page heading area on the scrollable pages. Content scrolls
 /// below this line and is never painted over the heading or the sidebar.
-const SCROLL_TOP: f32 = 84.0;
+pub(crate) const SCROLL_TOP: f32 = 84.0;
 /// Gap between the window edge and the bottom of the content.
 const BOTTOM_PAD: f32 = 24.0;
 /// Gap between library cards.
@@ -165,7 +165,7 @@ fn monitors_content_bottom(monitor_count: usize) -> f32 {
 }
 
 /// Natural bottom edge of the Settings page content.
-const SETTINGS_CONTENT_BOTTOM: f32 = 872.0;
+const SETTINGS_CONTENT_BOTTOM: f32 = 1436.0;
 
 /// Maximum page scroll offset for a scrollable page.
 fn page_max_scroll(content_bottom: f32, screen_height: f32) -> f32 {
@@ -284,7 +284,13 @@ pub fn render(ctx: &egui::Context, state: &mut UiState) {
             match state.page {
                 Page::Library => library_page(ui, &p, full, state),
                 Page::Monitors => monitors_page(ui, &p, full, state),
+                Page::Playlists => crate::pages_more::playlists_page(ui, &p, full, state),
+                Page::Audio => crate::pages_more::audio_page(ui, &p, full, state),
+                Page::Performance => crate::pages_more::performance_page(ui, &p, full, state),
+                Page::Customise => crate::pages_more::customise_page(ui, &p, full, state),
+                Page::Editor => crate::pages_more::editor_page(ui, &p, full, state),
                 Page::Settings => settings_page(ui, &p, full, state),
+                Page::About => crate::pages_more::about_page(ui, &p, full, state),
             }
         });
     paint_toast(ctx, state);
@@ -332,64 +338,54 @@ fn sidebar(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut UiSta
     widgets::brand_wordmark(p, 62.0, 25.5, 20.5);
 
     // Navigation
-    let nav = [
-        (Page::Library, "Library", "library"),
-        (Page::Monitors, "Monitors", "monitors"),
-        (Page::Settings, "Settings", "settings"),
-    ];
-    let mut y = 96.0;
-    for (page, label, icon) in nav {
+    let accent = accent_for(&state.config);
+    let mut y = 90.0;
+    for (page, label, icon) in Page::NAV {
         let active = state.page == page;
-        let rect = Rect::from_min_size(pos2(14.0, y), vec2(w - 28.0, 40.0));
+        let rect = Rect::from_min_size(pos2(14.0, y), vec2(w - 28.0, 36.0));
         let resp = ui
             .interact(rect, Id::new(("nav", icon)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let hovered = resp.hovered();
         if active {
             p.rect_filled(rect, 10.0, Color32::from_rgb(28, 32, 41));
-            p.rect_stroke(rect, 10.0, Stroke::new(1.0, rgba(255, 107, 61, 62)), StrokeKind::Inside);
-            // ember marker on the left edge
+            p.rect_stroke(rect, 10.0, Stroke::new(1.0, with_alpha(accent, 72)), StrokeKind::Inside);
+            // accent marker on the left edge
             p.rect_filled(
-                Rect::from_center_size(pos2(rect.left() + 1.0, rect.center().y), vec2(3.0, 18.0)),
+                Rect::from_center_size(pos2(rect.left() + 1.0, rect.center().y), vec2(3.0, 16.0)),
                 1.5,
-                EMBER,
+                accent,
             );
         } else if hovered {
             p.rect_filled(rect, 10.0, rgba(255, 255, 255, 7));
         }
         let icon_color = if active {
-            EMBER
+            accent
         } else if hovered {
             TEXT
         } else {
             TEXT_2
         };
         let center = pos2(rect.left() + 25.0, rect.center().y);
-        match icon {
-            "library" => widgets::icon_library(p, center, icon_color),
-            "monitors" => widgets::icon_monitors(p, center, icon_color),
-            _ => widgets::icon_settings(p, center, icon_color),
-        }
+        widgets::nav_icon(p, center, icon, icon_color);
         p.text(
-            pos2(rect.left() + 47.0, rect.center().y),
+            pos2(rect.left() + 45.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            f_semibold(14.0),
+            f_semibold(13.2),
             if active || hovered { TEXT } else { TEXT_2 },
         );
-        if page == Page::Library {
+        let badge = match page {
+            Page::Library => Some(state.wallpapers.len().to_string()),
+            Page::Monitors => Some(state.monitors.len().to_string()),
+            Page::Playlists => Some(state.config.playlists.len().to_string()),
+            _ => None,
+        };
+        if let Some(badge) = badge {
             p.text(
                 pos2(rect.right() - 14.0, rect.center().y),
                 Align2::RIGHT_CENTER,
-                state.wallpapers.len().to_string(),
-                f_mono(10.5),
-                MUTED,
-            );
-        } else if page == Page::Monitors {
-            p.text(
-                pos2(rect.right() - 14.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                state.monitors.len().to_string(),
+                badge,
                 f_mono(10.5),
                 MUTED,
             );
@@ -397,7 +393,7 @@ fn sidebar(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut UiSta
         if resp.clicked() {
             state.pending_actions.push(Action::Navigate(page));
         }
-        y += 44.0;
+        y += 39.0;
     }
 
     // Host status card
@@ -546,6 +542,50 @@ fn library_page(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut 
             state.pending_actions.push(Action::SelectFilter(filter));
         }
         chip_x += width + 8.0;
+    }
+
+    // Tag filter: one chip that cycles All -> each tag -> All.
+    {
+        let tags = state.available_tags();
+        let current = state.tag_filter.clone();
+        let label = match &current {
+            Some(tag) => format!("Tag: {}", fit_text(p, tag, f_medium(12.5), 90.0)),
+            None => "Tag: All".to_string(),
+        };
+        let width = (widgets::text_width(p, &label, f_medium(12.5)) + 26.0).min((chip_limit - chip_x).max(0.0));
+        if width >= 70.0 {
+            let rect = Rect::from_min_size(pos2(chip_x, chip_y), vec2(width, 30.0));
+            let active = current.is_some();
+            let resp = ui
+                .interact(rect, Id::new("filter-tag"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Filter by tag");
+            let (fill, border, text) = if active {
+                (
+                    rgba(69, 214, 194, 26),
+                    Some(rgba(69, 214, 194, 120)),
+                    Color32::from_rgb(196, 244, 236),
+                )
+            } else if resp.hovered() {
+                (Color32::from_rgb(24, 27, 35), Some(BORDER_STRONG), TEXT)
+            } else {
+                (Color32::TRANSPARENT, Some(BORDER), TEXT_2)
+            };
+            widgets::chip(p, rect, &label, f_medium(12.5), fill, text, border);
+            if resp.clicked() {
+                let next = match &current {
+                    None => tags.first().cloned(),
+                    Some(cur) => {
+                        let pos = tags.iter().position(|t| t.eq_ignore_ascii_case(cur));
+                        match pos {
+                            Some(i) if i + 1 < tags.len() => Some(tags[i + 1].clone()),
+                            _ => None,
+                        }
+                    }
+                };
+                state.pending_actions.push(Action::SelectTag(next));
+            }
+        }
     }
 
     // Grid geometry
@@ -1147,7 +1187,7 @@ fn inspector_panel(ui: &mut egui::Ui, p: &egui::Painter, state: &mut UiState, re
 /// drawn through a translated child layer (so painting and hit-testing share
 /// one coordinate system), clipped to `viewport`, and the mouse wheel or the
 /// slim scrollbar on the right edge scrolls it.
-fn scroll_page(
+pub(crate) fn scroll_page(
     ui: &mut egui::Ui,
     p: &egui::Painter,
     screen: Rect,
@@ -1220,7 +1260,7 @@ fn scroll_page(
 // Monitors
 // ---------------------------------------------------------------------------
 
-fn page_heading(p: &egui::Painter, x: f32, title: &str, subtitle: &str, max_w: f32) {
+pub(crate) fn page_heading(p: &egui::Painter, x: f32, title: &str, subtitle: &str, max_w: f32) {
     p.text(pos2(x, 24.0), Align2::LEFT_TOP, title, f_display(29.0), TEXT);
     let subtitle = fit_text(p, subtitle, f_body(13.0), max_w.max(120.0));
     p.text(pos2(x, 64.0), Align2::LEFT_TOP, subtitle, f_body(13.0), TEXT_2);
@@ -1873,10 +1913,10 @@ fn settings_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &
     let galley = fit_lines(p, blurb, f_body(12.3), TEXT_2, right_w - 36.0, 70.0);
     p.galley(pos2(about.left() + 18.0, about.top() + 82.0), galley, TEXT_2);
     let facts = [
-        ("Engines", "Video · Web · Scene · Image"),
+        ("Engines", "Video · Web · Scene · Image · App"),
         ("Account", "Not required"),
         ("Telemetry", "None"),
-        ("Application wallpapers", "Not supported by design"),
+        ("Application wallpapers", "Live window capture"),
     ];
     let mut fy = about.top() + 164.0;
     for (i, (k, v)) in facts.iter().enumerate() {
@@ -1916,7 +1956,7 @@ fn settings_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &
     let shortcuts = [
         ("Ctrl + F", "Search wallpapers"),
         ("Ctrl + I", "Import a wallpaper"),
-        ("1 / 2 / 3", "Switch pages"),
+        ("1 / 2 / 3", "Library · Monitors · Settings"),
         ("Space", "Pause or resume wallpapers"),
     ];
     let mut sy = keys.top() + 48.0;
@@ -1933,6 +1973,116 @@ fn settings_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &
         );
         sy += 31.0;
     }
+
+    // ---- Desktop & profiles card ----
+    let desktop = Rect::from_min_size(pos2(content_x, 892.0), vec2(left_w, 520.0));
+    p.rect_filled(desktop, 16.0, CARD);
+    p.rect_stroke(desktop, 16.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.text(pos2(desktop.left() + 18.0, desktop.top() + 16.0), Align2::LEFT_TOP, "Desktop & profiles", f_semibold(16.0), TEXT);
+    p.text(
+        pos2(desktop.left() + 18.0, desktop.top() + 40.0),
+        Align2::LEFT_TOP,
+        fit_text(p, "Tray icon, autostart, global hotkeys and portable settings.", f_body(12.0), left_w - 36.0),
+        f_body(12.0),
+        TEXT_2,
+    );
+    let desktop_rows = [
+        ("Tray icon", "Show an icon in the notification area with Open, Pause and Quit.", state.config.desktop.tray, DesktopToggle::Tray),
+        ("Close to tray", "Closing the window keeps the host running in the tray.", state.config.desktop.close_to_tray, DesktopToggle::CloseToTray),
+        ("Start with Windows", "Add RustPaper to your user Run key.", state.config.desktop.autostart, DesktopToggle::Autostart),
+        ("Global hotkeys", "Pause, next wallpaper and quit from anywhere.", state.config.desktop.hotkeys, DesktopToggle::Hotkeys),
+    ];
+    let mut dy = desktop.top() + 72.0;
+    for (label, desc, on, toggle) in desktop_rows {
+        let max_w = left_w - 36.0 - 50.0;
+        p.text(pos2(desktop.left() + 18.0, dy), Align2::LEFT_TOP, fit_text(p, label, f_medium(13.2), max_w), f_medium(13.2), TEXT);
+        p.text(pos2(desktop.left() + 18.0, dy + 19.0), Align2::LEFT_TOP, fit_text(p, desc, f_body(11.5), max_w), f_body(11.5), TEXT_2);
+        let tr = Rect::from_min_size(pos2(desktop.right() - 18.0 - 36.0, dy + 5.0), vec2(36.0, 20.0));
+        if widgets::toggle(ui, p, tr, on, Id::new(("desktop-toggle", label))).clicked() {
+            state.pending_actions.push(Action::SetDesktopToggle(toggle));
+        }
+        dy += 49.0;
+    }
+    p.line_segment([pos2(desktop.left() + 18.0, desktop.top() + 270.0), pos2(desktop.right() - 18.0, desktop.top() + 270.0)], Stroke::new(1.0, BORDER));
+
+    // Profiles (saved assignment presets)
+    p.text(pos2(desktop.left() + 18.0, desktop.top() + 284.0), Align2::LEFT_TOP, "PROFILES", f_mono(9.0), MUTED);
+    let prof_w = (left_w - 36.0 - 104.0).max(60.0);
+    let prof_rect = Rect::from_min_size(pos2(desktop.left() + 18.0, desktop.top() + 306.0), vec2(prof_w, 34.0));
+    p.rect_filled(prof_rect, 9.0, INPUT);
+    p.rect_stroke(prof_rect, 9.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    ui.put(
+        Rect::from_min_max(pos2(prof_rect.left() + 12.0, prof_rect.top() + 4.0), pos2(prof_rect.right() - 8.0, prof_rect.bottom() - 4.0)),
+        egui::TextEdit::singleline(&mut state.new_preset_name)
+            .id(Id::new("profile-name"))
+            .frame(false)
+            .font(f_body(12.5))
+            .text_color(TEXT)
+            .hint_text(egui::RichText::new("Work, Gaming, Night...").color(MUTED).font(f_body(12.5)))
+            .margin(egui::Margin::ZERO)
+            .vertical_align(egui::Align::Center)
+            .desired_width(f32::INFINITY),
+    );
+    let prof_btn = Rect::from_min_size(pos2(prof_rect.right() + 8.0, desktop.top() + 306.0), vec2(96.0, 34.0));
+    if widgets::button(ui, p, prof_btn, "Save profile", BtnKind::Soft, Id::new("profile-save")).clicked() {
+        state.pending_actions.push(Action::SavePreset(state.new_preset_name.clone()));
+    }
+    let preset_names: Vec<String> = state.config.presets.keys().take(2).cloned().collect();
+    if preset_names.is_empty() {
+        p.text(
+            pos2(desktop.left() + 18.0, desktop.top() + 352.0),
+            Align2::LEFT_TOP,
+            "No profiles yet. A profile saves the current monitor assignments.",
+            f_body(11.5),
+            MUTED,
+        );
+    }
+    let mut py = desktop.top() + 352.0;
+    for name in &preset_names {
+        p.text(
+            pos2(desktop.left() + 18.0, py + 12.0),
+            Align2::LEFT_CENTER,
+            fit_text(p, name, f_medium(12.5), (left_w - 36.0 - 140.0).max(40.0)),
+            f_medium(12.5),
+            TEXT,
+        );
+        let apply_rect = Rect::from_min_size(pos2(desktop.right() - 18.0 - 124.0, py), vec2(68.0, 26.0));
+        if widgets::button(ui, p, apply_rect, "Apply", BtnKind::Secondary, Id::new(("profile-apply", name))).clicked() {
+            state.pending_actions.push(Action::ApplyPreset(name.clone()));
+        }
+        let del_rect = Rect::from_min_size(pos2(desktop.right() - 18.0 - 48.0, py), vec2(48.0, 26.0));
+        if widgets::button(ui, p, del_rect, "Del", BtnKind::Ghost, Id::new(("profile-del", name))).clicked() {
+            state.pending_actions.push(Action::DeletePreset(name.clone()));
+        }
+        py += 34.0;
+    }
+    p.line_segment([pos2(desktop.left() + 18.0, desktop.top() + 426.0), pos2(desktop.right() - 18.0, desktop.top() + 426.0)], Stroke::new(1.0, BORDER));
+
+    // Portable settings export / import
+    p.text(pos2(desktop.left() + 18.0, desktop.top() + 440.0), Align2::LEFT_TOP, "SETTINGS FILE", f_mono(9.0), MUTED);
+    let io_w = (left_w - 36.0 - 8.0 - 136.0).max(60.0);
+    let io_rect = Rect::from_min_size(pos2(desktop.left() + 18.0, desktop.top() + 464.0), vec2(io_w, 34.0));
+    p.rect_filled(io_rect, 9.0, INPUT);
+    p.rect_stroke(io_rect, 9.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    ui.put(
+        Rect::from_min_max(pos2(io_rect.left() + 12.0, io_rect.top() + 4.0), pos2(io_rect.right() - 8.0, io_rect.bottom() - 4.0)),
+        egui::TextEdit::singleline(&mut state.settings_io_path)
+            .id(Id::new("settings-io-path"))
+            .frame(false)
+            .font(f_mono(10.5))
+            .text_color(TEXT)
+            .margin(egui::Margin::ZERO)
+            .vertical_align(egui::Align::Center)
+            .desired_width(f32::INFINITY),
+    );
+    let exp_rect = Rect::from_min_size(pos2(io_rect.right() + 8.0, desktop.top() + 464.0), vec2(64.0, 34.0));
+    if widgets::button(ui, p, exp_rect, "Export", BtnKind::Secondary, Id::new("settings-export")).clicked() {
+        state.pending_actions.push(Action::ExportSettings(state.settings_io_path.clone()));
+    }
+    let imp_rect = Rect::from_min_size(pos2(exp_rect.right() + 6.0, desktop.top() + 464.0), vec2(64.0, 34.0));
+    if widgets::button(ui, p, imp_rect, "Import", BtnKind::Secondary, Id::new("settings-import-file")).clicked() {
+        state.pending_actions.push(Action::ImportSettings(state.settings_io_path.clone()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,7 +2090,7 @@ fn settings_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &
 // ---------------------------------------------------------------------------
 
 /// Shortens `text` with a trailing ellipsis until it fits `max_w` points.
-fn fit_text(p: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
+pub(crate) fn fit_text(p: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
     if widgets::text_width(p, text, font.clone()) <= max_w {
         return text.to_string();
     }
@@ -1958,7 +2108,7 @@ fn fit_text(p: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> St
 
 /// Lays out `text` wrapped to `max_w`; if the result is taller than `max_h`
 /// points it is shortened with an ellipsis so it never spills out of its card.
-fn fit_lines(
+pub(crate) fn fit_lines(
     p: &egui::Painter,
     text: &str,
     font: egui::FontId,
@@ -2191,7 +2341,11 @@ mod tests {
         let two_rows = grid_content_height(2, l.card_h, GRID_GAP);
         assert!(two_rows <= l.grid_bottom - l.grid_top);
         assert!(l.footer);
-        assert_eq!(page_max_scroll(SETTINGS_CONTENT_BOTTOM, 900.0), 0.0);
+        // The Settings page grew a Desktop & profiles card below the old cards.
+        assert_eq!(
+            page_max_scroll(SETTINGS_CONTENT_BOTTOM, SETTINGS_CONTENT_BOTTOM + 8.0),
+            0.0
+        );
         assert!(page_max_scroll(SETTINGS_CONTENT_BOTTOM, 720.0) > 100.0);
         assert_eq!(page_max_scroll(monitors_content_bottom(2), 900.0), 0.0);
         assert!(page_max_scroll(monitors_content_bottom(3), 900.0) > 100.0);

@@ -42,6 +42,12 @@ pub fn run(out_dir: &Path) -> Result<(), String> {
         (Page::Library, "library"),
         (Page::Monitors, "monitors"),
         (Page::Settings, "settings"),
+        (Page::Playlists, "playlists"),
+        (Page::Audio, "audio"),
+        (Page::Performance, "performance"),
+        (Page::Customise, "customise"),
+        (Page::Editor, "editor"),
+        (Page::About, "about"),
     ];
 
     for (page, name) in pages {
@@ -303,6 +309,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_desktop_card_renders_when_scrolled_into_view() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::snapshot_demo(Page::Settings);
+        state.toast = None;
+        state.page_scroll = 600.0;
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32));
+        let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, 3).unwrap();
+        assert!(count_non_uniform(&rgba) > 50_000, "scrolled settings page looks blank");
+        let path = std::env::temp_dir().join("rp-ui-settings-desktop.png");
+        let _ = image::save_buffer(&path, &rgba, SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, image::ColorType::Rgba8);
+    }
+
+    #[test]
+    fn every_page_renders_non_blank_at_the_reference_size() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32));
+        for (page, _, _) in Page::NAV {
+            let mut state = UiState::snapshot_demo(page);
+            state.toast = None;
+            let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, 2)
+                .unwrap_or_else(|e| panic!("{page:?}: {e}"));
+            assert_eq!(rgba.len(), (SNAPSHOT_WIDTH * SNAPSHOT_HEIGHT * 4) as usize);
+            let varied = count_non_uniform(&rgba);
+            assert!(varied > 20_000, "{page:?} page looks blank ({varied} varied pixels)");
+            // Nothing on the page may push a pending action into an invalid state.
+            state.apply_pending();
+        }
+    }
+
+    #[test]
+    fn editor_page_paints_the_selected_layer_and_timeline() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut state = UiState::snapshot_demo(Page::Editor);
+        state.toast = None;
+        state.editor.playing = false;
+        let mut textures = HashMap::new();
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32));
+        let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, 3).unwrap();
+        assert!(count_non_uniform(&rgba) > 50_000, "editor page looks blank");
+        // The accent marker uses the configured accent colour.
+        let accent_seen = rgba.chunks_exact(4).any(|px| {
+            px[0] > 200 && (60..120).contains(&px[1]) && px[2] < 110
+        });
+        assert!(accent_seen, "ember accent was not painted on the editor page");
+    }
+
+    #[test]
     fn bilinear_sampler_clamps_and_blends() {
         let tex = SoftTexture {
             w: 2,
@@ -387,7 +445,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut full = ctx.run(raw, |ctx| pages::render(ctx, state));
+        let full = ctx.run(raw, |ctx| pages::render(ctx, state));
         apply_textures(textures, &full.textures_delta);
     }
 

@@ -5,15 +5,48 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
-use fe_core::{Config, Library, MonitorInfo, WallpaperType};
+use fe_core::{
+    AppAction, AppRule, Config, Fit, GpuPreference, Library, MonitorInfo, MultiMonitorMode,
+    Playlist, ScheduleRule, WallpaperType,
+};
 
 use crate::art;
+use crate::editor::EditorState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Library,
     Monitors,
+    Playlists,
+    Audio,
+    Performance,
+    Customise,
+    Editor,
     Settings,
+    About,
+}
+
+impl Page {
+    /// Sidebar order with the label and icon key of each page.
+    pub const NAV: [(Page, &'static str, &'static str); 9] = [
+        (Page::Library, "Library", "library"),
+        (Page::Monitors, "Monitors", "monitors"),
+        (Page::Playlists, "Playlists", "playlists"),
+        (Page::Audio, "Audio", "audio"),
+        (Page::Performance, "Performance", "performance"),
+        (Page::Customise, "Customise", "customise"),
+        (Page::Editor, "Editor", "editor"),
+        (Page::Settings, "Settings", "settings"),
+        (Page::About, "About", "about"),
+    ];
+
+    pub fn label(self) -> &'static str {
+        Self::NAV
+            .iter()
+            .find(|(page, _, _)| *page == self)
+            .map(|(_, label, _)| *label)
+            .unwrap_or("Page")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,15 +56,17 @@ pub enum Filter {
     Web,
     Scene,
     Image,
+    Application,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 5] = [
+    pub const ALL: [Filter; 6] = [
         Filter::All,
         Filter::Video,
         Filter::Web,
         Filter::Scene,
         Filter::Image,
+        Filter::Application,
     ];
 
     pub fn label(self) -> &'static str {
@@ -41,6 +76,7 @@ impl Filter {
             Filter::Web => "Web",
             Filter::Scene => "Scene",
             Filter::Image => "Image",
+            Filter::Application => "App",
         }
     }
 
@@ -51,8 +87,21 @@ impl Filter {
             Filter::Web => *kind == WallpaperType::Web,
             Filter::Scene => *kind == WallpaperType::Scene,
             Filter::Image => *kind == WallpaperType::Image,
+            Filter::Application => *kind == WallpaperType::Application,
         }
     }
+}
+
+/// Playlist filters offered as chips on the Playlists page.
+pub const PLAYLIST_TYPES: [&str; 5] = ["video", "web", "scene", "image", "application"];
+
+/// Which desktop toggle an action flips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopToggle {
+    Tray,
+    CloseToTray,
+    Autostart,
+    Hotkeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +204,58 @@ pub enum Action {
     CloseImport,
     DoImport,
     Rescan,
+    /// Assigns the next wallpaper in the library to the selected monitor.
+    NextWallpaper,
+    SelectTag(Option<String>),
+    // Playlists
+    SelectPlaylist(String),
+    AddPlaylist(String),
+    RemovePlaylist(String),
+    PlaylistAddItem { playlist: String, item: String },
+    PlaylistRemoveItem { playlist: String, index: usize },
+    PlaylistSetInterval { playlist: String, secs: u64 },
+    PlaylistToggleShuffle { playlist: String },
+    PlaylistToggleTag { playlist: String, tag: String },
+    PlaylistToggleType { playlist: String, kind: String },
+    AssignPlaylist { playlist: String, monitor: String },
+    // Audio
+    SetAudioLoopback(bool),
+    SetAudioMicrophone(bool),
+    SetAudioGain(f32),
+    SetAudioDevice(String),
+    SetMicrophoneDevice(String),
+    // Performance and app rules
+    SetGpu(GpuPreference),
+    SetReducedMotion(bool),
+    SetPauseOnCovered(bool),
+    SetIdleFps(u32),
+    AddAppRule { process: String, title_contains: String, action: AppAction },
+    RemoveAppRule(usize),
+    CycleAppRuleAction(usize),
+    // Customise
+    SetFit(Fit),
+    SetAlignX(f32),
+    SetAlignY(f32),
+    SetBrightness(f32),
+    SetSaturation(f32),
+    SetContrast(f32),
+    SetHdr(bool),
+    SetMultiMonitor(MultiMonitorMode),
+    SetAccent(String),
+    AddSchedule(ScheduleRule),
+    RemoveSchedule(usize),
+    UpdateSchedule { index: usize, rule: ScheduleRule },
+    SetWeatherEnabled(bool),
+    SetWeatherCurrent(String),
+    SetWeatherMap { condition: String, wallpaper: String },
+    RemoveWeatherMap(String),
+    // Desktop extras, profiles and settings files
+    SetDesktopToggle(DesktopToggle),
+    SavePreset(String),
+    ApplyPreset(String),
+    DeletePreset(String),
+    ExportSettings(String),
+    ImportSettings(String),
 }
 
 pub struct UiState {
@@ -189,6 +290,32 @@ pub struct UiState {
     /// Set when the import modal opens so its path field receives focus.
     pub import_focus_pending: bool,
     pub pending_actions: Vec<Action>,
+    /// Selected tag filter chip on the Library page.
+    pub tag_filter: Option<String>,
+    /// Selected playlist on the Playlists page.
+    pub selected_playlist: Option<String>,
+    /// Index of the app rule selected for editing on the Performance page.
+    pub selected_app_rule: Option<usize>,
+    /// Text and action of the "add app rule" row.
+    pub new_app_process: String,
+    pub new_app_title: String,
+    pub new_app_action: u8,
+    pub new_app_fps: u32,
+    /// Draft used by the "add schedule" row on the Customise page.
+    pub draft_schedule: ScheduleRule,
+    /// Draft used by the "add weather mapping" row.
+    pub draft_weather_condition: String,
+    pub new_playlist_name: String,
+    pub new_preset_name: String,
+    /// Path used by the settings export/import buttons.
+    pub settings_io_path: String,
+    /// Scene editor state (layers, particles, effects, timeline, project).
+    pub editor: EditorState,
+    /// Text fields bound to the audio device ids on the Audio page.
+    pub audio_device_input: String,
+    pub mic_device_input: String,
+    /// Text field bound to the accent colour on the Customise page.
+    pub accent_input: String,
 }
 
 impl UiState {
@@ -205,6 +332,49 @@ impl UiState {
         let mut config = Config::default();
         config.set_assignment("DISPLAY-1", "aurora-drift");
         config.set_assignment("DISPLAY-2", "tidal-glass");
+        config.playlists.insert(
+            "Night".into(),
+            Playlist {
+                items: vec![
+                    "aurora-drift".into(),
+                    "night-circuit".into(),
+                    "paper-moon".into(),
+                ],
+                interval_secs: 120,
+                shuffle: true,
+                tags: vec!["parallax".into()],
+                types: Vec::new(),
+            },
+        );
+        config.playlists.insert(
+            "Web Showcase".into(),
+            Playlist {
+                items: vec!["tidal-glass".into(), "signal-bloom".into()],
+                interval_secs: 300,
+                shuffle: false,
+                tags: Vec::new(),
+                types: vec!["web".into()],
+            },
+        );
+        config.rules.apps.push(AppRule {
+            process: "game.exe".into(),
+            title_contains: String::new(),
+            action: AppAction::Pause,
+        });
+        config.rules.apps.push(AppRule {
+            process: "code.exe".into(),
+            title_contains: String::new(),
+            action: AppAction::throttle(30),
+        });
+        config.rules.schedules.push(ScheduleRule {
+            days: vec![1, 2, 3, 4, 5],
+            start_minute: 9 * 60,
+            end_minute: 17 * 60,
+            monitor: "*".into(),
+            wallpaper: "night-circuit".into(),
+        });
+        config.rules.weather.conditions.insert("rain".into(), "tidal-glass".into());
+        config.rules.weather.conditions.insert("snow".into(), "paper-moon".into());
 
         let wallpapers = vec![
             WallpaperItem {
@@ -304,6 +474,31 @@ impl UiState {
             preview_misses: HashSet::new(),
             import_focus_pending: false,
             pending_actions: Vec::new(),
+            tag_filter: None,
+            selected_playlist: Some("Night".into()),
+            selected_app_rule: None,
+            new_app_process: String::new(),
+            new_app_title: String::new(),
+            new_app_action: 0,
+            new_app_fps: 30,
+            draft_schedule: ScheduleRule {
+                days: vec![1, 2, 3, 4, 5],
+                start_minute: 18 * 60,
+                end_minute: 23 * 60,
+                monitor: String::new(),
+                wallpaper: "aurora-drift".into(),
+            },
+            draft_weather_condition: "clear".into(),
+            new_playlist_name: String::new(),
+            new_preset_name: String::new(),
+            settings_io_path: fe_core::config_dir()
+                .join("rustpaper-settings.json")
+                .display()
+                .to_string(),
+            editor: EditorState::demo(),
+            audio_device_input: String::new(),
+            mic_device_input: String::new(),
+            accent_input: fe_core::DEFAULT_ACCENT.to_string(),
         }
     }
 
@@ -342,6 +537,15 @@ impl UiState {
                 }),
             ),
         };
+        let audio_in = config.audio.device.clone().unwrap_or_default();
+        let mic_in = config.audio.microphone_device.clone().unwrap_or_default();
+        let accent_in = config.theme.accent.clone();
+        let settings_io = path
+            .parent()
+            .map(|p| p.join("rustpaper-settings.json"))
+            .unwrap_or_else(|| PathBuf::from("rustpaper-settings.json"))
+            .display()
+            .to_string();
         let mut state = Self {
             config,
             wallpapers: Vec::new(),
@@ -366,6 +570,28 @@ impl UiState {
             preview_misses: HashSet::new(),
             import_focus_pending: false,
             pending_actions: Vec::new(),
+            tag_filter: None,
+            selected_playlist: None,
+            selected_app_rule: None,
+            new_app_process: String::new(),
+            new_app_title: String::new(),
+            new_app_action: 0,
+            new_app_fps: 30,
+            draft_schedule: ScheduleRule {
+                days: vec![1, 2, 3, 4, 5],
+                start_minute: 18 * 60,
+                end_minute: 23 * 60,
+                monitor: String::new(),
+                wallpaper: String::new(),
+            },
+            draft_weather_condition: "clear".into(),
+            new_playlist_name: String::new(),
+            new_preset_name: String::new(),
+            settings_io_path: settings_io,
+            editor: EditorState::default(),
+            audio_device_input: audio_in,
+            mic_device_input: mic_in,
+            accent_input: accent_in,
         };
         state.rescan_library(false);
         let host_path = state.host_config_path();
@@ -439,6 +665,10 @@ impl UiState {
         self.wallpapers
             .iter()
             .filter(|w| self.filter.matches(&w.kind))
+            .filter(|w| match &self.tag_filter {
+                None => true,
+                Some(tag) => w.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)),
+            })
             .filter(|w| {
                 if query.is_empty() {
                     return true;
@@ -449,6 +679,21 @@ impl UiState {
                     || w.tags.iter().any(|t| t.to_lowercase().contains(&query))
             })
             .collect()
+    }
+
+    /// All tags in the library, sorted and de-duplicated (case-insensitive).
+    pub fn available_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = Vec::new();
+        for w in &self.wallpapers {
+            for tag in &w.tags {
+                let tag = tag.trim();
+                if !tag.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                    tags.push(tag.to_string());
+                }
+            }
+        }
+        tags.sort_by_key(|t| t.to_lowercase());
+        tags
     }
 
     pub fn count_for(&self, filter: Filter) -> usize {
@@ -515,6 +760,29 @@ impl UiState {
                 false
             }
         }
+    }
+
+    /// Applies `change` to the config, saves it in live mode (rolling back on
+    /// failure) and asks a running host to reload its config. Returns true
+    /// when the change was kept.
+    pub fn update_config(&mut self, change: impl FnOnce(&mut Config)) -> bool {
+        let previous = self.config.clone();
+        change(&mut self.config);
+        if self.live && !self.persist() {
+            self.config = previous;
+            return false;
+        }
+        if self.live {
+            let host_path = self.host_config_path();
+            self.host_running = notify_host_rescan(&host_path);
+        }
+        true
+    }
+
+    /// Like [`Self::update_config`] for changes whose save result the caller
+    /// does not need to branch on.
+    pub fn apply_config(&mut self, change: impl FnOnce(&mut Config)) {
+        let _ = self.update_config(change);
     }
 
     pub fn assign(&mut self, wallpaper_id: &str, monitor_id: &str) {
@@ -757,6 +1025,7 @@ impl UiState {
             Action::ClearFilters => {
                 self.filter = Filter::All;
                 self.search.clear();
+                self.tag_filter = None;
             }
             Action::AssignSelected => {
                 if let (Some(w), Some(m)) = (
@@ -851,6 +1120,512 @@ impl UiState {
             }
             Action::DoImport => self.do_import(),
             Action::Rescan => self.rescan(),
+            Action::NextWallpaper => {
+                if let Some(monitor) = self.selected_monitor.clone() {
+                    if !self.wallpapers.is_empty() {
+                        let current = self.config.assignment_for(&monitor).map(str::to_string);
+                        let pos = current
+                            .as_deref()
+                            .and_then(|c| self.wallpapers.iter().position(|w| w.id == c));
+                        let next = match pos {
+                            Some(i) => (i + 1) % self.wallpapers.len(),
+                            None => 0,
+                        };
+                        let id = self.wallpapers[next].id.clone();
+                        self.assign(&id, &monitor);
+                    }
+                }
+            }
+            Action::SelectTag(tag) => {
+                self.tag_filter = tag
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+            }
+            Action::SelectPlaylist(name) => {
+                if self.config.playlists.contains_key(&name) {
+                    self.selected_playlist = Some(name);
+                }
+            }
+            Action::AddPlaylist(name) => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.notify(false, "Enter a playlist name first.");
+                    return;
+                }
+                if self.config.playlists.contains_key(&name) {
+                    self.selected_playlist = Some(name.clone());
+                    self.notify(false, format!("Playlist {name} already exists"));
+                    return;
+                }
+                let seed = self
+                    .selected_wallpaper
+                    .clone()
+                    .filter(|id| self.wallpaper(id).is_some())
+                    .or_else(|| self.wallpapers.first().map(|w| w.id.clone()));
+                let Some(seed) = seed else {
+                    self.notify(false, "Import a wallpaper before creating a playlist.");
+                    return;
+                };
+                let insert_name = name.clone();
+                if self.update_config(move |c| {
+                    c.playlists
+                        .insert(insert_name, Playlist::new(vec![seed], 120, false));
+                }) {
+                    self.selected_playlist = Some(name.clone());
+                    self.notify(true, format!("Playlist {name} created"));
+                }
+            }
+            Action::RemovePlaylist(name) => {
+                if !self.config.playlists.contains_key(&name) {
+                    return;
+                }
+                let key = name.clone();
+                if self.update_config(move |c| {
+                    c.playlists.remove(&key);
+                }) {
+                    if self.selected_playlist.as_deref() == Some(name.as_str()) {
+                        self.selected_playlist = self.config.playlists.keys().next().cloned();
+                    }
+                    self.notify(true, format!("Playlist {name} removed"));
+                }
+            }
+            Action::PlaylistAddItem { playlist, item } => {
+                if self.wallpaper(&item).is_none() {
+                    return;
+                }
+                let (pl, it) = (playlist.clone(), item.clone());
+                let added = self.update_config(move |c| {
+                    if let Some(p) = c.playlists.get_mut(&pl) {
+                        if !p.items.contains(&it) {
+                            p.items.push(it);
+                        }
+                    }
+                });
+                if added {
+                    self.notify(true, format!("Added {item} to {playlist}"));
+                }
+            }
+            Action::PlaylistRemoveItem { playlist, index } => {
+                let pl = playlist.clone();
+                let removed = self
+                    .config
+                    .playlists
+                    .get(&playlist)
+                    .map(|p| index < p.items.len())
+                    .unwrap_or(false);
+                if !removed {
+                    return;
+                }
+                let changed = self.update_config(move |c| {
+                    if let Some(p) = c.playlists.get_mut(&pl) {
+                        if index < p.items.len() {
+                            p.items.remove(index);
+                        }
+                    }
+                });
+                if changed {
+                    // The config sanitizer drops empty playlists on load/save, so
+                    // drop them in memory too and keep the selection valid.
+                    self.config.playlists.retain(|_, p| !p.items.is_empty());
+                    if !self.config.playlists.contains_key(&playlist) {
+                        self.selected_playlist = self.config.playlists.keys().next().cloned();
+                        self.notify(true, format!("Playlist {playlist} is empty and was removed"));
+                    }
+                }
+            }
+            Action::PlaylistSetInterval { playlist, secs } => {
+                let secs = secs.clamp(5, fe_core::MAX_INTERVAL_SECS);
+                let pl = playlist.clone();
+                self.apply_config(move |c| {
+                    if let Some(p) = c.playlists.get_mut(&pl) {
+                        p.interval_secs = secs;
+                    }
+                });
+            }
+            Action::PlaylistToggleShuffle { playlist } => {
+                let pl = playlist.clone();
+                self.apply_config(move |c| {
+                    if let Some(p) = c.playlists.get_mut(&pl) {
+                        p.shuffle = !p.shuffle;
+                    }
+                });
+            }
+            Action::PlaylistToggleTag { playlist, tag } => {
+                let tag = tag.trim().to_ascii_lowercase();
+                if tag.is_empty() {
+                    return;
+                }
+                let pl = playlist.clone();
+                self.apply_config(move |c| {
+                    if let Some(p) = c.playlists.get_mut(&pl) {
+                        if let Some(pos) = p.tags.iter().position(|t| t == &tag) {
+                            p.tags.remove(pos);
+                        } else {
+                            p.tags.push(tag);
+                        }
+                    }
+                });
+            }
+            Action::PlaylistToggleType { playlist, kind } => {
+                let kind = kind.trim().to_ascii_lowercase();
+                if !PLAYLIST_TYPES.contains(&kind.as_str()) {
+                    return;
+                }
+                let pl = playlist.clone();
+                self.apply_config(move |c| {
+                    if let Some(p) = c.playlists.get_mut(&pl) {
+                        if let Some(pos) = p.types.iter().position(|t| t == &kind) {
+                            p.types.remove(pos);
+                        } else {
+                            p.types.push(kind);
+                        }
+                    }
+                });
+            }
+            Action::AssignPlaylist { playlist, monitor } => {
+                let monitor_label = self
+                    .monitor(&monitor)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| monitor.clone());
+                if !self.config.playlists.contains_key(&playlist) || self.monitor(&monitor).is_none() {
+                    self.notify(false, "That playlist or display is no longer available.");
+                    return;
+                }
+                let value = format!("playlist:{playlist}");
+                let mon = monitor.clone();
+                if self.update_config(move |c| c.set_assignment(&mon, &value)) {
+                    self.notify(true, format!("Playlist {playlist} is now live on {monitor_label}"));
+                }
+            }
+            Action::SetAudioLoopback(on) => {
+                if self.update_config(move |c| c.audio.loopback = on) {
+                    self.notify(true, if on { "System audio capture on" } else { "System audio capture off" });
+                }
+            }
+            Action::SetAudioMicrophone(on) => {
+                if self.update_config(move |c| c.audio.microphone = on) {
+                    self.notify(true, if on { "Microphone capture on" } else { "Microphone capture off" });
+                }
+            }
+            Action::SetAudioGain(gain) => {
+                let gain = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
+                self.apply_config(move |c| c.audio.gain = gain);
+            }
+            Action::SetAudioDevice(device) => {
+                let device = device.trim().to_string();
+                self.audio_device_input = device.clone();
+                let value = (!device.is_empty()).then_some(device);
+                self.apply_config(move |c| c.audio.device = value);
+            }
+            Action::SetMicrophoneDevice(device) => {
+                let device = device.trim().to_string();
+                self.mic_device_input = device.clone();
+                let value = (!device.is_empty()).then_some(device);
+                self.apply_config(move |c| c.audio.microphone_device = value);
+            }
+            Action::SetGpu(gpu) => {
+                if self.update_config(move |c| c.performance.gpu = gpu) {
+                    self.notify(true, format!("GPU preference: {gpu}"));
+                }
+            }
+            Action::SetReducedMotion(on) => {
+                self.apply_config(move |c| c.performance.reduced_motion = on);
+            }
+            Action::SetPauseOnCovered(on) => {
+                self.apply_config(move |c| c.performance.pause_on_covered = on);
+            }
+            Action::SetIdleFps(fps) => {
+                let fps = fps.clamp(1, 60);
+                self.apply_config(move |c| c.performance.idle_fps = fps);
+            }
+            Action::AddAppRule { process, title_contains, action } => {
+                let process = process.trim().to_string();
+                let title_contains = title_contains.trim().to_string();
+                if process.is_empty() && title_contains.is_empty() {
+                    self.notify(false, "An app rule needs a process name or a window title.");
+                    return;
+                }
+                let action = match action {
+                    AppAction::Throttle(fps) => AppAction::throttle(fps),
+                    other => other,
+                };
+                if self.update_config(move |c| {
+                    if c.rules.apps.len() < fe_core::MAX_RULES {
+                        c.rules.apps.push(AppRule {
+                            process,
+                            title_contains,
+                            action,
+                        });
+                    }
+                }) {
+                    self.new_app_process.clear();
+                    self.new_app_title.clear();
+                    self.notify(true, "App rule added");
+                }
+            }
+            Action::RemoveAppRule(index) => {
+                if index >= self.config.rules.apps.len() {
+                    return;
+                }
+                if self.update_config(move |c| {
+                    if index < c.rules.apps.len() {
+                        c.rules.apps.remove(index);
+                    }
+                }) {
+                    self.selected_app_rule = None;
+                    self.notify(true, "App rule removed");
+                }
+            }
+            Action::CycleAppRuleAction(index) => {
+                let Some(rule) = self.config.rules.apps.get(index).cloned() else {
+                    return;
+                };
+                let next = match rule.action {
+                    AppAction::Pause => AppAction::Play,
+                    AppAction::Play => AppAction::throttle(30),
+                    AppAction::Throttle(_) => AppAction::Pause,
+                };
+                self.apply_config(move |c| {
+                    if let Some(r) = c.rules.apps.get_mut(index) {
+                        r.action = next;
+                    }
+                });
+            }
+            Action::SetFit(fit) => {
+                self.apply_config(move |c| c.display.fit = fit);
+            }
+            Action::SetAlignX(v) => {
+                let v = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+                self.apply_config(move |c| c.display.align_x = v);
+            }
+            Action::SetAlignY(v) => {
+                let v = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+                self.apply_config(move |c| c.display.align_y = v);
+            }
+            Action::SetBrightness(v) => {
+                let v = if v.is_finite() { v.clamp(0.1, 1.5) } else { 1.0 };
+                self.apply_config(move |c| c.display.brightness = v);
+            }
+            Action::SetSaturation(v) => {
+                let v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+                self.apply_config(move |c| c.display.saturation = v);
+            }
+            Action::SetContrast(v) => {
+                let v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+                self.apply_config(move |c| c.display.contrast = v);
+            }
+            Action::SetHdr(on) => {
+                self.apply_config(move |c| c.display.hdr = on);
+            }
+            Action::SetMultiMonitor(mode) => {
+                if self.update_config(move |c| c.display.multi_monitor = mode) {
+                    self.notify(true, format!("Multi-monitor mode: {mode}"));
+                }
+            }
+            Action::SetAccent(color) => {
+                let color = color.trim().to_string();
+                if !fe_core::is_valid_accent(&color) {
+                    self.notify(false, format!("Accent must be a #rrggbb colour, not '{color}'"));
+                    return;
+                }
+                let value = color.clone();
+                self.accent_input = color.clone();
+                if self.update_config(move |c| c.theme.accent = value) {
+                    self.notify(true, format!("Accent colour set to {color}"));
+                }
+            }
+            Action::AddSchedule(rule) => {
+                let mut rule = rule;
+                rule.wallpaper = rule.wallpaper.trim().to_string();
+                if rule.wallpaper.is_empty() {
+                    self.notify(false, "Pick a wallpaper for the schedule.");
+                    return;
+                }
+                rule.monitor = rule.monitor.trim().to_string();
+                rule.days.retain(|d| *d < 7);
+                rule.days.sort_unstable();
+                rule.days.dedup();
+                rule.start_minute = rule.start_minute.min(1439);
+                rule.end_minute = rule.end_minute.min(1440);
+                if self.update_config(move |c| {
+                    if c.rules.schedules.len() < fe_core::MAX_RULES {
+                        c.rules.schedules.push(rule);
+                    }
+                }) {
+                    self.notify(true, "Schedule added");
+                }
+            }
+            Action::RemoveSchedule(index) => {
+                if index >= self.config.rules.schedules.len() {
+                    return;
+                }
+                if self.update_config(move |c| {
+                    if index < c.rules.schedules.len() {
+                        c.rules.schedules.remove(index);
+                    }
+                }) {
+                    self.notify(true, "Schedule removed");
+                }
+            }
+            Action::UpdateSchedule { index, rule } => {
+                if index >= self.config.rules.schedules.len() {
+                    return;
+                }
+                let mut rule = rule;
+                rule.wallpaper = rule.wallpaper.trim().to_string();
+                if rule.wallpaper.is_empty() {
+                    return;
+                }
+                if self.update_config(move |c| {
+                    if let Some(slot) = c.rules.schedules.get_mut(index) {
+                        *slot = rule;
+                    }
+                }) {
+                    self.notify(true, "Schedule updated");
+                }
+            }
+            Action::SetWeatherEnabled(on) => {
+                if self.update_config(move |c| c.rules.weather.enabled = on) {
+                    self.notify(true, if on { "Weather rule on (local condition only)" } else { "Weather rule off" });
+                }
+            }
+            Action::SetWeatherCurrent(condition) => {
+                let condition = condition.trim().to_ascii_lowercase();
+                let value = (!condition.is_empty()).then_some(condition);
+                let label = value.clone();
+                if self.update_config(move |c| c.rules.weather.current = value) {
+                    self.notify(true, match label { Some(v) => format!("Weather condition: {v}"), None => "Weather condition cleared".into() });
+                }
+            }
+            Action::SetWeatherMap { condition, wallpaper } => {
+                let condition = fe_core::normalize_condition(&condition);
+                let wallpaper = wallpaper.trim().to_string();
+                if condition.is_empty() || wallpaper.is_empty() {
+                    self.notify(false, "A weather mapping needs a condition and a wallpaper.");
+                    return;
+                }
+                if self.update_config(move |c| {
+                    c.rules.weather.conditions.insert(condition, wallpaper);
+                }) {
+                    self.notify(true, "Weather mapping saved");
+                }
+            }
+            Action::RemoveWeatherMap(condition) => {
+                let key = fe_core::normalize_condition(&condition);
+                if self.update_config(move |c| {
+                    c.rules.weather.conditions.remove(&key);
+                }) {
+                    self.notify(true, "Weather mapping removed");
+                }
+            }
+            Action::SetDesktopToggle(toggle) => match toggle {
+                DesktopToggle::Tray => {
+                    let on = !self.config.desktop.tray;
+                    if self.update_config(move |c| c.desktop.tray = on) {
+                        self.notify(true, if on { "Tray icon on" } else { "Tray icon off" });
+                    }
+                }
+                DesktopToggle::CloseToTray => {
+                    let on = !self.config.desktop.close_to_tray;
+                    self.apply_config(move |c| c.desktop.close_to_tray = on);
+                }
+                DesktopToggle::Hotkeys => {
+                    let on = !self.config.desktop.hotkeys;
+                    if self.update_config(move |c| c.desktop.hotkeys = on) {
+                        self.notify(true, if on { "Global hotkeys on" } else { "Global hotkeys off" });
+                    }
+                }
+                DesktopToggle::Autostart => {
+                    let on = !self.config.desktop.autostart;
+                    if self.live {
+                        if let Err(err) = crate::desktop::set_autostart(on) {
+                            self.notify(false, format!("Autostart: {err}"));
+                            return;
+                        }
+                    }
+                    if self.update_config(move |c| c.desktop.autostart = on) {
+                        self.notify(true, if on { "Start with Windows on" } else { "Start with Windows off" });
+                    }
+                }
+            },
+            Action::SavePreset(name) => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.notify(false, "Enter a profile name first.");
+                    return;
+                }
+                let key = name.clone();
+                if self.update_config(move |c| c.save_preset(&key)) {
+                    self.new_preset_name.clear();
+                    self.notify(true, format!("Profile {name} saved"));
+                }
+            }
+            Action::ApplyPreset(name) => {
+                let name = name.trim().to_string();
+                if !self.config.presets.contains_key(&name) {
+                    self.notify(false, format!("Profile {name} does not exist"));
+                    return;
+                }
+                let key = name.clone();
+                if self.update_config(move |c| {
+                    c.apply_preset(&key);
+                }) {
+                    self.notify(true, format!("Profile {name} applied"));
+                }
+            }
+            Action::DeletePreset(name) => {
+                let name = name.trim().to_string();
+                if !self.config.presets.contains_key(&name) {
+                    return;
+                }
+                let key = name.clone();
+                if self.update_config(move |c| {
+                    c.presets.remove(&key);
+                }) {
+                    self.notify(true, format!("Profile {name} deleted"));
+                }
+            }
+            Action::ExportSettings(path) => {
+                let raw = path.trim().trim_matches('"').to_string();
+                if raw.is_empty() {
+                    self.notify(false, "Enter a file path for the settings export.");
+                    return;
+                }
+                match self.config.export_settings(Path::new(&raw)) {
+                    Ok(()) => self.notify(true, format!("Settings exported to {raw}")),
+                    Err(err) => self.notify(false, format!("Could not export settings: {err}")),
+                }
+            }
+            Action::ImportSettings(path) => {
+                let raw = path.trim().trim_matches('"').to_string();
+                if raw.is_empty() {
+                    self.notify(false, "Enter a settings file to import.");
+                    return;
+                }
+                match Config::import_settings(Path::new(&raw)) {
+                    Ok(imported) => {
+                        let previous = std::mem::replace(&mut self.config, imported);
+                        if self.live && !self.persist() {
+                            self.config = previous;
+                            return;
+                        }
+                        if self.live {
+                            let host_path = self.host_config_path();
+                            self.host_running = notify_host_rescan(&host_path);
+                        }
+                        if self
+                            .selected_playlist
+                            .as_ref()
+                            .map(|p| !self.config.playlists.contains_key(p))
+                            .unwrap_or(true)
+                        {
+                            self.selected_playlist = self.config.playlists.keys().next().cloned();
+                        }
+                        self.notify(true, format!("Settings imported from {raw}"));
+                    }
+                    Err(err) => self.notify(false, format!("Could not import settings: {err}")),
+                }
+            }
         }
     }
 
@@ -1087,6 +1862,323 @@ mod tests {
         s.begin_drop_import(Path::new("C:\\walls\\demo"));
         assert!(s.toast.is_some(), "demo drop shows an explanatory toast");
         assert!(!s.import_open);
+    }
+
+    #[test]
+    fn pages_nav_has_all_sections_and_filters_cover_application() {
+        assert_eq!(Page::NAV.len(), 9);
+        assert_eq!(Page::NAV[0].0, Page::Library);
+        assert_eq!(Page::Editor.label(), "Editor");
+        assert_eq!(Page::Customise.label(), "Customise");
+        assert_eq!(Filter::ALL.len(), 6);
+        assert!(Filter::Application.matches(&WallpaperType::Application));
+        assert!(!Filter::Video.matches(&WallpaperType::Application));
+        let s = UiState::demo();
+        assert!(s.config.playlists.contains_key("Night"));
+        assert!(!s.config.rules.apps.is_empty());
+        assert_eq!(s.selected_playlist.as_deref(), Some("Night"));
+        assert_eq!(s.editor.project.layers.len(), 3);
+    }
+
+    #[test]
+    fn tag_filter_combines_with_type_and_search() {
+        let mut s = UiState::demo();
+        let tags = s.available_tags();
+        assert!(tags.iter().any(|t| t == "Parallax"));
+        assert!(tags.iter().any(|t| t == "Audio reactive"));
+        // Tags are unique case-insensitively and sorted.
+        let lower: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+        let mut sorted = lower.clone();
+        sorted.sort();
+        assert_eq!(lower, sorted);
+        s.apply(Action::SelectTag(Some("parallax".into())));
+        assert_eq!(s.filtered_wallpapers().len(), 2);
+        s.apply(Action::SelectFilter(Filter::Scene));
+        assert_eq!(s.filtered_wallpapers().len(), 2);
+        s.search = "night".into();
+        assert_eq!(s.filtered_wallpapers().len(), 1);
+        s.apply(Action::SelectTag(Some("  ".into())));
+        assert_eq!(s.tag_filter, None, "blank tag clears the filter");
+        s.apply(Action::SelectTag(Some("Parallax".into())));
+        s.apply(Action::ClearFilters);
+        assert_eq!(s.tag_filter, None);
+        assert_eq!(s.filter, Filter::All);
+        assert_eq!(s.filtered_wallpapers().len(), 6);
+    }
+
+    #[test]
+    fn playlist_actions_create_edit_filter_and_assign() {
+        let mut s = UiState::demo();
+        let _ = &mut s;
+        s.apply(Action::AddPlaylist("  ".into()));
+        assert!(!s.config.playlists.contains_key(""));
+        s.apply(Action::AddPlaylist("Night".into()));
+        assert_eq!(s.selected_playlist.as_deref(), Some("Night"));
+        assert_eq!(s.config.playlists.len(), 2, "existing names are not duplicated");
+
+        s.selected_wallpaper = Some("night-circuit".into());
+        s.apply(Action::AddPlaylist("Morning".into()));
+        assert_eq!(s.selected_playlist.as_deref(), Some("Morning"));
+        let morning = s.config.playlists.get("Morning").unwrap();
+        assert_eq!(morning.items, vec!["night-circuit"]);
+        assert_eq!(morning.interval_secs, 120);
+
+        // Adding an existing name just selects it.
+        s.selected_playlist = None;
+        s.apply(Action::AddPlaylist("Morning".into()));
+        assert_eq!(s.selected_playlist.as_deref(), Some("Morning"));
+
+        s.apply(Action::PlaylistAddItem { playlist: "Morning".into(), item: "aurora-drift".into() });
+        s.apply(Action::PlaylistAddItem { playlist: "Morning".into(), item: "aurora-drift".into() });
+        s.apply(Action::PlaylistAddItem { playlist: "Morning".into(), item: "missing".into() });
+        assert_eq!(
+            s.config.playlists["Morning"].items,
+            vec!["night-circuit".to_string(), "aurora-drift".to_string()]
+        );
+        s.apply(Action::PlaylistRemoveItem { playlist: "Morning".into(), index: 0 });
+        assert_eq!(s.config.playlists["Morning"].items, vec!["aurora-drift"]);
+        s.apply(Action::PlaylistRemoveItem { playlist: "Morning".into(), index: 9 });
+        assert_eq!(s.config.playlists["Morning"].items, vec!["aurora-drift"]);
+
+        s.apply(Action::PlaylistSetInterval { playlist: "Morning".into(), secs: 1 });
+        assert_eq!(s.config.playlists["Morning"].interval_secs, 5);
+        s.apply(Action::PlaylistSetInterval { playlist: "Morning".into(), secs: u64::MAX });
+        assert_eq!(s.config.playlists["Morning"].interval_secs, fe_core::MAX_INTERVAL_SECS);
+        s.apply(Action::PlaylistSetInterval { playlist: "Morning".into(), secs: 45 });
+        assert_eq!(s.config.playlists["Morning"].interval_secs, 45);
+
+        assert!(!s.config.playlists["Morning"].shuffle);
+        s.apply(Action::PlaylistToggleShuffle { playlist: "Morning".into() });
+        assert!(s.config.playlists["Morning"].shuffle);
+
+        s.apply(Action::PlaylistToggleTag { playlist: "Morning".into(), tag: " Calm ".into() });
+        assert_eq!(s.config.playlists["Morning"].tags, vec!["calm"]);
+        s.apply(Action::PlaylistToggleTag { playlist: "Morning".into(), tag: "calm".into() });
+        assert!(s.config.playlists["Morning"].tags.is_empty());
+
+        s.apply(Action::PlaylistToggleType { playlist: "Morning".into(), kind: "scene".into() });
+        assert_eq!(s.config.playlists["Morning"].types, vec!["scene"]);
+        s.apply(Action::PlaylistToggleType { playlist: "Morning".into(), kind: "bogus".into() });
+        assert_eq!(s.config.playlists["Morning"].types, vec!["scene"]);
+
+        s.apply(Action::AssignPlaylist { playlist: "Morning".into(), monitor: "DISPLAY-1".into() });
+        assert_eq!(
+            s.config.assignments.get("DISPLAY-1").map(String::as_str),
+            Some("playlist:Morning")
+        );
+        s.apply(Action::AssignPlaylist { playlist: "Missing".into(), monitor: "DISPLAY-1".into() });
+        s.apply(Action::AssignPlaylist { playlist: "Morning".into(), monitor: "NOPE".into() });
+        assert_eq!(
+            s.config.assignments.get("DISPLAY-1").map(String::as_str),
+            Some("playlist:Morning")
+        );
+
+        s.apply(Action::SelectPlaylist("Missing".into()));
+        assert_eq!(s.selected_playlist.as_deref(), Some("Morning"));
+        s.apply(Action::SelectPlaylist("Night".into()));
+        assert_eq!(s.selected_playlist.as_deref(), Some("Night"));
+
+        // Emptying a playlist removes it and moves the selection.
+        s.selected_playlist = Some("Morning".into());
+        s.apply(Action::PlaylistRemoveItem { playlist: "Morning".into(), index: 0 });
+        assert!(!s.config.playlists.contains_key("Morning"), "empty playlists are dropped");
+        assert!(s.selected_playlist.is_some());
+        assert_ne!(s.selected_playlist.as_deref(), Some("Morning"));
+
+        s.apply(Action::RemovePlaylist("Night".into()));
+        assert!(!s.config.playlists.contains_key("Night"));
+        s.apply(Action::RemovePlaylist("Never-Existed".into()));
+    }
+
+    #[test]
+    fn audio_and_performance_actions_update_config_with_clamps() {
+        let mut s = UiState::demo();
+        assert!(s.config.audio.loopback);
+        s.apply(Action::SetAudioLoopback(false));
+        assert!(!s.config.audio.loopback);
+        s.apply(Action::SetAudioMicrophone(true));
+        assert!(s.config.audio.microphone);
+        s.apply(Action::SetAudioGain(99.0));
+        assert_eq!(s.config.audio.gain, 4.0);
+        s.apply(Action::SetAudioGain(-1.0));
+        assert_eq!(s.config.audio.gain, 0.0);
+        s.apply(Action::SetAudioGain(f32::NAN));
+        assert_eq!(s.config.audio.gain, 1.0);
+        s.apply(Action::SetAudioGain(1.5));
+        assert_eq!(s.config.audio.gain, 1.5);
+        s.apply(Action::SetAudioDevice("  Speakers  ".into()));
+        assert_eq!(s.config.audio.device.as_deref(), Some("Speakers"));
+        s.apply(Action::SetAudioDevice("   ".into()));
+        assert_eq!(s.config.audio.device, None);
+        s.apply(Action::SetMicrophoneDevice("USB Mic".into()));
+        assert_eq!(s.config.audio.microphone_device.as_deref(), Some("USB Mic"));
+
+        assert_eq!(s.config.performance.gpu, GpuPreference::Auto);
+        s.apply(Action::SetGpu(GpuPreference::LowPower));
+        assert_eq!(s.config.performance.gpu, GpuPreference::LowPower);
+        s.apply(Action::SetReducedMotion(true));
+        assert!(s.config.performance.reduced_motion);
+        s.apply(Action::SetPauseOnCovered(true));
+        assert!(s.config.performance.pause_on_covered);
+        s.apply(Action::SetIdleFps(0));
+        assert_eq!(s.config.performance.idle_fps, 1);
+        s.apply(Action::SetIdleFps(999));
+        assert_eq!(s.config.performance.idle_fps, 60);
+        s.apply(Action::SetIdleFps(12));
+        assert_eq!(s.config.performance.idle_fps, 12);
+    }
+
+    #[test]
+    fn app_rule_actions_add_remove_and_cycle() {
+        let mut s = UiState::demo();
+        let start = s.config.rules.apps.len();
+        s.apply(Action::AddAppRule { process: "  ".into(), title_contains: " ".into(), action: AppAction::Pause });
+        assert_eq!(s.config.rules.apps.len(), start, "blank rules are rejected");
+        s.apply(Action::AddAppRule {
+            process: "  blender.exe ".into(),
+            title_contains: "Render".into(),
+            action: AppAction::Throttle(999),
+        });
+        assert_eq!(s.config.rules.apps.len(), start + 1);
+        let rule = s.config.rules.apps.last().unwrap();
+        assert_eq!(rule.process, "blender.exe");
+        assert_eq!(rule.title_contains, "Render");
+        assert_eq!(rule.action, AppAction::Throttle(240));
+        assert!(s.new_app_process.is_empty() && s.new_app_title.is_empty());
+
+        let idx = start;
+        s.apply(Action::CycleAppRuleAction(idx));
+        assert_eq!(s.config.rules.apps[idx].action, AppAction::Pause);
+        s.apply(Action::CycleAppRuleAction(idx));
+        assert_eq!(s.config.rules.apps[idx].action, AppAction::Play);
+        s.apply(Action::CycleAppRuleAction(idx));
+        assert_eq!(s.config.rules.apps[idx].action, AppAction::Throttle(30));
+        s.apply(Action::CycleAppRuleAction(999));
+
+        s.apply(Action::RemoveAppRule(idx));
+        assert_eq!(s.config.rules.apps.len(), start);
+        s.apply(Action::RemoveAppRule(999));
+        assert_eq!(s.config.rules.apps.len(), start);
+    }
+
+    #[test]
+    fn customise_actions_cover_display_accent_schedule_and_weather() {
+        let mut s = UiState::demo();
+        s.apply(Action::SetFit(Fit::Contain));
+        assert_eq!(s.config.display.fit, Fit::Contain);
+        s.apply(Action::SetAlignX(-9.0));
+        assert_eq!(s.config.display.align_x, -1.0);
+        s.apply(Action::SetAlignY(9.0));
+        assert_eq!(s.config.display.align_y, 1.0);
+        s.apply(Action::SetAlignY(f32::NAN));
+        assert_eq!(s.config.display.align_y, 0.0);
+        s.apply(Action::SetBrightness(99.0));
+        assert_eq!(s.config.display.brightness, 1.5);
+        s.apply(Action::SetBrightness(0.0));
+        assert_eq!(s.config.display.brightness, 0.1);
+        s.apply(Action::SetSaturation(9.0));
+        assert_eq!(s.config.display.saturation, 2.0);
+        s.apply(Action::SetContrast(-1.0));
+        assert_eq!(s.config.display.contrast, 0.0);
+        s.apply(Action::SetHdr(true));
+        assert!(s.config.display.hdr);
+        s.apply(Action::SetMultiMonitor(MultiMonitorMode::Span));
+        assert_eq!(s.config.display.multi_monitor, MultiMonitorMode::Span);
+
+        let default_accent = s.config.theme.accent.clone();
+        s.apply(Action::SetAccent("#22d3ee".into()));
+        assert_eq!(s.config.theme.accent, "#22d3ee");
+        s.apply(Action::SetAccent("blue".into()));
+        assert_eq!(s.config.theme.accent, "#22d3ee", "invalid colours are rejected");
+        assert_eq!(default_accent, fe_core::DEFAULT_ACCENT);
+
+        let start = s.config.rules.schedules.len();
+        s.apply(Action::AddSchedule(ScheduleRule {
+            days: vec![9, 1, 1, 3],
+            start_minute: 5000,
+            end_minute: 6000,
+            monitor: " DISPLAY-2 ".into(),
+            wallpaper: " paper-moon ".into(),
+        }));
+        assert_eq!(s.config.rules.schedules.len(), start + 1);
+        let added = s.config.rules.schedules.last().unwrap();
+        assert_eq!(added.days, vec![1, 3]);
+        assert_eq!(added.start_minute, 1439);
+        assert_eq!(added.end_minute, 1440);
+        assert_eq!(added.monitor, "DISPLAY-2");
+        assert_eq!(added.wallpaper, "paper-moon");
+        s.apply(Action::AddSchedule(ScheduleRule { wallpaper: "  ".into(), ..ScheduleRule::default() }));
+        assert_eq!(s.config.rules.schedules.len(), start + 1);
+        s.apply(Action::UpdateSchedule {
+            index: start,
+            rule: ScheduleRule { days: vec![], start_minute: 0, end_minute: 60, monitor: "*".into(), wallpaper: "tidal-glass".into() },
+        });
+        assert_eq!(s.config.rules.schedules[start].wallpaper, "tidal-glass");
+        s.apply(Action::UpdateSchedule { index: 999, rule: ScheduleRule::default() });
+        s.apply(Action::RemoveSchedule(start));
+        assert_eq!(s.config.rules.schedules.len(), start);
+        s.apply(Action::RemoveSchedule(999));
+
+        assert!(!s.config.rules.weather.enabled);
+        s.apply(Action::SetWeatherEnabled(true));
+        assert!(s.config.rules.weather.enabled);
+        s.apply(Action::SetWeatherCurrent(" RAIN ".into()));
+        assert_eq!(s.config.rules.weather.current.as_deref(), Some("rain"));
+        s.apply(Action::SetWeatherMap { condition: " Clear ".into(), wallpaper: " paper-moon ".into() });
+        assert_eq!(s.config.rules.weather.conditions.get("clear").map(String::as_str), Some("paper-moon"));
+        s.apply(Action::SetWeatherMap { condition: "".into(), wallpaper: "x".into() });
+        s.apply(Action::RemoveWeatherMap("CLEAR".into()));
+        assert!(!s.config.rules.weather.conditions.contains_key("clear"));
+        s.apply(Action::SetWeatherCurrent("  ".into()));
+        assert_eq!(s.config.rules.weather.current, None);
+        assert_eq!(s.config.rules.weather.active_wallpaper(), None);
+    }
+
+    #[test]
+    fn desktop_profiles_and_settings_export_import_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = UiState::demo();
+        assert!(s.config.desktop.tray);
+        s.apply(Action::SetDesktopToggle(DesktopToggle::Tray));
+        assert!(!s.config.desktop.tray);
+        s.apply(Action::SetDesktopToggle(DesktopToggle::CloseToTray));
+        assert!(!s.config.desktop.close_to_tray);
+        s.apply(Action::SetDesktopToggle(DesktopToggle::Hotkeys));
+        assert!(!s.config.desktop.hotkeys);
+        s.apply(Action::SetDesktopToggle(DesktopToggle::Autostart));
+        assert!(s.config.desktop.autostart, "demo mode flips the flag without touching the registry");
+
+        // Profiles (presets) save the current assignments and can be re-applied.
+        s.apply(Action::SavePreset("  ".into()));
+        assert!(s.config.presets.is_empty());
+        s.new_preset_name = "Work".into();
+        s.apply(Action::SavePreset(s.new_preset_name.clone()));
+        assert!(s.config.presets.contains_key("Work"));
+        assert!(s.new_preset_name.is_empty());
+        s.apply(Action::Assign { wallpaper: "paper-moon".into(), monitor: "DISPLAY-1".into() });
+        assert_eq!(s.live_on("DISPLAY-1"), Some("paper-moon"));
+        s.apply(Action::ApplyPreset("Work".into()));
+        assert_eq!(s.live_on("DISPLAY-1"), Some("aurora-drift"));
+        s.apply(Action::ApplyPreset("Missing".into()));
+        s.apply(Action::DeletePreset("Work".into()));
+        assert!(!s.config.presets.contains_key("Work"));
+        s.apply(Action::DeletePreset("Missing".into()));
+
+        // Settings export and import round-trip through a file.
+        let export = dir.path().join("settings.json");
+        s.apply(Action::SetAccent("#45d6c2".into()));
+        s.apply(Action::SetFit(Fit::Fill));
+        s.apply(Action::ExportSettings(export.display().to_string()));
+        assert!(export.is_file());
+        s.apply(Action::SetAccent("#ff6b3d".into()));
+        s.apply(Action::SetFit(Fit::Cover));
+        s.apply(Action::ImportSettings(export.display().to_string()));
+        assert_eq!(s.config.theme.accent, "#45d6c2");
+        assert_eq!(s.config.display.fit, Fit::Fill);
+        s.apply(Action::ImportSettings(dir.path().join("missing.json").display().to_string()));
+        assert_eq!(s.config.theme.accent, "#45d6c2", "a failed import keeps the current config");
+        s.apply(Action::ExportSettings("   ".into()));
+        s.apply(Action::ImportSettings("   ".into()));
     }
 
     #[test]

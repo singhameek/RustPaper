@@ -273,6 +273,79 @@ pub fn icon_settings(p: &egui::Painter, center: Pos2, color: Color32) {
     }
 }
 
+pub fn icon_playlists(p: &egui::Painter, center: Pos2, color: Color32) {
+    for (i, dy) in [-5.0f32, 0.0, 5.0].into_iter().enumerate() {
+        let y = center.y + dy;
+        p.circle_filled(pos2(center.x - 7.5, y), 1.5, color);
+        let w = if i == 1 { 8.0 } else { 11.0 };
+        p.line_segment(
+            [pos2(center.x - 3.5, y), pos2(center.x - 3.5 + w, y)],
+            Stroke::new(1.7, color),
+        );
+    }
+}
+
+pub fn icon_audio(p: &egui::Painter, center: Pos2, color: Color32) {
+    for (i, h) in [6.0f32, 14.0, 10.0, 16.0, 7.0].into_iter().enumerate() {
+        let x = center.x - 8.0 + i as f32 * 4.0;
+        p.line_segment(
+            [pos2(x, center.y - h * 0.5), pos2(x, center.y + h * 0.5)],
+            Stroke::new(2.0, color),
+        );
+    }
+}
+
+pub fn icon_performance(p: &egui::Painter, center: Pos2, color: Color32) {
+    let pts = [
+        pos2(center.x + 1.0, center.y - 8.0),
+        pos2(center.x - 6.0, center.y + 1.0),
+        pos2(center.x - 1.0, center.y + 1.0),
+        pos2(center.x - 2.0, center.y + 8.0),
+        pos2(center.x + 6.0, center.y - 2.0),
+        pos2(center.x + 1.0, center.y - 2.0),
+    ];
+    poly(p, &pts, color);
+}
+
+pub fn icon_customise(p: &egui::Painter, center: Pos2, color: Color32) {
+    // Paint palette: a rounded outline with three colour wells.
+    p.circle_stroke(center, 8.0, Stroke::new(1.6, color));
+    p.circle_filled(pos2(center.x - 3.5, center.y - 2.5), 1.9, color);
+    p.circle_filled(pos2(center.x + 3.0, center.y - 3.5), 1.9, color);
+    p.circle_filled(pos2(center.x + 1.0, center.y + 3.0), 1.9, color);
+}
+
+pub fn icon_editor(p: &egui::Painter, center: Pos2, color: Color32) {
+    let a = Rect::from_center_size(pos2(center.x - 2.0, center.y - 2.5), egui::vec2(11.0, 9.0));
+    let b = Rect::from_center_size(pos2(center.x + 2.0, center.y + 2.5), egui::vec2(11.0, 9.0));
+    p.rect_stroke(a, 2.0, Stroke::new(1.5, color), StrokeKind::Inside);
+    p.rect_stroke(b, 2.0, Stroke::new(1.5, color), StrokeKind::Inside);
+}
+
+pub fn icon_about(p: &egui::Painter, center: Pos2, color: Color32) {
+    p.circle_stroke(center, 8.0, Stroke::new(1.6, color));
+    p.line_segment(
+        [pos2(center.x, center.y - 1.0), pos2(center.x, center.y + 4.5)],
+        Stroke::new(1.7, color),
+    );
+    p.circle_filled(pos2(center.x, center.y - 4.6), 1.2, color);
+}
+
+/// Draws the sidebar icon for a navigation key.
+pub fn nav_icon(p: &egui::Painter, center: Pos2, icon: &str, color: Color32) {
+    match icon {
+        "library" => icon_library(p, center, color),
+        "monitors" => icon_monitors(p, center, color),
+        "playlists" => icon_playlists(p, center, color),
+        "audio" => icon_audio(p, center, color),
+        "performance" => icon_performance(p, center, color),
+        "customise" => icon_customise(p, center, color),
+        "editor" => icon_editor(p, center, color),
+        "about" => icon_about(p, center, color),
+        _ => icon_settings(p, center, color),
+    }
+}
+
 pub fn icon_search(p: &egui::Painter, center: Pos2, color: Color32) {
     let c = pos2(center.x - 1.5, center.y - 1.5);
     p.circle_stroke(c, 5.2, Stroke::new(1.6, color));

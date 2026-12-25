@@ -167,7 +167,8 @@ mod tests {
         assert_eq!(plan.item_at_time(1), Some("b"));
         assert_eq!(plan.item_at_time(2), Some("c"));
         assert_eq!(plan.item_at_time(3), Some("a"));
-        assert_eq!(plan.item_at_time(u64::MAX), Some("c"));
+        // u64::MAX % 3 == 0, so the largest timestamp wraps to the first item.
+        assert_eq!(plan.item_at_time(u64::MAX), Some("a"));
     }
 
     #[test]

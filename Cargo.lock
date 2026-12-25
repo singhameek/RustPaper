@@ -1113,6 +1113,7 @@ dependencies = [
  "image",
  "log",
  "serde_json",
+ "tempfile",
  "windows 0.58.0",
 ]
 

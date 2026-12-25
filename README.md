@@ -15,7 +15,7 @@ The screenshots above are rendered at 1440×900 from the real egui UI code by th
 
 ## Status
 
-**v1.0.0.** The single `rustpaper` executable contains the library window, the CLI and the Windows host daemon. All engines, the `config.json` version 2 model, playlists, automation rules, the scene editor, the share-bundle format and the new CLI commands are implemented and unit-tested on Linux; the Windows-only code is compile-checked for `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`. The Linux x86_64 release build is a single **10,575,696-byte (10.1 MiB)** stripped executable; see [Verification](#verification).
+**v1.0.1.** The single `rustpaper` executable contains the library window, the CLI and the Windows host daemon. All engines, the `config.json` version 2 model, playlists, automation rules, the scene editor, the share-bundle format and the new CLI commands are implemented and unit-tested on Linux; the Windows-only code is compile-checked for `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`. The Linux x86_64 release build is a single **10,579,312-byte (10.1 MiB)** stripped executable; see [Verification](#verification).
 
 > **Honest scope note:** this build was produced in a Linux VM without Windows, a GPU or a display server. Everything Windows-only — the WorkerW/Progman host, Media Foundation video, WASAPI loopback and microphone capture, the built-in web engine's Win32 window and wgpu presentation, application capture, the tray icon, global hotkeys and wgpu presentation on a real GPU — is **compile-checked but has not been run on Windows yet**. See [Verification](#verification) for what was actually executed.
 
@@ -202,7 +202,7 @@ Every field, default and clamped range is documented in [docs/FORMATS.md §6](do
 | `fe-ui` | Library app library (linked into `rustpaper`), pages (Library, Monitors, Playlists, Audio, Performance, Customise, Editor, Settings, About), scene editor state, desktop extras (tray/autostart/hotkeys/crash log), procedural art, headless snapshot renderer | all (live host and desktop extras Windows only) |
 | `fe-cli` | `rustpaper`: the single executable (window, CLI and host daemon) | all (host commands Windows only) |
 
-The release profile uses fat LTO, one codegen unit, abort-on-panic and stripping. Measured on this Linux x86_64 VM: `cargo build --release --workspace` finished in 4m 30s; `target/release/rustpaper` is **10,575,696 bytes (10.1 MiB)** and renders all ten snapshot pages headlessly in 1.33 s with a 42.2 MiB peak RSS. For comparison, Wallpaper Engine's Steam listing (app 431960) states 512 MB minimum / 1 GB recommended storage.
+The release profile uses fat LTO, one codegen unit, abort-on-panic and stripping. Measured on this Linux x86_64 VM: `cargo build --release --workspace` finished in 4m 30s; `target/release/rustpaper` is **10,579,312 bytes (10.1 MiB)** and renders all ten snapshot pages headlessly in 1.38 s with a 44.5 MiB peak RSS. For comparison, Wallpaper Engine's Steam listing (app 431960) states 512 MB minimum / 1 GB recommended storage.
 
 ## Building and testing on Linux
 
@@ -227,17 +227,17 @@ cargo check --target x86_64-pc-windows-gnu -p fe-audio -p fe-video -p fe-web -p 
 
 ## Verification
 
-What was checked for this pass (2026-12-26 follow-up):
+What was checked for v1.0.1 (Windows media-path hotfix, 2026-12-26):
 
-- **Linux tests** pass for all nine crates, including the new tests for playback-control colour/alignment/HDR clamps, the video colour grade + HDR tone map and the audio `RateResampler`, the host idle/covered `idle_fps` rule and `PlaybackSettings` colour fields, the web span-crop helper and live crop rendering, scene CPU previews on library cards, the editor shader-path round-trip and per-wallpaper override actions. Exact counts are in [docs/MASTER_PLAN.md §9](docs/MASTER_PLAN.md).
+- **Linux tests**: **442 passed, 0 failed** across all nine crates, including four new tests for the Media Foundation path normaliser in `crates/fe-video/src/media_path.rs` (plain drive path unchanged, `\\?\C:\...` stripped, `\\?\UNC\...` converted, non-verbatim UNC and relative paths unchanged), plus the earlier playback-control, video colour/HDR, audio resampler, host, web, scene-preview, editor and override tests. Exact counts are in [docs/MASTER_PLAN.md §9](docs/MASTER_PLAN.md).
 - **Linux `cargo clippy --all-targets -- -D warnings`** is clean for every crate.
 - **Windows compile checks** pass for all Windows-relevant crates with `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc` (compile-check only, no Windows runtime here).
 - **Headless proofs** rendered with the real renderer code and written by tests: `docs/screenshots/scene-particles.png` (scene CPU compositor: image, particles, text, bloom/pulse) and `docs/screenshots/web-demo.png` (built-in web engine: CSS animation, Canvas 2D, WebGL). The UI pages are rendered to PNG by the headless snapshot renderer (`rustpaper --snapshot docs/screenshots`); the Editor page now shows the shader-path field and the Wallpaper overrides card (`docs/screenshots/editor.png`, `docs/screenshots/editor-overrides.png`), and `docs/screenshots/library.png` shows the refreshed cards.
-- **Measured headless numbers** (release binary, this 2-core / 3.9 GB Linux VM, fresh `RUSTPAPER_HOME`): `rustpaper --snapshot <dir>` renders ten UI pages in **1.33 s wall / 1.33 s CPU / 42.2 MiB peak RSS** (second run: 1.34 s, 42.1 MiB); `rustpaper doctor --json` exits 0 in under 0.01 s at **14.9 MiB peak RSS**; `--version` peaks at 14.9 MiB. The release binary is **10,575,696 bytes (10.1 MiB)**.
+- **Measured headless numbers** (v1.0.1 release binary, this 2-core / 3.9 GB Linux VM, fresh `RUSTPAPER_HOME`): `rustpaper --snapshot <dir>` renders ten UI pages in **1.38 s wall / 1.38 s CPU / 44.5 MiB peak RSS**; `rustpaper doctor --json` exits 0 in under 0.01 s at **15.1 MiB peak RSS**; `--version` peaks at 15.1 MiB. The release binary is **10,579,312 bytes (10.1 MiB)**.
 
 What was **not** checked:
 
-- RustPaper has **not been executed on Windows** in this environment. The WorkerW/Progman/Explorer-restart host logic, layered-window fallback, fullscreen/lock/battery/covered/per-app probes, Media Foundation decoding/seek/audio, WASAPI loopback and microphone capture, application capture, the built-in web engine's Win32 window and wgpu presentation, the tray icon, autostart, global hotkeys, DPI-scaled multi-monitor layouts and the in-process daemon have only been compile-checked.
+- RustPaper has **not been executed on Windows** in this environment. The WorkerW/Progman/Explorer-restart host logic, layered-window fallback, fullscreen/lock/battery/covered/per-app probes, Media Foundation decoding/seek/audio, WASAPI loopback and microphone capture, application capture, the built-in web engine's Win32 window and wgpu presentation, the tray icon, autostart, global hotkeys, DPI-scaled multi-monitor layouts and the in-process daemon have only been compile-checked. The v1.0.1 Media Foundation path fix is in that compile-checked set; its path normaliser is unit-tested on Linux.
 - The native Linux/Windows eframe window was not opened (no display server); its layout code is exercised by the headless snapshot renderer.
 
 ## Known limitations

@@ -319,3 +319,65 @@ compile-checked only (no Windows/GPU/display in this VM); WebGL is a CPU subset;
 Windows Graphics Capture; `.tex` textures, CSS grid, ES modules, `<video>`/`<audio>` web
 elements, HDR/colour plumbing to the presenters, and playback-speed-synced video audio
 are not implemented.
+
+### N2 — 2026-12-26 follow-up pass (continuation chat)
+
+Second pass on the same branch `freebuff/169ad3307ac74b6f39d433f8`, stacked on PR
+#3 (no second PR, no branch-protection or repo-setting changes). `target/` was
+absent at the start and is deleted at the end of the pass.
+
+Commits (each crate on its own):
+
+| Commit | What changed |
+| --- | --- |
+| `ffb292c` | **fe-core**: `PlaybackControl` gained alignment (`set_alignment/alignment`), saturation, contrast (clamped 0..=2) and HDR flag (`set_hdr/hdr`) with clamp/NaN tests; 66 tests. |
+| `ac40bf2` | **fe-video / fe-audio**: uniform + WGSL fragment shader carry alignment, brightness, saturation, contrast and tone-map flag; grade defined in linear light and mirrored in Rust (`grade_pixel`, `apply_colour`, tested). `Presenter::new` prefers `Rgba16Float` when `hdr()` and the adapter lists it, otherwise falls back to sRGB with a log. `windows_impl` reads alignment/saturation/contrast/HDR from `PlaybackControl`. New pure `RateResampler` (linear interpolation, lookahead, 1x pass-through, 0.25–4x, seamless across chunks); the WASAPI audio thread resamples decoded PCM by `control.rate()` per chunk and resets on loop. fe-video 43 tests (+11), fe-audio 15. |
+| `7b110a1` | **fe-host**: `PauseInput.machine_idle`; Windows probe `machine_idle(60s)` via `GetLastInputInfo`; `effective_state` caps FPS at `min(fps_cap, idle_fps)` when the machine is idle or the monitor is covered (after any `Throttle` rule, never raising the cap; pause reasons unchanged). `PlaybackSettings` carries align_x/align_y/saturation/contrast/hdr from `config.display` and the daemon pushes them plus the idle-FPS probe into `PlaybackControl`. 39 tests (+2). |
+| `c164abc` | **fe-web**: new `crop` module (`normalize_rect`, `is_full_frame`, `crop_pixels`, `crop_pixmap`, tested). Windows frame loop reads `control.source_rect()` every frame and crops the rendered pixmap before presenting only when not full-frame (full-frame path allocation-free); presenter keeps the swap chain at monitor size and cover-fits the slice. Live render tests crop a two-colour page. 121 tests (+8). |
+| `cc6b9e9` | **fe-ui**: library cards render real CPU scene previews (`fe_scene::render_scene_preview`, cached, procedural fallback on error; `fe-scene` dependency added); Editor page gets a custom WGSL shader-path field and a Wallpaper overrides card (wallpaper id, fit, mute, speed, volume, brightness, Clear) bound to `config.overrides` via new `SetOverride`/`ClearOverride` actions; tests for preview, shader save/reopen and override actions. Regenerated snapshots plus new `docs/screenshots/editor-overrides.png`; inspected `library.png`, `editor.png`, `editor-overrides.png`. 56 tests (+3). |
+
+Gate results for this pass (integration run on the tree after `cc6b9e9`):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace --no-fail-fast` | **438 passed, 0 failed** (fe-audio 15, fe-cli 21 = 17 unit + 4 integration, fe-core 66, fe-host 39, fe-pkg 21, fe-scene 56, fe-ui 56, fe-video 43, fe-web 121) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **exit 0** (only Cargo `unused_dependencies` manifest warnings for Windows-only deps) |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` | **exit 0**, 0 errors |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` | **exit 0**, 0 errors |
+| Headless proofs | `docs/screenshots/{library,editor,editor-overrides}.png` (plus other regenerated pages) from `cargo run -p fe-ui --example snapshot_pages -- docs/screenshots`; scene-particles/web-demo test headless renders unchanged |
+
+Measured numbers (real runs, Linux x86_64 VM: 2 cores, 3910 MB RAM; fresh temp
+`RUSTPAPER_HOME`; timing via Python `resource.getrusage(RUSAGE_CHILDREN)`):
+
+| Measurement | Result |
+| --- | --- |
+| `cargo build --release --workspace` | exit 0, **4m 30s** |
+| Release binary `target/release/rustpaper` | **10,575,696 bytes (10.1 MiB)**, ELF 64-bit stripped PIE (Linux; no Windows `.exe` linked here) |
+| `rustpaper --snapshot <dir>` (10 UI pages, real egui + software rasteriser) | exit 0, **1.33 s wall, 1.30 s user + 0.03 s sys, 42.2 MiB peak RSS** (2.8 MB of PNGs); repeat: 1.34 s, 42.1 MiB |
+| `rustpaper doctor --json` | exit 0, <0.01 s wall, **14.9 MiB peak RSS** |
+| `rustpaper --version` | exit 0, **14.9 MiB peak RSS** |
+
+Proof point ("better than Wallpaper Engine"): the whole RustPaper application —
+UI, CLI, host daemon, video/web/image/scene engines — is one **10.1 MiB**
+executable; Wallpaper Engine's Steam listing (app 431960, requirements retrieved
+2026-12-25) states **512 MB minimum / 1 GB recommended storage** (about 50×–100×
+larger), and RustPaper needs no Steam, WebView2, account or network.
+
+Decisions: `.tex` decoding was **not** added (several undocumented container
+variants, optional compression, multiple pixel formats, no authentic `.tex`
+fixture in this VM to verify against; the warning-and-skip path stays).
+`bloom`/`blur`/`twist`/`wave` stay CPU-preview only on the GPU scene runner;
+true 3D was not started. `docs/PLAN_DEVIATIONS.md` and
+`README.md` were updated for this pass.
+
+Remaining gaps after N2: Windows runtime behaviour is still compile-checked
+only (HDR surface, audio resampler on WASAPI, idle probe, web crop in the Win32
+host, WorkerW host, Media Foundation, wgpu, tray, hotkeys); application capture
+is GDI `BitBlt`, not WGC; WebGL is a CPU subset; scene GPU effects limited to
+pulse/tint/shake/timeline/audio band/shader; `.tex`, puppet warp, SceneScript and
+true 3D unsupported; audio playback-device listing not exposed; no installer,
+signing, auto-update or CI.
+
+Landing: branch `freebuff/169ad3307ac74b6f39d433f8` pushed with `cloud_git` after
+this pass; PR **#3** auto-updates. `main` remains at `b2c6ca5` until the owner
+merges (branch protection: 1 approving review, admins enforced).

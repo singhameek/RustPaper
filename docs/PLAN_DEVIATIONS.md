@@ -153,3 +153,78 @@ reference for what exists.
   and are reported rather than faked.
 - A Windows release binary was not linked; the release build and size report
   are Linux-only in this environment.
+
+## Follow-up pass (2026-12-26, unreleased v0.2.0-nightly)
+
+This pass closed the code gaps listed at the end of the night pass on the same
+chat branch (`freebuff/169ad3307ac74b6f39d433f8`, stacked on PR #3; no second PR,
+no branch-protection or repo-setting changes).
+
+**Closed in this pass**
+
+- **Video colour, alignment and HDR** (`fe-core`, `fe-video`): `PlaybackControl`
+  gained `set_alignment/alignment`, `set_saturation/saturation`,
+  `set_contrast/contrast`, `set_hdr/hdr` (clamped, NaN-safe, tested). The video
+  presenter uniform and WGSL fragment shader now carry alignment,
+  saturation, contrast and a tone-map flag. The grade is defined once in linear
+  light and implemented identically in Rust (`fe_video::grade_pixel`, tested)
+  and WGSL: brightness → luma mix (Rec.709 weights) → contrast around 0.5 →
+  clamp → normalized Reinhard `2v/(1+v)` when HDR is on. When `hdr()` is true
+  the presenter prefers a `Rgba16Float` surface if the adapter lists it and
+  otherwise falls back to the normal format with a log line. The host pushes
+  these values from `config.display` through `PlaybackSettings`.
+- **Video audio follows playback speed** (`fe-video`): new pure
+  `RateResampler` (linear interpolation with lookahead, exact pass-through at
+  1x, 0.25–4x clamp, seamless across chunks, reset on loop). The WASAPI render
+  thread resamples decoded PCM by `control.rate()` per chunk. Pitch rises with
+  speed; there is no time-stretch.
+- **Idle FPS works** (`fe-host`): `PauseInput` gained `machine_idle`; the
+  Windows probe uses `GetLastInputInfo` with a 60 s threshold. `effective_state`
+  caps FPS at `min(fps_cap, idle_fps)` whenever the machine is idle or a window
+  covers the monitor, never raising the cap, after any `Throttle` rule. Pause
+  reasons are unchanged (`pause_on_covered` still pauses when enabled).
+- **Web span crop** (`fe-web`): new tested `crop` module
+  (`normalize_rect`, `is_full_frame`, `crop_pixels`, `crop_pixmap`). The Windows
+  frame loop reads `control.source_rect()` every frame and crops the rendered
+  pixmap before presenting only when the rect is not the full frame; the full
+  frame path stays allocation-free. Live engine tests render a two-colour page
+  and prove the crop.
+- **UI** (`fe-ui`): library cards now render a real CPU scene preview via
+  `fe_scene::render_scene_preview` when a scene entry has content but no
+  preview image (cached per entry, procedural fallback on error). The Editor
+  page has a custom-WGSL-shader-path field for the selected layer and a
+  Wallpaper overrides card (wallpaper id, fit, mute, speed, volume, brightness,
+  Clear) bound to `config.overrides`; both are unit-tested. New/updated
+  snapshots: `library.png`, `editor.png`, `editor-overrides.png` (plus the
+  regenerated other pages).
+- **Release size and headless numbers** (measured, Linux x86_64, 2-core /
+  3.9 GB VM): `cargo build --release --workspace` = 4m 30s;
+  `target/release/rustpaper` = **10,575,696 bytes (10.1 MiB)**.
+  `--snapshot <dir>` renders ten pages in **1.33 s wall, 1.33 s CPU, 42.2 MiB
+  peak RSS**; `doctor --json` exits 0 in <0.01 s at **14.9 MiB peak RSS**.
+  Wallpaper Engine's Steam listing (app 431960) states 512 MB minimum / 1 GB
+  recommended storage.
+
+**Decisions kept**
+
+- **`.tex` decoding was not added.** The container has several variants in the
+  wild, optional compression and multiple pixel formats, and this VM has no
+  authentic `.tex` file to verify a decoder against; a wrong decoder that
+  silently produces garbage is worse than the existing clear warning and skip.
+- **`bloom`, `blur`, `twist` and `wave` stay CPU-preview only** on the GPU scene
+  runner; true 3D perspective, puppet warp and SceneScript remain unsupported
+  and reported.
+
+**Still limited after this pass**
+
+- No Windows runtime: HDR surface selection, the WASAPI resampler, the
+  `GetLastInputInfo` idle probe, the web crop in the Win32 host and everything
+  else Windows-only are compile-checked for `x86_64-pc-windows-gnu` and
+  `x86_64-pc-windows-msvc` only. No Windows `.exe` was linked here (no cross
+  linker); the size figure is the Linux x86_64 release binary.
+- Application capture is still GDI `BitBlt` (not Windows Graphics Capture).
+- WebGL remains a CPU subset; web engine still lacks CSS grid, ES modules,
+  `<video>`/`<audio>` and WOFF fonts.
+- Audio playback-device (loopback) listing is not exposed in CLI/UI.
+- Scene X/Y rotation and true 3D are parsed/stored but not rendered.
+- No installer, code signing, auto-update or CI workflow.

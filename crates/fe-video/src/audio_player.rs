@@ -6,9 +6,11 @@
 //! device mix format (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`). Volume follows
 //! `PlaybackControl::volume()` and pauses follow `PlaybackControl::is_paused()`.
 //!
-//! Playback speed (`rate()`) is a video-pacing control and is not applied to
-//! audio; seeking restarts this audio thread at the new position. This module
-//! is compile-checked only in the Linux build environment.
+//! Playback speed (`rate()`) is applied to the decoded PCM through the pure
+//! [`RateResampler`] so audio follows the video speed (faster = shorter and
+//! higher-pitched, slower = longer and lower-pitched). Seeking restarts this
+//! audio thread at the new position. This module is compile-checked only in
+//! the Linux build environment; the resampler itself is tested on Linux.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +36,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
+use crate::audio_resample::RateResampler;
 use crate::VideoError;
 
 const AUDIO_STREAM_INDEX: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -185,6 +188,7 @@ unsafe fn run_audio_inner(
         Err(err) => fail!("no usable audio stream in {}: {err}", file.display()),
     };
     let block_align = channels * 4;
+    let mut resampler = RateResampler::new(channels as usize);
     let mut format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
         nChannels: channels as u16,
@@ -261,6 +265,7 @@ unsafe fn run_audio_inner(
             if flags & END_OF_STREAM_FLAG != 0 && sample.is_none() {
                 // Loop the audio back to its start.
                 let _ = seek_reader(&reader, 0);
+                resampler.reset();
                 continue;
             }
             let Some(sample) = sample else {
@@ -285,14 +290,22 @@ unsafe fn run_audio_inner(
                     len as usize
                 };
                 let slice = std::slice::from_raw_parts(ptr, length);
-                let mut data = slice.to_vec();
+                // Media Foundation float PCM is interleaved little-endian f32.
+                let mut samples: Vec<f32> = slice
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
                 let volume = control.volume();
                 if (volume - 1.0).abs() > 1e-3 {
-                    for chunk in data.chunks_exact_mut(4) {
-                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                            * volume;
-                        chunk.copy_from_slice(&v.to_le_bytes());
+                    for s in &mut samples {
+                        *s *= volume;
                     }
+                }
+                // Follow the playback speed: 2x consumes samples twice as fast.
+                let resampled = resampler.process(&samples, control.rate());
+                let mut data = Vec::with_capacity(resampled.len() * 4);
+                for s in resampled {
+                    data.extend_from_slice(&s.to_le_bytes());
                 }
                 Ok(data)
             })();

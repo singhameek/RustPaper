@@ -174,12 +174,14 @@ fn request_adapter(
 
 /// Creates the swap chain presenter, choosing the adapter from the GPU
 /// preference and falling back through high-performance, low-power and
-/// software (WARP) adapters.
+/// software (WARP) adapters. HDR output is requested when `control.hdr()` is
+/// set and the surface supports the floating-point HDR format.
 fn create_presenter(
     hwnd: isize,
     fallback_size: (u32, u32),
-    gpu: GpuPreference,
+    control: &PlaybackControl,
 ) -> Result<Presenter, VideoError> {
+    let gpu = control.gpu();
     let nonzero = NonZeroIsize::new(hwnd)
         .ok_or_else(|| VideoError::Surface("invalid host window handle".to_string()))?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -224,15 +226,22 @@ fn create_presenter(
     ))
     .map_err(|err| VideoError::Gpu(format!("GPU device request failed: {err}")))?;
 
-    Presenter::new(surface, &adapter, device, queue, size.0, size.1)
+    let presenter = Presenter::new(surface, &adapter, device, queue, size.0, size.1, control.hdr())?;
+    if presenter.uses_hdr_surface() {
+        log::info!("fe-video: presenting on the HDR floating-point surface");
+    }
+    Ok(presenter)
 }
 
 /// Presentation settings read from the shared playback control each frame.
 fn view_from_control(control: &PlaybackControl) -> RenderView {
     RenderView {
         fit: control.fit(),
-        align: [0.0, 0.0],
+        align: control.alignment(),
         brightness: control.brightness(),
+        saturation: control.saturation(),
+        contrast: control.contrast(),
+        hdr: control.hdr(),
         source_rect: control.source_rect(),
     }
 }
@@ -280,7 +289,7 @@ pub(crate) fn run_image(
         return Err(VideoError::Decode("image has zero size".to_string()));
     }
 
-    let mut presenter = create_presenter(hwnd, (width, height), control.gpu())?;
+    let mut presenter = create_presenter(hwnd, (width, height), &control)?;
     presenter.set_texture(width, height, decoded.as_raw())?;
 
     let mut needs_redraw = true;
@@ -329,7 +338,7 @@ pub(crate) fn run_image(
 fn run_gif(hwnd: isize, file: &Path, control: PlaybackControl) -> Result<(), VideoError> {
     let clip = load_gif(file)?;
     let first = &clip.frames[0];
-    let mut presenter = create_presenter(hwnd, (first.width, first.height), control.gpu())?;
+    let mut presenter = create_presenter(hwnd, (first.width, first.height), &control)?;
 
     let mut position_ms = 0u64;
     let mut last_index: Option<usize> = None;
@@ -729,7 +738,7 @@ pub(crate) fn run_video(
     let _mf = MfGuard::new()?;
 
     let mut reader = VideoReader::open(file)?;
-    let mut presenter = create_presenter(hwnd, (1280, 720), control.gpu())?;
+    let mut presenter = create_presenter(hwnd, (1280, 720), &control)?;
     log::info!(
         "fe-video: playing {} ({}x{})",
         file.display(),
@@ -912,7 +921,7 @@ pub(crate) fn run_application(
             "no running window matches the application wallpaper target".to_string(),
         ));
     };
-    let mut presenter = create_presenter(hwnd, (1280, 720), control.gpu())?;
+    let mut presenter = create_presenter(hwnd, (1280, 720), &control)?;
     let mut pacer = FramePacer::new();
     let mut painted_once = false;
     let mut black_painted = false;

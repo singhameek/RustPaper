@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use fe_core::PlaybackControl;
 
 mod apps;
+mod audio_resample;
 mod gif;
 mod presenter;
 #[allow(unused_imports)]
@@ -34,8 +35,12 @@ pub use gif::{
     advance_gif_position, gif_frame_at, load_gif, GifClip, GifFrame, MAX_FRAME_DELAY_MS,
     ZERO_DELAY_REPLACEMENT_MS,
 };
+pub use audio_resample::{RateResampler, MAX_RATE, MIN_RATE};
 pub use timeline::{effective_rate, scaled_offset, PlaybackTimeline};
-pub use transform::{apply_brightness, normalize_source_rect, uv_transform, UvMode, UvTransform};
+pub use transform::{
+    apply_brightness, apply_colour, grade_pixel, linear_to_srgb, normalize_source_rect, srgb_to_linear,
+    uv_transform, UvMode, UvTransform,
+};
 
 /// Hard upper bound for the FPS cap accepted by the runners.
 pub const MAX_FPS_CAP: u32 = 240;
@@ -60,9 +65,11 @@ pub enum VideoError {
 
 /// Options for looped video playback.
 ///
-/// Speed, volume, seek, fit and brightness are read from the shared
-/// [`PlaybackControl`] (`rate()`, `volume()`, `take_seek()`, `fit()`,
-/// `brightness()`, `source_rect()`, `gpu()`, `reduced_motion()`).
+/// Speed, volume, seek, fit, brightness, alignment, saturation, contrast and
+/// HDR tone mapping are read from the shared [`PlaybackControl`] (`rate()`,
+/// `volume()`, `take_seek()`, `fit()`, `alignment()`, `brightness()`,
+/// `saturation()`, `contrast()`, `hdr()`, `source_rect()`, `gpu()`,
+/// `reduced_motion()`).
 #[derive(Clone, Debug)]
 pub struct VideoOptions {
     /// Maximum presentation rate. `0` is clamped to [`MIN_FPS_CAP`].

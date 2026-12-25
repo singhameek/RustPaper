@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 fe-core = { path = "../fe-core" }
+fe-scene = { path = "../fe-scene" }
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true

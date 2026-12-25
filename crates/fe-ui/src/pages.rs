@@ -34,6 +34,9 @@ const GRID_GAP: f32 = 16.0;
 const PREVIEWS_PER_FRAME: usize = 2;
 /// Largest source image (in pixels) decoded for a wallpaper preview.
 const MAX_PREVIEW_PIXELS: u64 = 80_000_000;
+/// Size of a CPU-rendered scene preview (same 16:10 crop as image previews).
+const SCENE_PREVIEW_WIDTH: u32 = 512;
+const SCENE_PREVIEW_HEIGHT: u32 = 320;
 
 pub fn sidebar_width(width: f32) -> f32 {
     if width >= 1280.0 {
@@ -180,12 +183,19 @@ fn page_max_scroll(content_bottom: f32, screen_height: f32) -> f32 {
 /// [`PREVIEWS_PER_FRAME`] are produced per frame so a large preview image
 /// cannot stall the window.
 pub fn ensure_previews(ctx: &egui::Context, state: &mut UiState) {
-    let jobs: Vec<(String, Option<std::path::PathBuf>, usize)> = state
+    let jobs: Vec<(String, Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize)> = state
         .wallpapers
         .iter()
         .filter(|w| !state.previews.contains_key(&w.id))
         .take(PREVIEWS_PER_FRAME)
-        .map(|w| (w.id.clone(), w.preview.clone(), w.art_seed))
+        .map(|w| {
+            (
+                w.id.clone(),
+                w.preview.clone(),
+                w.scene_content.clone(),
+                w.art_seed,
+            )
+        })
         .collect();
     let more = state
         .wallpapers
@@ -193,8 +203,17 @@ pub fn ensure_previews(ctx: &egui::Context, state: &mut UiState) {
         .filter(|w| !state.previews.contains_key(&w.id))
         .count()
         > jobs.len();
-    for (id, preview, seed) in jobs {
-        let loaded = preview.as_deref().and_then(load_preview_image);
+    for (id, preview, scene_content, seed) in jobs {
+        // 1. A real preview image file. 2. For scene wallpapers without one,
+        //    a CPU render of the scene itself. 3. Procedural fallback art.
+        let loaded = preview
+            .as_deref()
+            .and_then(load_preview_image)
+            .or_else(|| {
+                scene_content.as_deref().and_then(|content| {
+                    scene_preview_rgba(content, SCENE_PREVIEW_WIDTH, SCENE_PREVIEW_HEIGHT)
+                })
+            });
         if preview.is_some() && loaded.is_none() {
             // Remember the failure so a manual rescan retries the image.
             state.preview_misses.insert(id.clone());
@@ -218,6 +237,34 @@ pub fn ensure_previews(ctx: &egui::Context, state: &mut UiState) {
     }
     if more {
         ctx.request_repaint();
+    }
+}
+
+/// Renders a CPU preview of a scene wallpaper (a `.pkg`, `scene.json` or a
+/// folder holding one) at `width` × `height` from time 0. Returns raw RGBA
+/// pixels, or `None` when the scene cannot be read or rendered so the caller
+/// falls back to procedural artwork.
+pub fn scene_preview_rgba(
+    content: &std::path::Path,
+    width: u32,
+    height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if (width as u64).saturating_mul(height as u64) > MAX_PREVIEW_PIXELS {
+        return None;
+    }
+    match fe_scene::render_scene_preview(content, width, height, 0.0) {
+        Ok(image) => {
+            let (w, h) = image.dimensions();
+            if w == 0 || h == 0 {
+                None
+            } else {
+                Some((image.into_raw(), w, h))
+            }
+        }
+        Err(_) => None,
     }
 }
 
@@ -2373,5 +2420,40 @@ mod tests {
         // With no monitors the left column (872) still sets the page height.
         assert_eq!(monitors_content_bottom(0), 872.0);
         assert_eq!(monitors_content_bottom(1), 872.0);
+    }
+
+    #[test]
+    fn scene_preview_renders_clear_color_and_rejects_bad_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.json");
+        std::fs::write(
+            &scene,
+            r#"{"general":{"orthogonalprojection":{"width":16,"height":16},"clearcolor":"0.2 0.4 0.8 1"},"objects":[]}"#,
+        )
+        .unwrap();
+
+        // A folder that holds scene.json renders through the CPU compositor.
+        let (rgba, w, h) = scene_preview_rgba(dir.path(), 64, 40).expect("scene folder preview");
+        assert_eq!((w, h), (64, 40));
+        assert_eq!(rgba.len(), 64 * 40 * 4);
+        let px = [rgba[0] as i32, rgba[1] as i32, rgba[2] as i32, rgba[3] as i32];
+        assert!((px[0] - 51).abs() <= 2, "red channel {px:?}");
+        assert!((px[1] - 102).abs() <= 2, "green channel {px:?}");
+        assert!((px[2] - 204).abs() <= 2, "blue channel {px:?}");
+        assert_eq!(px[3], 255);
+        // Every pixel of an empty scene is the clear colour (not a blank frame).
+        assert!(rgba.chunks_exact(4).all(|c| c[3] == 255));
+
+        // A direct scene.json path works as well.
+        let (_, w2, h2) = scene_preview_rgba(&scene, 32, 20).expect("scene.json preview");
+        assert_eq!((w2, h2), (32, 20));
+
+        // Missing, broken or zero-sized inputs return None for the procedural fallback.
+        assert!(scene_preview_rgba(&dir.path().join("missing.pkg"), 32, 20).is_none());
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, "{not a scene").unwrap();
+        assert!(scene_preview_rgba(&broken, 32, 20).is_none());
+        assert!(scene_preview_rgba(dir.path(), 0, 20).is_none());
+        assert!(scene_preview_rgba(dir.path(), 20, 0).is_none());
     }
 }

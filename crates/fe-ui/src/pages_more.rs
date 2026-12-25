@@ -1257,7 +1257,7 @@ pub fn editor_page(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &m
         "Place layers, edit particles and effects, animate with the timeline and save the project as a scene wallpaper",
         total_w,
     );
-    page_frame(ui, p, screen, state, 1230.0, editor_content);
+    page_frame(ui, p, screen, state, 1330.0, editor_content);
 }
 
 fn editor_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mut UiState) {
@@ -1473,6 +1473,87 @@ fn editor_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mu
         MUTED,
     );
 
+    // ---- Wallpaper overrides card ----
+    let over_card = Rect::from_min_size(pos2(content_x, 936.0), vec2(left_w, 372.0));
+    card(p, over_card, "Wallpaper overrides", "Per-wallpaper speed, volume, mute, fit and brightness saved in config.json.");
+    let ox = over_card.left() + 18.0;
+    let oinner = over_card.width() - 36.0;
+    let id_rect = Rect::from_min_size(pos2(ox, over_card.top() + 68.0), vec2((oinner - 68.0).max(60.0), 32.0));
+    text_field(ui, p, id_rect, &mut state.override_wallpaper_id, Id::new("override-id"), "Wallpaper id", true);
+    let clear_rect = Rect::from_min_size(pos2(id_rect.right() + 6.0, over_card.top() + 68.0), vec2(62.0, 32.0));
+    if accent_button(ui, p, clear_rect, "Clear", accent, Id::new("override-clear"), false) {
+        state.pending_actions.push(Action::ClearOverride(state.override_wallpaper_id.clone()));
+    }
+    let override_id = state.override_wallpaper_id.trim().to_string();
+    let current = if override_id.is_empty() {
+        fe_core::WallpaperOverride::default()
+    } else {
+        state.config.overrides.get(&override_id).cloned().unwrap_or_default()
+    };
+    let mut oy: f32;
+    {
+        let mut flow = ChipFlow::new(ox, over_card.top() + 110.0, over_card.right() - 18.0);
+        if flow.chip(ui, p, "Fit: default", current.fit.is_none(), accent, Id::new("override-fit-default")) && current.fit.is_some() {
+            let mut next = current.clone();
+            next.fit = None;
+            state.pending_actions.push(Action::SetOverride { id: override_id.clone(), over: next });
+        }
+        for fit in [fe_core::Fit::Cover, fe_core::Fit::Contain, fe_core::Fit::Fill, fe_core::Fit::Tile] {
+            let label = match fit {
+                fe_core::Fit::Cover => "Cover",
+                fe_core::Fit::Contain => "Contain",
+                fe_core::Fit::Fill => "Fill",
+                fe_core::Fit::Tile => "Tile",
+            };
+            if flow.chip(ui, p, label, current.fit == Some(fit), accent, Id::new(("override-fit", fit.as_str()))) && current.fit != Some(fit) {
+                let mut next = current.clone();
+                next.fit = Some(fit);
+                state.pending_actions.push(Action::SetOverride { id: override_id.clone(), over: next });
+            }
+        }
+        oy = flow.end_y() - over_card.top() + 10.0;
+    }
+    let muted_label = match current.muted {
+        Some(true) => "Muted · on",
+        Some(false) => "Muted · off",
+        None => "Muted · default",
+    };
+    let muted_rect = Rect::from_min_size(pos2(ox, over_card.top() + oy), vec2(150.0, 26.0));
+    if chip_button(ui, p, muted_rect, muted_label, current.muted == Some(true), accent, Id::new("override-muted")) {
+        let mut next = current.clone();
+        next.muted = match current.muted {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+        state.pending_actions.push(Action::SetOverride { id: override_id.clone(), over: next });
+    }
+    oy += 38.0;
+
+    let speed = current.speed.unwrap_or(1.0);
+    let speed_text = current.speed.map(|v| format!("{v:.2}×")).unwrap_or_else(|| "default".into());
+    if let Some(t) = labelled_slider(ui, p, over_card, oy, "Speed", &speed_text, (speed - 0.25) / 3.75, accent, Id::new("override-speed")) {
+        let mut next = current.clone();
+        next.speed = Some((0.25 + t * 3.75).clamp(0.25, 4.0));
+        state.pending_actions.push(Action::SetOverride { id: override_id.clone(), over: next });
+    }
+    oy += 52.0;
+    let volume = current.volume.unwrap_or(1.0);
+    let volume_text = current.volume.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "default".into());
+    if let Some(t) = labelled_slider(ui, p, over_card, oy, "Volume", &volume_text, volume, accent, Id::new("override-volume")) {
+        let mut next = current.clone();
+        next.volume = Some(t.clamp(0.0, 1.0));
+        state.pending_actions.push(Action::SetOverride { id: override_id.clone(), over: next });
+    }
+    oy += 52.0;
+    let brightness = current.brightness.unwrap_or(1.0);
+    let brightness_text = current.brightness.map(|v| format!("{v:.2}×")).unwrap_or_else(|| "default".into());
+    if let Some(t) = labelled_slider(ui, p, over_card, oy, "Brightness", &brightness_text, (brightness - 0.1) / 1.4, accent, Id::new("override-brightness")) {
+        let mut next = current.clone();
+        next.brightness = Some((0.1 + t * 1.4).clamp(0.1, 1.5));
+        state.pending_actions.push(Action::SetOverride { id: override_id.clone(), over: next });
+    }
+
     // ---- Properties card ----
     let props = Rect::from_min_size(pos2(right_x, 134.0), vec2(right_w, 740.0));
     card(p, props, "Layer properties", "Select a layer to edit its transform, content, effects and audio band.");
@@ -1607,7 +1688,42 @@ fn editor_content(ui: &mut egui::Ui, p: &egui::Painter, screen: Rect, state: &mu
             state.editor.toggle_effect(name);
         }
     }
-    let _ = rel;
+
+    // Custom shader path (optional, validated by the scene renderer).
+    rel = 552.0;
+    section(p, props, rel, "CUSTOM SHADER (WGSL)");
+    let shader_before = state.editor.project.layers[selected].shader.clone();
+    let shader_rect = Rect::from_min_size(pos2(px, props.top() + rel + 22.0), vec2(inner_w, 32.0));
+    text_field(
+        ui,
+        p,
+        shader_rect,
+        &mut state.editor.project.layers[selected].shader,
+        Id::new("editor-shader"),
+        "Optional .wgsl file in the wallpaper folder, e.g. shaders/glow.wgsl",
+        true,
+    );
+    if state.editor.project.layers[selected].shader != shader_before {
+        state.editor.dirty = true;
+        state.editor.project.layers[selected].shader = state.editor.project.layers[selected]
+            .shader
+            .trim()
+            .chars()
+            .take(256)
+            .collect();
+    }
+    p.text(
+        pos2(px, props.top() + rel + 62.0),
+        Align2::LEFT_TOP,
+        fit_text(
+            p,
+            "Leave empty for none. The scene renderer validates the shader and falls back to the built-in pipeline on error.",
+            f_body(11.0),
+            inner_w,
+        ),
+        f_body(11.0),
+        MUTED,
+    );
 
     // ---- Timeline card ----
     let timeline = Rect::from_min_size(pos2(right_x, 894.0), vec2(right_w, 300.0));

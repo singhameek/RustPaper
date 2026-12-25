@@ -7,7 +7,7 @@ use std::time::Instant;
 use eframe::egui;
 use fe_core::{
     AppAction, AppRule, Config, Fit, GpuPreference, Library, MonitorInfo, MultiMonitorMode,
-    Playlist, ScheduleRule, WallpaperType,
+    Playlist, ScheduleRule, WallpaperOverride, WallpaperType,
 };
 
 use crate::art;
@@ -120,6 +120,9 @@ pub struct WallpaperItem {
     pub meta: String,
     pub tags: Vec<String>,
     pub preview: Option<PathBuf>,
+    /// Scene content (`.pkg`, `scene.json` or a folder) used to render a CPU
+    /// preview when no preview image file exists. `None` for other kinds.
+    pub scene_content: Option<PathBuf>,
     pub art_seed: usize,
     pub description: String,
 }
@@ -256,6 +259,9 @@ pub enum Action {
     DeletePreset(String),
     ExportSettings(String),
     ImportSettings(String),
+    // Per-wallpaper overrides (scene editor / overrides card)
+    SetOverride { id: String, over: WallpaperOverride },
+    ClearOverride(String),
 }
 
 pub struct UiState {
@@ -316,6 +322,8 @@ pub struct UiState {
     pub mic_device_input: String,
     /// Text field bound to the accent colour on the Customise page.
     pub accent_input: String,
+    /// Wallpaper id targeted by the per-wallpaper overrides card in the editor.
+    pub override_wallpaper_id: String,
 }
 
 impl UiState {
@@ -375,6 +383,16 @@ impl UiState {
         });
         config.rules.weather.conditions.insert("rain".into(), "tidal-glass".into());
         config.rules.weather.conditions.insert("snow".into(), "paper-moon".into());
+        config.overrides.insert(
+            "aurora-drift".into(),
+            WallpaperOverride {
+                speed: Some(1.25),
+                volume: Some(0.8),
+                muted: Some(false),
+                fit: Some(Fit::Contain),
+                brightness: Some(1.05),
+            },
+        );
 
         let wallpapers = vec![
             WallpaperItem {
@@ -385,6 +403,7 @@ impl UiState {
                 meta: "Scene · 2560×1440".into(),
                 tags: vec!["Audio reactive".into(), "Parallax".into()],
                 preview: None,
+                scene_content: None,
                 art_seed: 0,
                 description: "Slow aurora ribbons over a quiet ridge, driven by your audio.".into(),
             },
@@ -396,6 +415,7 @@ impl UiState {
                 meta: "Video · 4K loop".into(),
                 tags: vec!["4K".into(), "Loop".into()],
                 preview: None,
+                scene_content: None,
                 art_seed: 1,
                 description: "A warm sun sinking into layered dunes. Hardware-decoded video loop.".into(),
             },
@@ -407,6 +427,7 @@ impl UiState {
                 meta: "Web · WebGL".into(),
                 tags: vec!["WebGL".into(), "Audio bridge".into()],
                 preview: None,
+                scene_content: None,
                 art_seed: 2,
                 description: "Translucent glass waves animated in WebGL, with an audio bridge.".into(),
             },
@@ -418,6 +439,7 @@ impl UiState {
                 meta: "Scene · 4K layers".into(),
                 tags: vec!["Neon".into(), "Parallax".into()],
                 preview: None,
+                scene_content: None,
                 art_seed: 3,
                 description: "A neon sun and endless grid rendered from a parsed scene package.".into(),
             },
@@ -429,6 +451,7 @@ impl UiState {
                 meta: "Image · 5K still".into(),
                 tags: vec!["Minimal".into(), "Still".into()],
                 preview: None,
+                scene_content: None,
                 art_seed: 4,
                 description: "A cream moon over layered plum hills. Quiet, crisp and static.".into(),
             },
@@ -440,6 +463,7 @@ impl UiState {
                 meta: "Web · Audio visualizer".into(),
                 tags: vec!["Audio reactive".into(), "Web".into()],
                 preview: None,
+                scene_content: None,
                 art_seed: 5,
                 description: "Petals and spectrum bars that bloom with whatever is playing.".into(),
             },
@@ -499,6 +523,7 @@ impl UiState {
             audio_device_input: String::new(),
             mic_device_input: String::new(),
             accent_input: fe_core::DEFAULT_ACCENT.to_string(),
+            override_wallpaper_id: "aurora-drift".into(),
         }
     }
 
@@ -592,6 +617,7 @@ impl UiState {
             audio_device_input: audio_in,
             mic_device_input: mic_in,
             accent_input: accent_in,
+            override_wallpaper_id: String::new(),
         };
         state.rescan_library(false);
         let host_path = state.host_config_path();
@@ -864,6 +890,11 @@ impl UiState {
                         None
                     }
                 });
+                let scene_content = if e.wallpaper_type == WallpaperType::Scene {
+                    e.content_file.clone()
+                } else {
+                    None
+                };
                 WallpaperItem {
                     id: e.id.clone(),
                     art_seed: art::seed_for_id(&e.id),
@@ -878,6 +909,7 @@ impl UiState {
                     kind,
                     tags,
                     preview,
+                    scene_content,
                     description: if e.description.trim().is_empty() {
                         "Imported from your local library.".into()
                     } else {
@@ -912,6 +944,13 @@ impl UiState {
             .unwrap_or(true)
         {
             self.selected_monitor = self.monitors.first().map(|m| m.id.clone());
+        }
+        if self.override_wallpaper_id.trim().is_empty() {
+            self.override_wallpaper_id = self
+                .selected_wallpaper
+                .clone()
+                .or_else(|| self.wallpapers.first().map(|w| w.id.clone()))
+                .unwrap_or_default();
         }
         if notify {
             if self.live {
@@ -1626,6 +1665,36 @@ impl UiState {
                     Err(err) => self.notify(false, format!("Could not import settings: {err}")),
                 }
             }
+            Action::SetOverride { id, over } => {
+                let id = id.trim().to_string();
+                if id.is_empty() {
+                    self.notify(false, "Enter a wallpaper id for the override.");
+                    return;
+                }
+                let key = id.clone();
+                if self.update_config(move |c| {
+                    c.overrides.insert(key, over);
+                }) {
+                    self.notify(true, format!("Override saved for {id}"));
+                }
+            }
+            Action::ClearOverride(id) => {
+                let id = id.trim().to_string();
+                if id.is_empty() {
+                    self.notify(false, "Enter a wallpaper id first.");
+                    return;
+                }
+                if !self.config.overrides.contains_key(&id) {
+                    self.notify(false, format!("No override saved for {id}"));
+                    return;
+                }
+                let key = id.clone();
+                if self.update_config(move |c| {
+                    c.overrides.remove(&key);
+                }) {
+                    self.notify(true, format!("Override cleared for {id}"));
+                }
+            }
         }
     }
 
@@ -2190,5 +2259,51 @@ mod tests {
         assert_eq!(s.selected_wallpaper.as_deref(), Some("aurora-drift"));
         assert_eq!(s.selected_monitor.as_deref(), Some("DISPLAY-1"));
         assert_eq!(s.wallpapers.len(), 6);
+    }
+
+    #[test]
+    fn per_wallpaper_overrides_set_and_clear() {
+        let mut s = UiState::demo();
+        // The demo state seeds one override for the editor screenshot.
+        assert!(s.config.overrides.contains_key("aurora-drift"));
+        assert_eq!(s.override_wallpaper_id, "aurora-drift");
+
+        let over = WallpaperOverride {
+            speed: Some(1.5),
+            volume: Some(0.4),
+            muted: Some(true),
+            fit: Some(Fit::Fill),
+            brightness: Some(1.2),
+        };
+        s.apply(Action::SetOverride {
+            id: " paper-moon ".into(),
+            over: over.clone(),
+        });
+        assert_eq!(s.config.overrides.get("paper-moon"), Some(&over));
+        assert!(s.toast.as_ref().map(|t| t.ok).unwrap_or(false));
+
+        // A blank id is rejected and does not add anything to the config.
+        s.apply(Action::SetOverride {
+            id: "   ".into(),
+            over: WallpaperOverride::default(),
+        });
+        assert!(!s.config.overrides.contains_key(""));
+
+        // Updating an existing override replaces its fields.
+        let mut updated = over.clone();
+        updated.muted = None;
+        updated.fit = None;
+        s.apply(Action::SetOverride {
+            id: "paper-moon".into(),
+            over: updated.clone(),
+        });
+        assert_eq!(s.config.overrides.get("paper-moon"), Some(&updated));
+
+        s.apply(Action::ClearOverride("paper-moon".into()));
+        assert!(!s.config.overrides.contains_key("paper-moon"));
+        // Clearing a missing override is harmless and keeps the others.
+        s.apply(Action::ClearOverride("paper-moon".into()));
+        s.apply(Action::ClearOverride("  ".into()));
+        assert!(s.config.overrides.contains_key("aurora-drift"));
     }
 }

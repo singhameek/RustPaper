@@ -73,6 +73,20 @@ pub fn run(out_dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         println!("wrote {} ({})", path.display(), name);
     }
+
+    // Extra proof shot: the Editor page scrolled down to the per-wallpaper
+    // overrides card and the timeline (both sit below the 900 px fold).
+    state.page = Page::Editor;
+    state.page_scroll = 438.0;
+    state.snapshot_hover = None;
+    state.grid_scroll = 0.0;
+    state.toast = None;
+    state.pending_actions.clear();
+    let rgba = render_frames(&ctx, &mut state, &mut textures, viewport, FRAMES_PER_PAGE)?;
+    let path = out_dir.join("editor-overrides.png");
+    image::save_buffer(&path, &rgba, SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, image::ColorType::Rgba8)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    println!("wrote {} (editor-overrides)", path.display());
     Ok(())
 }
 

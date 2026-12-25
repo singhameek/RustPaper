@@ -1110,6 +1110,7 @@ dependencies = [
  "egui",
  "fe-core",
  "fe-host",
+ "fe-scene",
  "image",
  "log",
  "serde_json",

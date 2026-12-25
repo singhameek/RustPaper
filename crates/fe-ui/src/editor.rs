@@ -367,6 +367,7 @@ impl EditorLayer {
         }
         self.effects.retain(|e| EFFECT_NAMES.contains(&e.name.as_str()));
         self.effects.truncate(EFFECT_NAMES.len());
+        self.shader = self.shader.trim().chars().take(256).collect();
         self.timeline.retain(|k| k.time.is_finite() && k.value.is_finite());
         self.timeline.sort_by(|a, b| a.time.total_cmp(&b.time));
         self.timeline.truncate(MAX_KEYFRAMES);
@@ -919,6 +920,16 @@ impl EditorState {
         }
     }
 
+    /// Sets the optional custom WGSL shader path of the selected layer.
+    /// An empty or blank value removes the shader (it is then left out of
+    /// `scene.json` entirely). Marks the project dirty.
+    pub fn set_shader(&mut self, shader: impl Into<String>) {
+        let value: String = shader.into().trim().chars().take(256).collect();
+        if let Some(layer) = self.selected_layer_mut() {
+            layer.shader = value;
+        }
+    }
+
     pub fn set_playhead(&mut self, time: f32) {
         self.playhead = if time.is_finite() { time.clamp(0.0, 60.0) } else { 0.0 };
     }
@@ -1254,6 +1265,39 @@ mod tests {
         std::fs::write(folder.join("project.json"), r#"{"title":"T","type":"scene","file":"scene.json"}"#).unwrap();
         std::fs::write(folder.join("scene.json"), "{oops").unwrap();
         assert!(EditorState::load_project(&folder).unwrap_err().contains("scene.json"));
+    }
+
+    #[test]
+    fn shader_path_is_optional_and_survives_save_and_reopen() {
+        let mut state = EditorState::demo();
+        state.dirty = false;
+        state.set_shader("  shaders/aurora.wgsl  ");
+        assert!(state.dirty, "editing the shader path marks the project dirty");
+        assert_eq!(state.selected_layer().unwrap().shader, "shaders/aurora.wgsl");
+
+        let json = state.project.to_scene_json().unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["objects"][1]["shader"], "shaders/aurora.wgsl");
+
+        // Saving and reopening keeps the shader path on the right layer.
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("shader-scene");
+        state.save_project(&folder).unwrap();
+        let reopened = EditorState::load_project(&folder).unwrap();
+        assert_eq!(reopened.project.layers[1].shader, "shaders/aurora.wgsl");
+        assert!(reopened.project.layers[0].shader.is_empty());
+
+        // An empty or blank shader is left out of scene.json entirely.
+        state.set_shader("   ");
+        assert!(state.selected_layer().unwrap().shader.is_empty());
+        let json = state.project.to_scene_json().unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(value["objects"][1].get("shader").is_none());
+        let reopened = {
+            state.save_project(&folder).unwrap();
+            EditorState::load_project(&folder).unwrap()
+        };
+        assert!(reopened.project.layers[1].shader.is_empty());
     }
 
     #[test]

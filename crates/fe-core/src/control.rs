@@ -40,6 +40,16 @@ pub struct PlaybackControl {
     source_origin: Arc<[AtomicU32; 2]>,
     /// Source size in per-mille (1000 x 1000 = the whole frame).
     source_size: Arc<[AtomicU32; 2]>,
+    /// Horizontal alignment bias (-1..=1) stored as (value + 1) * 1000.
+    align_x_milli: Arc<AtomicU32>,
+    /// Vertical alignment bias (-1..=1) stored as (value + 1) * 1000.
+    align_y_milli: Arc<AtomicU32>,
+    /// Saturation multiplier in thousandths (1000 = 1.0x).
+    saturation_milli: Arc<AtomicU32>,
+    /// Contrast multiplier in thousandths (1000 = 1.0x).
+    contrast_milli: Arc<AtomicU32>,
+    /// True when the presenter should prefer an HDR surface and tone-map.
+    hdr: Arc<AtomicBool>,
 }
 
 impl Default for PlaybackControl {
@@ -63,6 +73,11 @@ impl PlaybackControl {
             reduced_motion: Arc::new(AtomicBool::new(false)),
             source_origin: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
             source_size: Arc::new([AtomicU32::new(1000), AtomicU32::new(1000)]),
+            align_x_milli: Arc::new(AtomicU32::new(1000)),
+            align_y_milli: Arc::new(AtomicU32::new(1000)),
+            saturation_milli: Arc::new(AtomicU32::new(1000)),
+            contrast_milli: Arc::new(AtomicU32::new(1000)),
+            hdr: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -213,6 +228,50 @@ impl PlaybackControl {
         self.source_size[1].store(d - c, Ordering::Release);
     }
 
+    /// Sets the alignment bias used by the fit modes. `-1` is left/top,
+    /// `0` is centred and `1` is right/bottom. Non-finite values become `0`.
+    pub fn set_alignment(&self, align_x: f32, align_y: f32) {
+        self.align_x_milli.store(align_to_milli(align_x), Ordering::Release);
+        self.align_y_milli.store(align_to_milli(align_y), Ordering::Release);
+    }
+
+    /// Current alignment bias as `[align_x, align_y]`; `[0, 0]` by default.
+    pub fn alignment(&self) -> [f32; 2] {
+        [
+            self.align_x_milli.load(Ordering::Acquire) as f32 / 1000.0 - 1.0,
+            self.align_y_milli.load(Ordering::Acquire) as f32 / 1000.0 - 1.0,
+        ]
+    }
+
+    /// Sets the saturation multiplier (0.0 = grey, 1.0 = unchanged, 2.0 = double).
+    pub fn set_saturation(&self, saturation: f32) {
+        self.saturation_milli
+            .store(clamp_milli(saturation, 0.0, 2.0, 1.0), Ordering::Release);
+    }
+
+    pub fn saturation(&self) -> f32 {
+        self.saturation_milli.load(Ordering::Acquire) as f32 / 1000.0
+    }
+
+    /// Sets the contrast multiplier (0.0 = flat grey, 1.0 = unchanged, 2.0 = double).
+    pub fn set_contrast(&self, contrast: f32) {
+        self.contrast_milli
+            .store(clamp_milli(contrast, 0.0, 2.0, 1.0), Ordering::Release);
+    }
+
+    pub fn contrast(&self) -> f32 {
+        self.contrast_milli.load(Ordering::Acquire) as f32 / 1000.0
+    }
+
+    /// Asks the presenter to prefer an HDR surface and apply tone mapping.
+    pub fn set_hdr(&self, hdr: bool) {
+        self.hdr.store(hdr, Ordering::Release);
+    }
+
+    pub fn hdr(&self) -> bool {
+        self.hdr.load(Ordering::Acquire)
+    }
+
     /// Current source rectangle `(u0, v0, u1, v1)`; `(0, 0, 1, 1)` by default.
     pub fn source_rect(&self) -> [f32; 4] {
         let u0 = self.source_origin[0].load(Ordering::Acquire);
@@ -226,6 +285,24 @@ impl PlaybackControl {
             (v0 + h.min(1000 - v0.min(1000))) as f32 / 1000.0,
         ]
     }
+}
+
+fn align_to_milli(value: f32) -> u32 {
+    let clamped = if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    ((clamped + 1.0) * 1000.0).round() as u32
+}
+
+fn clamp_milli(value: f32, min: f32, max: f32, fallback: f32) -> u32 {
+    let value = if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    };
+    (value * 1000.0).round() as u32
 }
 
 fn gpu_to_u8(gpu: GpuPreference) -> u8 {
@@ -384,5 +461,44 @@ mod tests {
         assert_eq!(c.source_rect(), [0.0, 0.0, 0.0, 0.0]);
         c.set_source_rect(0.0, 0.0, 1.0, 1.0);
         assert_eq!(c.source_rect(), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn alignment_colour_and_hdr_roundtrip_with_clamps() {
+        let c = PlaybackControl::new(60);
+        assert_eq!(c.alignment(), [0.0, 0.0]);
+        assert!((c.saturation() - 1.0).abs() < 1e-6);
+        assert!((c.contrast() - 1.0).abs() < 1e-6);
+        assert!(!c.hdr());
+
+        c.set_alignment(-1.0, 1.0);
+        let a = c.clone().alignment();
+        assert!((a[0] + 1.0).abs() < 1e-3 && (a[1] - 1.0).abs() < 1e-3);
+        c.set_alignment(-9.0, 9.0);
+        let a = c.alignment();
+        assert!((a[0] + 1.0).abs() < 1e-3 && (a[1] - 1.0).abs() < 1e-3);
+        c.set_alignment(f32::NAN, f32::INFINITY);
+        assert_eq!(c.alignment(), [0.0, 0.0]);
+
+        c.set_saturation(1.6);
+        assert!((c.saturation() - 1.6).abs() < 1e-3);
+        c.set_saturation(9.0);
+        assert!((c.saturation() - 2.0).abs() < 1e-3);
+        c.set_saturation(-1.0);
+        assert_eq!(c.saturation(), 0.0);
+        c.set_saturation(f32::NAN);
+        assert!((c.saturation() - 1.0).abs() < 1e-3);
+
+        c.set_contrast(0.4);
+        assert!((c.contrast() - 0.4).abs() < 1e-3);
+        c.set_contrast(9.0);
+        assert!((c.contrast() - 2.0).abs() < 1e-3);
+        c.set_contrast(f32::INFINITY);
+        assert!((c.contrast() - 1.0).abs() < 1e-3);
+
+        c.set_hdr(true);
+        assert!(c.clone().hdr());
+        c.set_hdr(false);
+        assert!(!c.hdr());
     }
 }

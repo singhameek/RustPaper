@@ -294,9 +294,24 @@ restart: 16 GB free, tree 3.6 MB, no `target/` to clean. The toolchain was reins
   docs** (`share`, `playlist`, `settings`, `profile`, `weather`, `doctor`, CLI integration
   tests, `docs/FORMATS.md`, refreshed `README.md` and `docs/PLAN_DEVIATIONS.md`).
 
-Gate results for this pass are recorded in the next section once the integration run
-finishes (`/tmp/gate.log`): workspace tests, workspace clippy `-D warnings`, and both
-Windows target checks.
+Gate results for this pass (integration run on the merged tree, commit `45a5741`):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace --no-fail-fast` | **413 passed, 0 failed** (fe-audio 15, fe-cli 21 = 17 unit + 4 integration, fe-core 65, fe-host 37, fe-pkg 21, fe-scene 56, fe-ui 53, fe-video 32, fe-web 113) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **exit 0** (only Cargo `unused_dependencies` manifest warnings for Windows-only deps on Linux) |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` | **exit 0**, 0 errors |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` | **exit 0**, 0 errors |
+| Headless proofs | `docs/screenshots/scene-particles.png` and `web-demo.png` written by tests; nine UI pages via `rustpaper --snapshot` and `examples/snapshot_pages.rs` |
+| CLI smoke (temp `RUSTPAPER_HOME`) | `import`, `playlist set/assign/pick`, `share`, `import .rpkg`, `doctor`, `--snapshot` all ran with expected output |
+
+Landing: the chat branch `freebuff/169ad3307ac74b6f39d433f8` was pushed with `cloud_git`, and
+PR **#3** (https://github.com/singhameek/RustPaper/pull/3) was opened into `main`. The direct
+workflow-file commit on `main` was refused by branch protection ("Changes must be made through
+a pull request"), and merging PR #3 is refused with "At least 1 approving review is required"
+(`enforce_admins: true`, one required approval, and GitHub rejects approving your own PR from
+the same account). `main` is therefore still at `b2c6ca5` and PR #3 is ready to merge by a
+second reviewer with write access.
 
 Remaining gaps after this pass (reported honestly): Windows runtime behaviour is
 compile-checked only (no Windows/GPU/display in this VM); WebGL is a CPU subset; scene

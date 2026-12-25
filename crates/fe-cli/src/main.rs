@@ -6,7 +6,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use fe_core::{Config, Library, Project, ValidationReport, WallpaperType};
+use fe_core::{Config, Library, Playlist, Project, ValidationReport};
 use fe_pkg::Package;
 use fe_ui::app::{self, UiOptions};
 use serde_json::json;
@@ -48,9 +48,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Command {
-    /// Import a wallpaper folder, video or image into the local library
+    /// Import a wallpaper folder, video, image, .pkg scene package or .rpkg share bundle
     Import {
-        /// Wallpaper folder (with project.json) or a video/image file
+        /// Wallpaper folder (with project.json) or a video/image/.pkg/.rpkg file
         path: PathBuf,
     },
     /// Validate a wallpaper folder or inspect a scene.pkg package
@@ -101,6 +101,129 @@ enum Command {
     },
     /// Run the wallpaper host daemon (Windows 10/11 only)
     Run,
+    /// Pack a wallpaper folder (or library id) into a shareable .rpkg bundle
+    Share {
+        /// Wallpaper folder or library wallpaper id
+        source: String,
+        /// Output bundle path
+        #[arg(short, long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Manage playlists (timers, shuffle, tag/type filters, per-monitor)
+    Playlist {
+        #[command(subcommand)]
+        command: PlaylistCommand,
+    },
+    /// Export, import or show the settings file
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
+    /// Save, apply or list assignment profiles (presets)
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
+    /// Check the configuration and library for problems
+    Doctor {
+        /// Print a machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read or edit the opt-in weather rule (local only, no network)
+    Weather {
+        #[command(subcommand)]
+        command: WeatherCommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum PlaylistCommand {
+    /// List all playlists
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one playlist
+    Show {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a playlist
+    Set {
+        name: String,
+        /// Comma-separated wallpaper ids (replaces the list when given)
+        #[arg(long, value_delimiter = ',', value_name = "ID,ID")]
+        items: Vec<String>,
+        /// Seconds each item stays on screen (1..=86400)
+        #[arg(long)]
+        interval: Option<u64>,
+        /// Visit items in a deterministic shuffled order
+        #[arg(long, conflicts_with = "no_shuffle")]
+        shuffle: bool,
+        /// Keep the listed order
+        #[arg(long)]
+        no_shuffle: bool,
+        /// Only keep wallpapers with this tag (repeatable; replaces existing tags)
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Only keep wallpapers of this type: video, web, scene, image, application (repeatable)
+        #[arg(long = "type", value_name = "TYPE")]
+        types: Vec<String>,
+    },
+    /// Assign a playlist to a monitor ("*" for every unassigned monitor)
+    Assign {
+        name: String,
+        #[arg(long, value_name = "MONITOR")]
+        monitor: String,
+    },
+    /// Remove a playlist
+    Remove { name: String },
+    /// Show which item is due at the given elapsed time
+    Pick {
+        name: String,
+        /// Seconds since the playlist started
+        #[arg(long, default_value_t = 0)]
+        elapsed: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum SettingsCommand {
+    /// Write the current settings to a portable JSON file
+    Export { file: PathBuf },
+    /// Replace settings from an exported or backup JSON file (keeps a .bak)
+    Import { file: PathBuf },
+    /// Print the current settings
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ProfileCommand {
+    /// List saved profiles
+    List,
+    /// Save the current assignments under a name
+    Save { name: String },
+    /// Apply a saved profile to the current assignments
+    Apply { name: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum WeatherCommand {
+    /// Set the current local condition and enable the weather rule
+    Set { condition: String },
+    /// Disable the weather rule
+    Off,
+    /// Map a condition to a wallpaper id or playlist:<name>
+    Map { condition: String, wallpaper: String },
+    /// Remove one condition mapping, or all mappings when no condition is given
+    Clear { condition: Option<String> },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -178,6 +301,12 @@ fn run() -> Result<i32, AnyError> {
         },
         Command::Ui { args } => run_ui_command(&args, cli.config.as_deref()),
         Command::Run => cmd_run(&cfg_path),
+        Command::Share { source, out } => cmd_share(&cfg_path, &source, &out),
+        Command::Playlist { command } => cmd_playlist(&cfg_path, &command),
+        Command::Settings { command } => cmd_settings(&cfg_path, &command),
+        Command::Profile { command } => cmd_profile(&cfg_path, &command),
+        Command::Doctor { json } => cmd_doctor(&cfg_path, json),
+        Command::Weather { command } => cmd_weather(&cfg_path, &command),
     }
 }
 
@@ -295,7 +424,7 @@ fn cmd_validate(path: &Path, json_output: bool) -> Result<i32, AnyError> {
         let report = project.validate(path);
         let valid = report.is_valid();
         if json_output {
-            let value = json!({
+            let mut value = json!({
                 "kind": "folder",
                 "path": path.display().to_string(),
                 "title": project.title,
@@ -304,11 +433,24 @@ fn cmd_validate(path: &Path, json_output: bool) -> Result<i32, AnyError> {
                 "valid": valid,
                 "issues": report.issues,
             });
+            if let Some(target) = &project.application {
+                value["application"] = json!({
+                    "process": target.process,
+                    "title_contains": target.title_contains,
+                });
+            }
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
             println!("Wallpaper: {}", project.title.as_deref().unwrap_or("(untitled)"));
             println!("Folder:    {}", path.display());
             println!("Type:      {}", project.wallpaper_type);
+            if let Some(target) = &project.application {
+                println!(
+                    "Target:    process={} title_contains={}",
+                    target.process.as_deref().unwrap_or("-"),
+                    target.title_contains.as_deref().unwrap_or("-")
+                );
+            }
             print_report(&report);
             println!("Result:    {}", if valid { "valid" } else { "invalid" });
         }
@@ -408,8 +550,7 @@ fn cmd_list(cfg_path: &Path, json_output: bool) -> Result<i32, AnyError> {
         .map(|e| e.title.chars().count())
         .max()
         .unwrap_or(5)
-        .max(5)
-        .min(32);
+        .clamp(5, 32);
     println!("{:<id_w$}  {:<6}  {:<title_w$}  {:<8}  ASSIGNED TO", "ID", "TYPE", "TITLE", "STATUS");
     for e in &library.entries {
         let status = if e.valid { "ok" } else { "invalid" };
@@ -509,29 +650,48 @@ fn apply_set(
         return Ok(format!("Cleared {n} assignment(s)"));
     }
     let id = wallpaper.ok_or_else(|| "missing wallpaper id (or use --clear)".to_string())?;
-    let entry = library
-        .find(id)
-        .ok_or_else(|| format!("wallpaper '{id}' is not in the library (try: rustpaper list)"))?;
-    if !entry.valid {
-        return Err(format!(
-            "wallpaper '{id}' is invalid; run: rustpaper validate {}",
-            entry.folder.display()
-        ));
-    }
-    if entry.wallpaper_type == WallpaperType::Application || !entry.wallpaper_type.is_supported() {
-        return Err(format!("wallpaper '{id}' is not a supported type"));
-    }
-    if let Some(m) = monitor {
-        config.set_assignment(m, id);
-        Ok(format!("Assigned \"{}\" to monitor {m}", entry.title))
-    } else if all {
-        config.assign_all(id);
-        Ok(format!(
-            "Assigned \"{}\" to every monitor without its own assignment",
-            entry.title
-        ))
+    if let Some(name) = fe_core::playlist_name(id) {
+        let name = normalize_playlist_name(name)?;
+        if !config.playlists.contains_key(&name) {
+            return Err(format!("playlist '{name}' does not exist"));
+        }
+        let value = format!("{}{name}", fe_core::PLAYLIST_PREFIX);
+        if let Some(m) = monitor {
+            config.set_assignment(m, &value);
+            Ok(format!("Assigned playlist \"{name}\" to monitor {m}"))
+        } else if all {
+            config.assign_all(&value);
+            Ok(format!(
+                "Assigned playlist \"{name}\" to every monitor without its own assignment"
+            ))
+        } else {
+            Err("choose a target: --monitor <id> or --all".into())
+        }
     } else {
-        Err("choose a target: --monitor <id> or --all".into())
+        let entry = library
+            .find(id)
+            .ok_or_else(|| format!("wallpaper '{id}' is not in the library (try: rustpaper list)"))?;
+        if !entry.valid {
+            return Err(format!(
+                "wallpaper '{id}' is invalid; run: rustpaper validate {}",
+                entry.folder.display()
+            ));
+        }
+        if !entry.wallpaper_type.is_supported() {
+            return Err(format!("wallpaper '{id}' is not a supported type"));
+        }
+        if let Some(m) = monitor {
+            config.set_assignment(m, id);
+            Ok(format!("Assigned \"{}\" to monitor {m}", entry.title))
+        } else if all {
+            config.assign_all(id);
+            Ok(format!(
+                "Assigned \"{}\" to every monitor without its own assignment",
+                entry.title
+            ))
+        } else {
+            Err("choose a target: --monitor <id> or --all".into())
+        }
     }
 }
 
@@ -651,6 +811,595 @@ fn safe_join(root: &Path, relative: &str) -> Result<PathBuf, String> {
         return Err(format!("unsafe package path: {relative:?}"));
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// v2 commands: share, playlist, settings, profile, doctor, weather
+// ---------------------------------------------------------------------------
+
+const PLAYLIST_TYPES: [&str; 5] = ["video", "web", "scene", "image", "application"];
+
+/// Trims a playlist name and strips an optional `playlist:` prefix.
+fn normalize_playlist_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let name = name
+        .strip_prefix(fe_core::PLAYLIST_PREFIX)
+        .unwrap_or(name)
+        .trim();
+    if name.is_empty() {
+        return Err("playlist name cannot be empty".into());
+    }
+    if name.len() > 128 {
+        return Err("playlist name is too long (max 128 characters)".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("playlist name cannot contain control characters".into());
+    }
+    Ok(name.to_string())
+}
+
+fn playlist_json(config: &Config, name: &str, playlist: &Playlist) -> serde_json::Value {
+    let value = format!("{}{name}", fe_core::PLAYLIST_PREFIX);
+    let assigned: Vec<&str> = config
+        .assignments
+        .iter()
+        .filter(|(_, v)| v.as_str() == value)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    json!({
+        "name": name,
+        "items": playlist.items,
+        "interval_secs": playlist.interval_secs,
+        "shuffle": playlist.shuffle,
+        "tags": playlist.tags,
+        "types": playlist.types,
+        "assigned_to": assigned,
+    })
+}
+
+/// Creates or updates a playlist in `config`. `None` arguments keep the
+/// existing value (or the default for a new playlist).
+fn apply_playlist_set(
+    config: &mut Config,
+    name: &str,
+    items: Option<Vec<String>>,
+    interval: Option<u64>,
+    shuffle: Option<bool>,
+    tags: Option<Vec<String>>,
+    types: Option<Vec<String>>,
+) -> Result<String, String> {
+    let name = normalize_playlist_name(name)?;
+    let created = !config.playlists.contains_key(&name);
+    let mut playlist = config.playlists.get(&name).cloned().unwrap_or_default();
+    if let Some(items) = items {
+        let items: Vec<String> = items
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if items.is_empty() {
+            return Err("--items needs at least one wallpaper id".into());
+        }
+        playlist.items = items;
+    }
+    if let Some(interval) = interval {
+        if interval == 0 || interval > fe_core::MAX_INTERVAL_SECS {
+            return Err(format!(
+                "--interval must be between 1 and {} seconds",
+                fe_core::MAX_INTERVAL_SECS
+            ));
+        }
+        playlist.interval_secs = interval;
+    }
+    if let Some(shuffle) = shuffle {
+        playlist.shuffle = shuffle;
+    }
+    if let Some(tags) = tags {
+        playlist.tags = tags
+            .into_iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+    }
+    if let Some(types) = types {
+        let mut clean = Vec::new();
+        for kind in types {
+            let kind = kind.trim().to_ascii_lowercase();
+            if kind.is_empty() {
+                continue;
+            }
+            if !PLAYLIST_TYPES.contains(&kind.as_str()) {
+                return Err(format!(
+                    "unknown wallpaper type '{kind}' (expected video, web, scene, image or application)"
+                ));
+            }
+            clean.push(kind);
+        }
+        playlist.types = clean;
+    }
+    if playlist.items.is_empty() {
+        return Err("a playlist needs at least one item: pass --items id1,id2".into());
+    }
+    playlist.sanitize();
+    if playlist.items.is_empty() {
+        return Err("the playlist has no usable wallpaper ids".into());
+    }
+    let summary = format!(
+        "{} playlist \"{}\" ({} item(s), every {}s{}{}{})",
+        if created { "Created" } else { "Updated" },
+        name,
+        playlist.items.len(),
+        playlist.interval_secs,
+        if playlist.shuffle { ", shuffled" } else { "" },
+        if playlist.tags.is_empty() {
+            String::new()
+        } else {
+            format!(", tags: {}", playlist.tags.join(", "))
+        },
+        if playlist.types.is_empty() {
+            String::new()
+        } else {
+            format!(", types: {}", playlist.types.join(", "))
+        }
+    );
+    config.playlists.insert(name, playlist);
+    Ok(summary)
+}
+
+fn apply_playlist_assign(config: &mut Config, name: &str, monitor: &str) -> Result<String, String> {
+    let name = normalize_playlist_name(name)?;
+    if !config.playlists.contains_key(&name) {
+        return Err(format!(
+            "playlist '{name}' does not exist (create it with: rustpaper playlist set {name} --items ...)"
+        ));
+    }
+    let monitor = monitor.trim();
+    if monitor.is_empty() {
+        return Err("--monitor needs a non-empty monitor id (or \"*\" for all unassigned monitors)".into());
+    }
+    config.set_assignment(
+        monitor,
+        &format!("{}{name}", fe_core::PLAYLIST_PREFIX),
+    );
+    Ok(format!("Assigned playlist \"{name}\" to monitor {monitor}"))
+}
+
+fn cmd_share(cfg_path: &Path, source: &str, out: &Path) -> Result<i32, AnyError> {
+    let path = Path::new(source);
+    let folder = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        let config = Config::load(cfg_path)?;
+        let library = Library::scan(&config.library_folders);
+        library
+            .find(source)
+            .map(|entry| entry.folder.clone())
+            .ok_or_else(|| {
+                format!("'{source}' is neither a wallpaper folder nor a library wallpaper id (try: rustpaper list)")
+            })?
+    };
+    let count = fe_core::export_share_bundle(&folder, out)?;
+    let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "Shared {} -> {} ({} file(s), {})",
+        folder.display(),
+        out.display(),
+        count,
+        human_size(bytes)
+    );
+    Ok(0)
+}
+
+fn cmd_playlist(cfg_path: &Path, command: &PlaylistCommand) -> Result<i32, AnyError> {
+    let mut config = Config::load(cfg_path)?;
+    match command {
+        PlaylistCommand::List { json: json_output } => {
+            if *json_output {
+                let list: Vec<_> = config
+                    .playlists
+                    .iter()
+                    .map(|(name, p)| playlist_json(&config, name, p))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else if config.playlists.is_empty() {
+                println!("No playlists yet. Create one with: rustpaper playlist set <name> --items id1,id2");
+            } else {
+                for (name, p) in &config.playlists {
+                    println!(
+                        "{:<title_w$}  {} item(s)  every {}s  {}{}",
+                        name,
+                        p.items.len(),
+                        p.interval_secs,
+                        if p.shuffle { "shuffle" } else { "in order" },
+                        if p.tags.is_empty() && p.types.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "  filters: {}{}{}",
+                                p.tags.join(","),
+                                if p.tags.is_empty() || p.types.is_empty() { "" } else { " " },
+                                p.types.join(",")
+                            )
+                        },
+                        title_w = 16
+                    );
+                }
+            }
+            Ok(0)
+        }
+        PlaylistCommand::Show { name, json: json_output } => {
+            let name = normalize_playlist_name(name)?;
+            let Some(p) = config.playlists.get(&name) else {
+                return Err(format!("playlist '{name}' does not exist").into());
+            };
+            if *json_output {
+                let value = playlist_json(&config, &name, p);
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("Playlist: {name}");
+                println!("Interval: {}s", p.interval_secs);
+                println!("Order:    {}", if p.shuffle { "deterministic shuffle" } else { "as listed" });
+                println!("Items:    {}", p.items.join(", "));
+                if !p.tags.is_empty() {
+                    println!("Tags:     {}", p.tags.join(", "));
+                }
+                if !p.types.is_empty() {
+                    println!("Types:    {}", p.types.join(", "));
+                }
+            }
+            Ok(0)
+        }
+        PlaylistCommand::Set {
+            name,
+            items,
+            interval,
+            shuffle,
+            no_shuffle,
+            tags,
+            types,
+        } => {
+            let items = (!items.is_empty()).then(|| items.clone());
+            let tags = (!tags.is_empty()).then(|| tags.clone());
+            let types = (!types.is_empty()).then(|| types.clone());
+            let shuffle = if *shuffle {
+                Some(true)
+            } else if *no_shuffle {
+                Some(false)
+            } else {
+                None
+            };
+            let message = apply_playlist_set(
+                &mut config,
+                name,
+                items,
+                *interval,
+                shuffle,
+                tags,
+                types,
+            )?;
+            config.save(cfg_path)?;
+            println!("{message}");
+            Ok(0)
+        }
+        PlaylistCommand::Assign { name, monitor } => {
+            let message = apply_playlist_assign(&mut config, name, monitor)?;
+            config.save(cfg_path)?;
+            println!("{message}");
+            Ok(0)
+        }
+        PlaylistCommand::Remove { name } => {
+            let name = normalize_playlist_name(name)?;
+            if config.playlists.remove(&name).is_none() {
+                return Err(format!("playlist '{name}' does not exist").into());
+            }
+            // Drop assignments that pointed at the removed playlist.
+            let value = format!("{}{name}", fe_core::PLAYLIST_PREFIX);
+            config.assignments.retain(|_, v| v.as_str() != value);
+            config.save(cfg_path)?;
+            println!("Removed playlist \"{name}\"");
+            Ok(0)
+        }
+        PlaylistCommand::Pick {
+            name,
+            elapsed,
+            json: json_output,
+        } => {
+            let name = normalize_playlist_name(name)?;
+            let Some(playlist) = config.playlists.get(&name).cloned() else {
+                return Err(format!("playlist '{name}' does not exist").into());
+            };
+            let library = Library::scan(&config.library_folders);
+            let items = playlist.resolve_items(&library);
+            let picked = playlist.pick(&items, *elapsed);
+            if *json_output {
+                let value = json!({
+                    "playlist": name,
+                    "elapsed_secs": elapsed,
+                    "items": items,
+                    "picked": picked,
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                match picked {
+                    Some(id) => println!("{id}"),
+                    None => {
+                        println!("Playlist \"{name}\" has no playable items at {elapsed}s");
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn settings_backup_path(cfg_path: &Path) -> PathBuf {
+    let mut name = cfg_path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn settings_summary(config: &Config) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("Config version:  {}", config.version));
+    lines.push(format!("FPS cap:         {}", config.fps_cap));
+    lines.push(format!(
+        "Pause rules:     fullscreen={} lock={} battery={} manual={}",
+        config.pause.on_fullscreen, config.pause.on_lock, config.pause.on_battery, config.manual_pause
+    ));
+    lines.push(format!("Library folders: {}", config.library_folders.len()));
+    lines.push(format!("Assignments:     {}", config.assignments.len()));
+    lines.push(format!("Playlists:       {}", config.playlists.len()));
+    lines.push(format!("Profiles:        {}", config.presets.len()));
+    lines.push(format!(
+        "Display:         fit={} brightness={} align=({}, {}) hdr={} multi-monitor={}",
+        config.display.fit,
+        config.display.brightness,
+        config.display.align_x,
+        config.display.align_y,
+        config.display.hdr,
+        config.display.multi_monitor
+    ));
+    lines.push(format!(
+        "Performance:     gpu={} reduced_motion={} pause_on_covered={} idle_fps={}",
+        config.performance.gpu,
+        config.performance.reduced_motion,
+        config.performance.pause_on_covered,
+        config.performance.idle_fps
+    ));
+    lines.push(format!(
+        "Audio:           loopback={} microphone={} gain={}",
+        config.audio.loopback, config.audio.microphone, config.audio.gain
+    ));
+    lines.push(format!(
+        "Rules:           app_rules={} schedules={} weather_enabled={} weather_current={}",
+        config.rules.apps.len(),
+        config.rules.schedules.len(),
+        config.rules.weather.enabled,
+        config.rules.weather.current.as_deref().unwrap_or("-")
+    ));
+    lines.push(format!(
+        "Desktop:         tray={} close_to_tray={} autostart={} hotkeys={}",
+        config.desktop.tray, config.desktop.close_to_tray, config.desktop.autostart, config.desktop.hotkeys
+    ));
+    lines.push(format!("Theme accent:    {}", config.theme.accent));
+    lines.push(format!("Overrides:       {}", config.overrides.len()));
+    lines.join("\n")
+}
+
+fn cmd_settings(cfg_path: &Path, command: &SettingsCommand) -> Result<i32, AnyError> {
+    match command {
+        SettingsCommand::Export { file } => {
+            let config = Config::load(cfg_path)?;
+            config.export_settings(file)?;
+            println!("Exported settings to {}", file.display());
+            Ok(0)
+        }
+        SettingsCommand::Import { file } => {
+            let imported = Config::import_settings(file)?;
+            let backup = settings_backup_path(cfg_path);
+            let mut backed_up = false;
+            if cfg_path.is_file() {
+                std::fs::copy(cfg_path, &backup)?;
+                backed_up = true;
+            }
+            imported.save(cfg_path)?;
+            println!("Imported settings from {}", file.display());
+            if backed_up {
+                println!("  previous settings kept at {}", backup.display());
+            }
+            println!("  {} assignment(s), {} playlist(s), {} profile(s)", imported.assignments.len(), imported.playlists.len(), imported.presets.len());
+            Ok(0)
+        }
+        SettingsCommand::Show { json: json_output } => {
+            let config = Config::load(cfg_path)?;
+            if *json_output {
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            } else {
+                println!("Settings: {}", cfg_path.display());
+                println!("{}", settings_summary(&config));
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_profile(cfg_path: &Path, command: &ProfileCommand) -> Result<i32, AnyError> {
+    let mut config = Config::load(cfg_path)?;
+    match command {
+        ProfileCommand::List => {
+            if config.presets.is_empty() {
+                println!("No profiles saved. Save one with: rustpaper profile save <name>");
+            } else {
+                for (name, saved) in &config.presets {
+                    println!("{:<20}  {} assignment(s)", name, saved.len());
+                }
+            }
+            Ok(0)
+        }
+        ProfileCommand::Save { name } => {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err("profile name cannot be empty".into());
+            }
+            config.save_preset(name);
+            let Some(saved) = config.presets.get(name) else {
+                return Err(format!("could not save profile '{name}' (invalid name or too many profiles)").into());
+            };
+            let count = saved.len();
+            config.save(cfg_path)?;
+            println!("Saved profile \"{name}\" ({count} assignment(s))");
+            Ok(0)
+        }
+        ProfileCommand::Apply { name } => {
+            let name = name.trim();
+            if !config.apply_preset(name) {
+                return Err(format!("profile '{name}' does not exist (see: rustpaper profile list)").into());
+            }
+            config.save(cfg_path)?;
+            println!("Applied profile \"{name}\"");
+            Ok(0)
+        }
+    }
+}
+
+fn apply_weather(config: &mut Config, command: &WeatherCommand) -> Result<String, String> {
+    match command {
+        WeatherCommand::Set { condition } => {
+            let condition = fe_core::normalize_condition(condition);
+            if condition.is_empty() || condition.len() > 64 {
+                return Err("weather condition must be 1..=64 characters".into());
+            }
+            config.rules.weather.enabled = true;
+            config.rules.weather.current = Some(condition.clone());
+            let mapped = config.rules.weather.conditions.contains_key(&condition);
+            Ok(format!(
+                "Weather rule enabled: current condition is \"{condition}\"{}",
+                if mapped {
+                    ""
+                } else {
+                    " (no wallpaper mapped yet; use: rustpaper weather map <condition> <wallpaper>)"
+                }
+            ))
+        }
+        WeatherCommand::Off => {
+            config.rules.weather.enabled = false;
+            Ok("Weather rule disabled".into())
+        }
+        WeatherCommand::Map { condition, wallpaper } => {
+            let condition = fe_core::normalize_condition(condition);
+            if condition.is_empty() || condition.len() > 64 {
+                return Err("weather condition must be 1..=64 characters".into());
+            }
+            let wallpaper = wallpaper.trim();
+            if wallpaper.is_empty() {
+                return Err("wallpaper id cannot be empty".into());
+            }
+            config
+                .rules
+                .weather
+                .conditions
+                .insert(condition.clone(), wallpaper.to_string());
+            Ok(format!("Mapped weather \"{condition}\" to {wallpaper}"))
+        }
+        WeatherCommand::Clear { condition } => match condition {
+            Some(condition) => {
+                let condition = fe_core::normalize_condition(condition);
+                if config.rules.weather.conditions.remove(&condition).is_some() {
+                    Ok(format!("Removed the weather mapping for \"{condition}\""))
+                } else {
+                    Ok(format!("No weather mapping for \"{condition}\""))
+                }
+            }
+            None => {
+                let count = config.rules.weather.conditions.len();
+                config.rules.weather.conditions.clear();
+                Ok(format!("Cleared {count} weather mapping(s)"))
+            }
+        },
+    }
+}
+
+fn cmd_weather(cfg_path: &Path, command: &WeatherCommand) -> Result<i32, AnyError> {
+    let mut config = Config::load(cfg_path)?;
+    let message = apply_weather(&mut config, command)?;
+    config.save(cfg_path)?;
+    println!("{message}");
+    Ok(0)
+}
+
+fn doctor_value(cfg_path: &Path) -> Result<serde_json::Value, AnyError> {
+    let config = Config::load(cfg_path)?;
+    let library = Library::scan(&config.library_folders);
+    let total = library.entries.len();
+    let valid = library.entries.iter().filter(|e| e.valid).count();
+    let invalid: Vec<_> = library
+        .entries
+        .iter()
+        .filter(|e| !e.valid)
+        .map(|e| {
+            let errors: Vec<_> = e
+                .report
+                .errors()
+                .map(|i| json!({"code": i.code, "message": i.message}))
+                .collect();
+            json!({
+                "id": e.id,
+                "title": e.title,
+                "folder": e.folder.display().to_string(),
+                "errors": errors,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "config": cfg_path.display().to_string(),
+        "config_version": config.version,
+        "library_dir": fe_core::library_dir().display().to_string(),
+        "library_folders": config.library_folders.len(),
+        "wallpapers": total,
+        "valid": valid,
+        "invalid": invalid,
+        "playlists": config.playlists.len(),
+        "profiles": config.presets.len(),
+        "app_rules": config.rules.apps.len(),
+        "schedules": config.rules.schedules.len(),
+        "weather_enabled": config.rules.weather.enabled,
+        "assignments": config.assignments.len(),
+    }))
+}
+
+fn cmd_doctor(cfg_path: &Path, json_output: bool) -> Result<i32, AnyError> {
+    let value = doctor_value(cfg_path)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+    println!("Config:     {} (version {})", value["config"].as_str().unwrap_or("?"), value["config_version"]);
+    println!("Library:    {}", value["library_dir"].as_str().unwrap_or("?"));
+    println!(
+        "Wallpapers: {} total, {} valid, {} invalid",
+        value["wallpapers"], value["valid"], value["invalid"].as_array().map(|a| a.len()).unwrap_or(0)
+    );
+    println!(
+        "Features:   {} playlist(s), {} profile(s), {} app rule(s), {} schedule(s), weather {}",
+        value["playlists"],
+        value["profiles"],
+        value["app_rules"],
+        value["schedules"],
+        if value["weather_enabled"].as_bool().unwrap_or(false) { "enabled" } else { "off" }
+    );
+    if let Some(invalid) = value["invalid"].as_array() {
+        for entry in invalid {
+            let id = entry["id"].as_str().unwrap_or("?");
+            let first = entry["errors"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|e| e["message"].as_str())
+                .unwrap_or("invalid");
+            println!("  invalid [{id}]: {first}");
+        }
+    }
+    println!("Result:     ok");
+    Ok(0)
 }
 
 fn cmd_ui(options: UiOptions) -> Result<i32, AnyError> {
@@ -1002,5 +1751,119 @@ mod tests {
         assert_eq!(assigned, vec!["D1", "D2"]);
         assert!(assigned_monitors(&config, "bad-app").is_empty());
         assert!(library.find("aurora").unwrap().valid);
+    }
+
+    #[test]
+    fn playlist_helpers_validate_input() {
+        assert_eq!(normalize_playlist_name(" night ").unwrap(), "night");
+        assert_eq!(normalize_playlist_name("playlist:night").unwrap(), "night");
+        assert!(normalize_playlist_name("   ").is_err());
+        assert!(normalize_playlist_name("playlist:").is_err());
+        assert!(normalize_playlist_name(&"a".repeat(129)).is_err());
+        assert!(normalize_playlist_name("bad\u{1}").is_err());
+
+        let mut config = Config::default();
+        let msg = apply_playlist_set(
+            &mut config,
+            "night",
+            Some(vec!["a".into(), " b ".into(), "".into()]),
+            Some(30),
+            Some(true),
+            Some(vec![" Calm ".into(), "".into()]),
+            Some(vec![" SCENE ".into(), "video".into()]),
+        )
+        .unwrap();
+        assert!(msg.contains("Created playlist"), "{msg}");
+        let expected = config.playlists["night"].clone();
+        assert_eq!(expected.items, vec!["a", "b"]);
+        assert_eq!(expected.interval_secs, 30);
+        assert!(expected.shuffle);
+        assert_eq!(expected.tags, vec!["calm"]);
+        assert_eq!(expected.types, vec!["scene", "video"]);
+
+        // Updating without arguments keeps items, interval, shuffle and filters.
+        let msg = apply_playlist_set(&mut config, "night", None, None, None, None, None).unwrap();
+        assert!(msg.contains("Updated playlist"), "{msg}");
+        assert_eq!(config.playlists["night"], expected);
+
+        // Validation errors leave the stored playlist untouched.
+        assert!(apply_playlist_set(&mut config, "night", None, Some(0), None, None, None).is_err());
+        assert!(apply_playlist_set(&mut config, "night", None, Some(fe_core::MAX_INTERVAL_SECS + 1), None, None, None).is_err());
+        assert!(apply_playlist_set(&mut config, "night", None, None, None, None, Some(vec!["hologram".into()])).is_err());
+        assert!(apply_playlist_set(&mut config, "new", Some(vec![" ".into()]), None, None, None, None).is_err());
+        assert!(apply_playlist_set(&mut config, "new", None, None, None, None, None).is_err());
+        assert_eq!(config.playlists.len(), 1);
+        assert_eq!(config.playlists["night"].interval_secs, 30);
+
+        let msg = apply_playlist_assign(&mut config, "playlist:night", "D1").unwrap();
+        assert!(msg.contains("night") && msg.contains("D1"));
+        assert_eq!(config.assignment_for("D1"), Some("playlist:night"));
+        assert!(apply_playlist_assign(&mut config, "missing", "D1").is_err());
+        assert!(apply_playlist_assign(&mut config, "night", "  ").is_err());
+    }
+
+    #[test]
+    fn playlist_json_lists_assignments() {
+        let mut config = Config::default();
+        apply_playlist_set(
+            &mut config,
+            "night",
+            Some(vec!["a".into(), "b".into()]),
+            Some(12),
+            Some(false),
+            None,
+            None,
+        )
+        .unwrap();
+        apply_playlist_assign(&mut config, "night", "D1").unwrap();
+        apply_playlist_assign(&mut config, "night", "*").unwrap();
+        let value = playlist_json(&config, "night", &config.playlists["night"]);
+        assert_eq!(value["name"], "night");
+        assert_eq!(value["items"], serde_json::json!(["a", "b"]));
+        assert_eq!(value["interval_secs"], 12);
+        assert_eq!(value["shuffle"], false);
+        assert_eq!(value["assigned_to"], serde_json::json!(["*", "D1"]));
+    }
+
+    #[test]
+    fn weather_helpers_cover_set_map_clear_and_errors() {
+        let mut config = Config::default();
+        assert!(!config.rules.weather.enabled);
+        let msg = apply_weather(&mut config, &WeatherCommand::Set { condition: " RAIN ".into() }).unwrap();
+        assert!(msg.contains("rain") && msg.contains("no wallpaper mapped"));
+        assert!(config.rules.weather.enabled);
+        assert_eq!(config.rules.weather.current.as_deref(), Some("rain"));
+
+        apply_weather(&mut config, &WeatherCommand::Map { condition: "Rain".into(), wallpaper: " rain-wall ".into() }).unwrap();
+        assert_eq!(config.rules.weather.conditions.get("rain").map(String::as_str), Some("rain-wall"));
+        assert_eq!(config.rules.weather.active_wallpaper(), Some("rain-wall"));
+        let msg = apply_weather(&mut config, &WeatherCommand::Set { condition: "rain".into() }).unwrap();
+        assert!(!msg.contains("no wallpaper mapped"), "{msg}");
+
+        apply_weather(&mut config, &WeatherCommand::Off).unwrap();
+        assert!(!config.rules.weather.enabled);
+        let msg = apply_weather(&mut config, &WeatherCommand::Clear { condition: Some("rain".into()) }).unwrap();
+        assert!(msg.contains("Removed"));
+        assert!(config.rules.weather.conditions.is_empty());
+        let msg = apply_weather(&mut config, &WeatherCommand::Clear { condition: Some("rain".into()) }).unwrap();
+        assert!(msg.contains("No weather mapping"));
+        apply_weather(&mut config, &WeatherCommand::Map { condition: "snow".into(), wallpaper: "s".into() }).unwrap();
+        apply_weather(&mut config, &WeatherCommand::Map { condition: "fog".into(), wallpaper: "f".into() }).unwrap();
+        let msg = apply_weather(&mut config, &WeatherCommand::Clear { condition: None }).unwrap();
+        assert!(msg.contains("Cleared 2"));
+        assert!(config.rules.weather.conditions.is_empty());
+
+        assert!(apply_weather(&mut config, &WeatherCommand::Set { condition: "  ".into() }).is_err());
+        assert!(apply_weather(&mut config, &WeatherCommand::Map { condition: "rain".into(), wallpaper: "  ".into() }).is_err());
+    }
+
+    #[test]
+    fn settings_backup_and_summary_helpers() {
+        assert_eq!(settings_backup_path(Path::new("/tmp/x/config.json")), PathBuf::from("/tmp/x/config.json.bak"));
+        let config = Config::default();
+        let summary = settings_summary(&config);
+        assert!(summary.contains("Config version:  2"));
+        assert!(summary.contains("fit=cover"));
+        assert!(summary.contains("weather_enabled=false"));
     }
 }

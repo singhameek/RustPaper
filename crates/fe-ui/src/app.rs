@@ -68,6 +68,12 @@ struct RustPaperApp {
     /// Last time the host liveness mutex was probed.
     #[cfg(windows)]
     last_host_check: std::time::Instant,
+    /// Tray icon and global hotkey agent (Windows only).
+    #[cfg(windows)]
+    agent: Option<crate::desktop::DesktopAgent>,
+    /// Set when the user really wants to quit (tray Quit menu or hotkey).
+    #[cfg(windows)]
+    quitting: bool,
 }
 
 fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState) {
@@ -116,6 +122,47 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState) {
 
 impl eframe::App for RustPaperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            // Tray menu and global hotkey commands wake the window once per
+            // frame; the agent runs on its own message-only window thread.
+            if let Some(agent) = &self.agent {
+                match agent.take_command() {
+                    crate::desktop::DesktopCommand::TogglePause => {
+                        self.state.pending_actions.push(Action::TogglePause);
+                        ctx.request_repaint();
+                    }
+                    crate::desktop::DesktopCommand::NextWallpaper => {
+                        self.state.pending_actions.push(Action::NextWallpaper);
+                        ctx.request_repaint();
+                    }
+                    crate::desktop::DesktopCommand::Quit => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    crate::desktop::DesktopCommand::Open => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    crate::desktop::DesktopCommand::None => {}
+                }
+            }
+            // Close-to-tray: hide the window but keep the host in the tray.
+            if !self.quitting
+                && self.state.live
+                && self.state.config.desktop.tray
+                && self.state.config.desktop.close_to_tray
+                && ctx.input(|i| i.viewport().close_requested())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.state
+                    .notify(true, "RustPaper is still running in the tray");
+            }
+            if self.agent.is_some() || self.state.config.desktop.tray {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
         #[cfg(windows)]
         if self.state.live {
             // Surface a host failure and re-check liveness once per second, so
@@ -225,12 +272,25 @@ fn launch_window(options: UiOptions) -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(fe_core::config_path);
                 start_in_process_host(&mut state, host_config, host_errors.clone());
             }
+            // Crash log + last-known-good recovery, then the tray/hotkey agent.
+            #[cfg(windows)]
+            let agent = if live {
+                let cfg_path = state.host_config_path();
+                if let Some(note) = crate::desktop::startup_recovery(&cfg_path) {
+                    state.notify(false, note);
+                }
+                crate::desktop::spawn(&state.config.desktop)
+            } else {
+                None
+            };
             #[cfg(windows)]
             {
                 Ok(Box::new(RustPaperApp {
                     state,
                     host_error: host_errors,
                     last_host_check: std::time::Instant::now(),
+                    agent,
+                    quitting: false,
                 }))
             }
             #[cfg(not(windows))]

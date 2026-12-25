@@ -43,9 +43,99 @@ pub fn fonts() -> &'static FontSet {
     })
 }
 
-fn pick(weight: u16, mono: bool) -> (&'static Font, u8) {
+/// Custom fonts loaded from `@font-face` rules, keyed by lower-case family.
+struct CustomFonts {
+    next_id: u8,
+    by_family: HashMap<String, (u8, Arc<Font>)>,
+}
+
+fn custom_fonts() -> &'static Mutex<CustomFonts> {
+    static CUSTOM: OnceLock<Mutex<CustomFonts>> = OnceLock::new();
+    CUSTOM.get_or_init(|| {
+        Mutex::new(CustomFonts {
+            next_id: 6,
+            by_family: HashMap::new(),
+        })
+    })
+}
+
+/// Largest local font file accepted from `@font-face`.
+const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
+/// Custom families kept before the registry resets.
+const MAX_CUSTOM_FONTS: usize = 64;
+
+/// Registers a local font file for `family` (`@font-face`). Returns false when
+/// the data is not a usable TrueType/OpenType font.
+pub fn register_custom_font(family: &str, bytes: Vec<u8>) -> bool {
+    let family = family
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_ascii_lowercase();
+    if family.is_empty() || family.len() > 128 || bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
+        return false;
+    }
+    let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) else {
+        return false;
+    };
+    let mut reg = custom_fonts().lock().unwrap_or_else(|e| e.into_inner());
+    let id = reg.next_id.max(6);
+    reg.next_id = if id >= 250 { 6 } else { id + 1 };
+    reg.by_family.insert(family, (id, Arc::new(font)));
+    if reg.by_family.len() > MAX_CUSTOM_FONTS {
+        // Reset the registry and the glyph cache together so stale ids can
+        // never return glyphs rasterized from a different font.
+        reg.by_family.clear();
+        reg.next_id = 6;
+        if let Ok(mut cache) = glyph_cache().lock() {
+            cache.clear();
+        }
+    }
+    true
+}
+
+/// Removes every custom font (used by tests).
+#[allow(dead_code)]
+pub fn clear_custom_fonts() {
+    if let Ok(mut reg) = custom_fonts().lock() {
+        reg.by_family.clear();
+        reg.next_id = 6;
+    }
+    if let Ok(mut cache) = glyph_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// A picked font: either one of the bundled static faces or a custom
+/// `@font-face` font.
+enum FontRef {
+    Builtin(&'static Font),
+    Custom(Arc<Font>),
+}
+
+impl FontRef {
+    fn get(&self) -> &Font {
+        match self {
+            FontRef::Builtin(f) => f,
+            FontRef::Custom(f) => f,
+        }
+    }
+}
+
+fn pick(weight: u16, mono: bool, family: Option<&str>) -> (FontRef, u8) {
+    if let Some(family) = family {
+        let key = family.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            if let Ok(reg) = custom_fonts().lock() {
+                if let Some((id, font)) = reg.by_family.get(&key) {
+                    return (FontRef::Custom(font.clone()), *id);
+                }
+            }
+        }
+    }
     let set = fonts();
-    if mono {
+    let (font, id) = if mono {
         if weight >= 600 {
             (&set.mono_medium, 5)
         } else {
@@ -59,27 +149,31 @@ fn pick(weight: u16, mono: bool) -> (&'static Font, u8) {
         (&set.medium, 1)
     } else {
         (&set.regular, 0)
-    }
+    };
+    (FontRef::Builtin(font), id)
 }
 
 /// Text metrics for a run of text.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TextSpec {
     pub size: f32,
     pub weight: u16,
     pub mono: bool,
+    /// Optional custom family name (see [`register_custom_font`]).
+    pub family: Option<String>,
     pub letter_spacing: f32,
 }
 
 impl Default for TextSpec {
     fn default() -> Self {
-        Self { size: 16.0, weight: 400, mono: false, letter_spacing: 0.0 }
+        Self { size: 16.0, weight: 400, mono: false, family: None, letter_spacing: 0.0 }
     }
 }
 
 /// Width of `text` in pixels at its final size.
 pub fn measure(text: &str, spec: &TextSpec) -> f32 {
-    let (font, _) = pick(spec.weight, spec.mono);
+    let (font_ref, _) = pick(spec.weight, spec.mono, spec.family.as_deref());
+    let font = font_ref.get();
     let size = spec.size.max(0.1);
     let mut width = 0.0f32;
     let mut prev: Option<char> = None;
@@ -97,7 +191,8 @@ pub fn measure(text: &str, spec: &TextSpec) -> f32 {
 
 /// `(ascent, descent, line_height)` in pixels. Descent is positive.
 pub fn line_metrics(spec: &TextSpec) -> (f32, f32, f32) {
-    let (font, _) = pick(spec.weight, spec.mono);
+    let (font_ref, _) = pick(spec.weight, spec.mono, spec.family.as_deref());
+    let font = font_ref.get();
     let size = spec.size.max(0.1);
     match font.horizontal_line_metrics(size) {
         Some(m) => {
@@ -113,9 +208,13 @@ pub fn line_metrics(spec: &TextSpec) -> (f32, f32, f32) {
 type Glyph = Arc<(fontdue::Metrics, Vec<u8>)>;
 type GlyphKey = (u8, char, u32);
 
-fn glyph(font_id: u8, ch: char, size: f32) -> Glyph {
+fn glyph_cache() -> &'static Mutex<HashMap<GlyphKey, Glyph>> {
     static CACHE: OnceLock<Mutex<HashMap<GlyphKey, Glyph>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn glyph(font: &Font, font_id: u8, ch: char, size: f32) -> Glyph {
+    let cache = glyph_cache();
     // Cap the raster size (1024 px) and quantise to 1/4 px. Huge CSS font
     // sizes therefore cannot allocate gigabyte glyph bitmaps.
     let size_q = ((size * 4.0).round().clamp(4.0, 4096.0)) as u32;
@@ -124,15 +223,6 @@ fn glyph(font_id: u8, ch: char, size: f32) -> Glyph {
     if let Some(g) = guard.get(&key) {
         return g.clone();
     }
-    let set = fonts();
-    let font = match font_id {
-        0 => &set.regular,
-        1 => &set.medium,
-        2 => &set.semibold,
-        3 => &set.bold,
-        4 => &set.mono,
-        _ => &set.mono_medium,
-    };
     let (metrics, bitmap) = font.rasterize(ch, size_q as f32 / 4.0);
     // Bound the cache: clear it when it has too many entries or holds more
     // than ~24 MiB of glyph bitmaps.
@@ -172,7 +262,8 @@ fn draw_direct(
     spec: &TextSpec,
     mask: Option<&Mask>,
 ) {
-    let (font, font_id) = pick(spec.weight, spec.mono);
+    let (font_ref, font_id) = pick(spec.weight, spec.mono, spec.family.as_deref());
+    let font = font_ref.get();
     let size = spec.size.max(0.1);
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
@@ -196,7 +287,7 @@ fn draw_direct(
         }
         let adv = font.metrics(ch, size).advance_width;
         if !ch.is_whitespace() {
-            let glyph = glyph(font_id, ch, size);
+            let glyph = glyph(font, font_id, ch, size);
             let (metrics, bitmap) = glyph.as_ref();
             // Saturating arithmetic: text positioned at extreme coordinates
             // must not overflow i32 (which panics in debug builds).
@@ -251,14 +342,15 @@ fn render_layer(text: &str, spec: &TextSpec, color: Color, alpha: f32) -> Option
     // hundreds of megabytes.
     const MAX_LAYER_W: u32 = 4096;
     const MAX_LAYER_H: u32 = 1024;
-    let spec = &TextSpec { size: spec.size.max(0.1).min(1024.0), ..*spec };
-    let (font, font_id) = pick(spec.weight, spec.mono);
+    let spec = &TextSpec { size: spec.size.clamp(0.1, 1024.0), ..spec.clone() };
+    let (font_ref, font_id) = pick(spec.weight, spec.mono, spec.family.as_deref());
+    let font = font_ref.get();
     let size = spec.size;
     let width = measure(text, spec).ceil() + spec.size.ceil() + 4.0;
     let (ascent, descent, _) = line_metrics(spec);
     let height = (ascent + descent).ceil() + 4.0;
-    let w = width.max(1.0).min(MAX_LAYER_W as f32) as u32;
-    let h = height.max(1.0).min(MAX_LAYER_H as f32) as u32;
+    let w = width.clamp(1.0, MAX_LAYER_W as f32) as u32;
+    let h = height.clamp(1.0, MAX_LAYER_H as f32) as u32;
     let mut layer = Pixmap::new(w, h)?;
     let baseline = ascent + 2.0;
     let sr = color.r * 255.0;
@@ -278,7 +370,7 @@ fn render_layer(text: &str, spec: &TextSpec, color: Color, alpha: f32) -> Option
         }
         let adv = font.metrics(ch, size).advance_width;
         if !ch.is_whitespace() {
-            let glyph = glyph(font_id, ch, size);
+            let glyph = glyph(font, font_id, ch, size);
             let (metrics, bitmap) = glyph.as_ref();
             let gx = (x.round() as i32).saturating_add(metrics.xmin);
             let gy = (baseline.round() as i32)
@@ -362,20 +454,20 @@ mod tests {
 
     #[test]
     fn measures_text_and_line_metrics() {
-        let spec = TextSpec { size: 32.0, weight: 400, mono: false, letter_spacing: 0.0 };
+        let spec = TextSpec { size: 32.0, weight: 400, mono: false, family: None, letter_spacing: 0.0 };
         assert!(measure("Hello", &spec) > 40.0);
         assert!(measure("", &spec) == 0.0);
         assert!(measure("Hello", &spec) > measure("Hi", &spec));
         let (ascent, descent, line) = line_metrics(&spec);
         assert!(ascent > 10.0 && descent > 0.0 && line >= ascent + descent - 0.01);
-        let mono = TextSpec { mono: true, ..spec };
+        let mono = TextSpec { mono: true, ..spec.clone() };
         assert!((measure("ii", &mono) - measure("WW", &mono)).abs() < 2.0);
     }
 
     #[test]
     fn draws_visible_glyphs_into_pixmap() {
         let mut pixmap = Pixmap::new(120, 48).unwrap();
-        let spec = TextSpec { size: 32.0, weight: 700, mono: false, letter_spacing: 0.0 };
+        let spec = TextSpec { size: 32.0, weight: 700, mono: false, family: None, letter_spacing: 0.0 };
         draw_text(&mut pixmap, "Hi", 4.0, 36.0, Color::WHITE, 1.0, &spec, Transform::identity(), None);
         let opaque = pixmap.data().chunks(4).filter(|p| p[3] > 128).count();
         assert!(opaque > 100, "expected glyph pixels, got {opaque}");
@@ -389,18 +481,18 @@ mod tests {
     #[test]
     fn extreme_coordinates_and_huge_sizes_do_not_panic() {
         let mut pixmap = Pixmap::new(64, 32).unwrap();
-        let spec = TextSpec { size: 16.0, weight: 400, mono: false, letter_spacing: 0.0 };
+        let spec = TextSpec { size: 16.0, weight: 400, mono: false, family: None, letter_spacing: 0.0 };
         draw_text(&mut pixmap, "Hi", 1.0e30, 1.0e30, Color::WHITE, 1.0, &spec, Transform::identity(), None);
         draw_text(&mut pixmap, "Hi", -1.0e30, -1.0e30, Color::WHITE, 1.0, &spec, Transform::identity(), None);
         assert!(pixmap.data().iter().all(|&b| b == 0));
         // Huge font sizes are clamped when rasterising and when building the
         // transformed layer, so they never allocate giant buffers.
-        let huge = TextSpec { size: 100_000.0, weight: 700, mono: false, letter_spacing: 0.0 };
+        let huge = TextSpec { size: 100_000.0, weight: 700, mono: false, family: None, letter_spacing: 0.0 };
         draw_text(&mut pixmap, "M", 2.0, 30.0, Color::WHITE, 1.0, &huge, Transform::identity(), None);
         let rotated = Transform::from_rotate_at(20.0, 10.0, 10.0);
         draw_text(&mut pixmap, "MMMMMMMM", 0.0, 10.0, Color::WHITE, 1.0, &huge, rotated, None);
         assert!(measure("wide", &huge).is_finite());
-        let nan = TextSpec { size: f32::NAN, weight: 400, mono: false, letter_spacing: 0.0 };
+        let nan = TextSpec { size: f32::NAN, weight: 400, mono: false, family: None, letter_spacing: 0.0 };
         draw_text(&mut pixmap, "ok", 0.0, 10.0, Color::WHITE, 1.0, &nan, Transform::identity(), None);
         assert!(measure("ok", &nan).is_finite());
     }
@@ -408,10 +500,36 @@ mod tests {
     #[test]
     fn transformed_text_draws_somewhere() {
         let mut pixmap = Pixmap::new(160, 160).unwrap();
-        let spec = TextSpec { size: 24.0, weight: 500, mono: false, letter_spacing: 1.0 };
+        let spec = TextSpec { size: 24.0, weight: 500, mono: false, family: None, letter_spacing: 1.0 };
         let transform = Transform::from_rotate_at(30.0, 80.0, 80.0).pre_concat(Transform::from_translate(20.0, 25.0));
         draw_text(&mut pixmap, "Rotate", 0.0, 10.0, Color::WHITE, 0.8, &spec, transform, None);
         let opaque = pixmap.data().chunks(4).filter(|p| p[3] > 40).count();
         assert!(opaque > 50, "expected rotated glyph pixels, got {opaque}");
+    }
+
+    #[test]
+    fn custom_font_family_is_used_for_measure_and_draw() {
+        clear_custom_fonts();
+        // Register the bundled font under a new family name (same glyph data).
+        assert!(register_custom_font("  Test Display  ", SPACE_GROTESK_BOLD.to_vec()));
+        assert!(!register_custom_font("", SPACE_GROTESK_BOLD.to_vec()));
+        assert!(!register_custom_font("Broken", vec![0, 1, 2, 3]));
+        let spec = TextSpec {
+            size: 28.0,
+            weight: 400,
+            mono: false,
+            family: Some("test display".into()),
+            letter_spacing: 0.0,
+        };
+        let width = measure("Hello", &spec);
+        assert!(width > 20.0);
+        let mut pixmap = Pixmap::new(160, 64).unwrap();
+        draw_text(&mut pixmap, "Hello", 4.0, 40.0, Color::WHITE, 1.0, &spec, Transform::identity(), None);
+        let opaque = pixmap.data().chunks(4).filter(|p| p[3] > 128).count();
+        assert!(opaque > 100, "expected custom font glyphs, got {opaque}");
+        // An unknown family falls back to the built-in faces.
+        let unknown = TextSpec { family: Some("not installed".into()), ..spec.clone() };
+        assert!(measure("Hello", &unknown) > 20.0);
+        clear_custom_fonts();
     }
 }

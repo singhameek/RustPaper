@@ -891,8 +891,17 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   elProto.getContext = function (type) {
     if (this.__tag !== 'canvas') return null;
     var t = String(type).toLowerCase();
+    if (t === 'webgl' || t === 'experimental-webgl') {
+      if (!this.__canvasId) {
+        this.__canvasId = rp({ op: 'cvcreate', id: this.__id });
+        if (!this.__canvasId) return null;
+        canvases[this.__canvasId] = { node: this.__id, el: this };
+      }
+      if (!this.__gl) this.__gl = new RPWebGLRenderingContext(this.__canvasId, this.__id, this);
+      return this.__gl;
+    }
     if (t !== '2d') {
-      warnOnce('ctx:' + t, 'canvas context "' + type + '" is not supported by the built-in engine (only 2d)');
+      warnOnce('ctx:' + t, 'canvas context "' + type + '" is not supported by the built-in engine (2d and webgl)');
       return null;
     }
     if (!this.__canvasId) {
@@ -1026,6 +1035,159 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     }
     return null;
   }
+
+  // ------------------------------------------------------------------
+  // WebGL 1 subset façade (software rasteriser in the host)
+  // ------------------------------------------------------------------
+  var GL_CONST = {
+    DEPTH_BUFFER_BIT: 0x0100, COLOR_BUFFER_BIT: 0x4000,
+    POINTS: 0, LINES: 1, LINE_LOOP: 2, LINE_STRIP: 3, TRIANGLES: 4, TRIANGLE_STRIP: 5, TRIANGLE_FAN: 6,
+    ZERO: 0, ONE: 1, SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303, DST_ALPHA: 0x0304, ONE_MINUS_DST_ALPHA: 0x0305,
+    ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88E4, DYNAMIC_DRAW: 0x88E8, STREAM_DRAW: 0x88E0,
+    FLOAT: 0x1406, INT: 0x1404, UNSIGNED_BYTE: 0x1401, UNSIGNED_SHORT: 0x1403,
+    VERTEX_SHADER: 0x8B31, FRAGMENT_SHADER: 0x8B30, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82,
+    ACTIVE_ATTRIBUTES: 0x8B89, ACTIVE_UNIFORMS: 0x8B86, NO_ERROR: 0, NONE: 0,
+    TEXTURE_2D: 0x0DE1, TEXTURE0: 0x84C0, RGBA: 0x1908, RGB: 0x1907, LUMINANCE: 0x1909, ALPHA: 0x1906,
+    NEAREST: 0x2600, LINEAR: 0x2601, CLAMP_TO_EDGE: 0x812F, REPEAT: 0x2901,
+    TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800, TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
+    BLEND: 0x0BE2, DEPTH_TEST: 0x0B71, SCISSOR_TEST: 0x0C11, CULL_FACE: 0x0B44,
+    UNPACK_FLIP_Y_WEBGL: 0x9240, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    VIEWPORT: 0x0BA2, VERSION: 0x1F02, RENDERER: 0x1F01, VENDOR: 0x1F00, SHADING_LANGUAGE_VERSION: 0x8B8C,
+    MAX_TEXTURE_SIZE: 0x0D33, MAX_VERTEX_ATTRIBS: 0x8869, MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+    FRAMEBUFFER: 0x8D40, RENDERBUFFER: 0x8D41, COLOR_ATTACHMENT0: 0x8CE0, DEPTH_ATTACHMENT: 0x8D00,
+    FLOAT_VEC2: 0x8B50, FLOAT_VEC3: 0x8B51, FLOAT_VEC4: 0x8B52, FLOAT_MAT2: 0x8B5A, FLOAT_MAT3: 0x8B5B, FLOAT_MAT4: 0x8B5C,
+    SAMPLER_2D: 0x8B5E, HIGH_FLOAT: 0x8DF2, MEDIUM_FLOAT: 0x8DF1, LOW_FLOAT: 0x8DF0
+  };
+  function glArr(x) {
+    if (!x || typeof x === 'string') return [];
+    if (typeof x.length !== 'number') return [];
+    var out = [];
+    for (var i = 0; i < x.length; i++) out.push(Number(x[i]));
+    return out;
+  }
+  function RPWebGLRenderingContext(canvasId, nodeId, canvasEl) {
+    this.__canvas = canvasId;
+    this.__node = nodeId;
+    this.canvas = canvasEl || null;
+    this.__listeners = {};
+    this.drawingBufferWidth = canvasEl ? canvasEl.width : 300;
+    this.drawingBufferHeight = canvasEl ? canvasEl.height : 150;
+  }
+  var glProto = RPWebGLRenderingContext.prototype;
+  for (var glk in GL_CONST) { if (Object.prototype.hasOwnProperty.call(GL_CONST, glk)) glProto[glk] = GL_CONST[glk]; }
+  glProto.__op = function (m, a) { return rp({ op: 'gl', id: this.__canvas, m: m, a: a || [] }); };
+  glProto.clearColor = function (r, g, b, a) { this.__op('clearColor', [Number(r), Number(g), Number(b), Number(a)]); };
+  glProto.clearDepth = function () {};
+  glProto.clear = function (mask) { this.__op('clear', [Number(mask) || 0x4000]); };
+  glProto.viewport = function (x, y, w, h) { this.__op('viewport', [Number(x), Number(y), Number(w), Number(h)]); };
+  glProto.scissor = function (x, y, w, h) { this.__op('scissor', [Number(x), Number(y), Number(w), Number(h)]); };
+  glProto.enable = function (c) { this.__op('enable', [Number(c)]); };
+  glProto.disable = function (c) { this.__op('disable', [Number(c)]); };
+  glProto.blendFunc = function (s, d) { this.__op('blendFunc', [Number(s), Number(d)]); };
+  glProto.blendFuncSeparate = function (s, d) { this.__op('blendFunc', [Number(s), Number(d)]); };
+  glProto.blendEquation = function () {};
+  glProto.depthFunc = function () {};
+  glProto.depthMask = function () {};
+  glProto.colorMask = function () {};
+  glProto.cullFace = function () {};
+  glProto.frontFace = function () {};
+  glProto.pixelStorei = function (p, v) { this.__op('pixelStorei', [Number(p), !!v]); };
+  glProto.createShader = function (t) { return this.__op('createShader', [Number(t)]); };
+  glProto.shaderSource = function (s, src) { this.__op('shaderSource', [s, String(src)]); };
+  glProto.compileShader = function (s) { this.__op('compileShader', [s]); };
+  glProto.getShaderParameter = function (s, p) { return this.__op('getShaderParameter', [s, Number(p)]); };
+  glProto.getShaderInfoLog = function (s) { return this.__op('getShaderInfoLog', [s]) || ''; };
+  glProto.deleteShader = function (s) { this.__op('deleteShader', [s]); };
+  glProto.createProgram = function () { return this.__op('createProgram', []); };
+  glProto.attachShader = function (p, s) { this.__op('attachShader', [p, s]); };
+  glProto.detachShader = function () {};
+  glProto.bindAttribLocation = function (p, i, n) { this.__op('bindAttribLocation', [p, Number(i), String(n)]); };
+  glProto.linkProgram = function (p) { this.__op('linkProgram', [p]); };
+  glProto.getProgramParameter = function (p, pn) { return this.__op('getProgramParameter', [p, Number(pn)]); };
+  glProto.getProgramInfoLog = function (p) { return this.__op('getProgramInfoLog', [p]) || ''; };
+  glProto.useProgram = function (p) { this.__op('useProgram', [p || 0]); };
+  glProto.deleteProgram = function (p) { this.__op('deleteProgram', [p]); };
+  glProto.getAttribLocation = function (p, n) { var v = this.__op('getAttribLocation', [p, String(n)]); return (v === null || v === undefined) ? -1 : v; };
+  glProto.getUniformLocation = function (p, n) { return this.__op('getUniformLocation', [p, String(n)]); };
+  glProto.getActiveAttrib = function () { return { name: '', size: 1, type: GL_CONST.FLOAT_VEC4 }; };
+  glProto.getActiveUniform = function () { return { name: '', size: 1, type: GL_CONST.FLOAT }; };
+  glProto.uniform1f = function (l, x) { if (l !== null && l !== undefined) this.__op('uniform1f', [l, Number(x)]); };
+  glProto.uniform1i = function (l, x) { if (l !== null && l !== undefined) this.__op('uniform1i', [l, Number(x)]); };
+  glProto.uniform2f = function (l, x, y) { if (l !== null && l !== undefined) this.__op('uniform2f', [l, Number(x), Number(y)]); };
+  glProto.uniform3f = function (l, x, y, z) { if (l !== null && l !== undefined) this.__op('uniform3f', [l, Number(x), Number(y), Number(z)]); };
+  glProto.uniform4f = function (l, x, y, z, w) { if (l !== null && l !== undefined) this.__op('uniform4f', [l, Number(x), Number(y), Number(z), Number(w)]); };
+  glProto.uniform1fv = function (l, v) { if (l !== null && l !== undefined) this.__op('uniform1fv', [l, glArr(v)]); };
+  glProto.uniform2fv = function (l, v) { if (l !== null && l !== undefined) this.__op('uniform2fv', [l, glArr(v)]); };
+  glProto.uniform3fv = function (l, v) { if (l !== null && l !== undefined) this.__op('uniform3fv', [l, glArr(v)]); };
+  glProto.uniform4fv = function (l, v) { if (l !== null && l !== undefined) this.__op('uniform4fv', [l, glArr(v)]); };
+  glProto.uniform1iv = glProto.uniform1fv;
+  glProto.uniformMatrix2fv = function (l, t, v) { if (l !== null && l !== undefined) this.__op('uniformMatrix2fv', [l, glArr(v)]); };
+  glProto.uniformMatrix3fv = function (l, t, v) { if (l !== null && l !== undefined) this.__op('uniformMatrix3fv', [l, glArr(v)]); };
+  glProto.uniformMatrix4fv = function (l, t, v) { if (l !== null && l !== undefined) this.__op('uniformMatrix4fv', [l, glArr(v)]); };
+  glProto.createBuffer = function () { return this.__op('createBuffer', []); };
+  glProto.bindBuffer = function (t, b) { this.__op('bindBuffer', [Number(t), b || 0]); };
+  glProto.bufferData = function (t, data) {
+    var kind = (Number(t) === GL_CONST.ELEMENT_ARRAY_BUFFER) ? 'u16' : 'f32';
+    if (data && data.BYTES_PER_ELEMENT) {
+      kind = data.BYTES_PER_ELEMENT === 1 ? 'u8' : (data.BYTES_PER_ELEMENT === 2 ? 'u16' : 'f32');
+    }
+    this.__op('bufferData', [Number(t), { kind: kind, data: glArr(data) }]);
+  };
+  glProto.bufferSubData = function () {};
+  glProto.deleteBuffer = function () {};
+  glProto.enableVertexAttribArray = function (i) { this.__op('enableVertexAttribArray', [Number(i)]); };
+  glProto.disableVertexAttribArray = function (i) { this.__op('disableVertexAttribArray', [Number(i)]); };
+  glProto.vertexAttribPointer = function (i, size, type, norm, stride, offset) {
+    this.__op('vertexAttribPointer', [Number(i), Number(size), Number(type), !!norm, Number(stride), Number(offset)]);
+  };
+  glProto.drawArrays = function (m, first, count) { this.__op('drawArrays', [Number(m), Number(first), Number(count)]); };
+  glProto.drawElements = function (m, count, type, offset) {
+    this.__op('drawElements', [Number(m), Number(count), Number(type), Number(offset)]);
+  };
+  glProto.createTexture = function () { return this.__op('createTexture', []); };
+  glProto.bindTexture = function (t, tex) { this.__op('bindTexture', [Number(t), tex || 0]); };
+  glProto.activeTexture = function (u) { this.__op('activeTexture', [Number(u)]); };
+  glProto.texImage2D = function () {
+    var a = arguments;
+    if (a.length >= 9 && typeof a[5] === 'number') {
+      this.__op('texImage2D', [a[0], a[1], a[2], { width: Number(a[3]), height: Number(a[4]), data: a[8] ? glArr(a[8]) : null }]);
+      return;
+    }
+    var src = a[5];
+    if (src && src.__tag === 'canvas') {
+      if (!src.__canvasId) {
+        src.__canvasId = rp({ op: 'cvcreate', id: src.__id });
+        if (src.__canvasId) canvases[src.__canvasId] = { node: src.__id, el: src };
+      }
+      if (src.__canvasId) this.__op('texImage2D', [a[0], a[1], a[2], { canvas: src.__canvasId }]);
+    } else if (src && src.__tag === 'img') {
+      this.__op('texImage2D', [a[0], a[1], a[2], { src: src.src || src.__attrs.src || '' }]);
+    } else if (src && typeof src.length === 'number') {
+      this.__op('texImage2D', [a[0], a[1], a[2], { width: 0, height: 0, data: glArr(src) }]);
+    } else {
+      this.__op('texImage2D', [a[0], a[1], a[2], { width: 0, height: 0, data: null }]);
+    }
+  };
+  glProto.texParameteri = function (t, p, v) { this.__op('texParameteri', [Number(t), Number(p), Number(v)]); };
+  glProto.texParameterf = glProto.texParameteri;
+  glProto.generateMipmap = function () {};
+  glProto.deleteTexture = function () {};
+  glProto.readPixels = function (x, y, w, h) { return glArr(this.__op('readPixels', [Number(x), Number(y), Number(w), Number(h)])); };
+  glProto.getParameter = function (p) { return this.__op('getParameter', [Number(p)]); };
+  glProto.getError = function () { return 0; };
+  glProto.getExtension = function () { return null; };
+  glProto.getSupportedExtensions = function () { return []; };
+  glProto.getContextAttributes = function () {
+    return { alpha: true, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false };
+  };
+  glProto.getShaderPrecisionFormat = function () { return { rangeMin: 127, rangeMax: 127, precision: 23 }; };
+  glProto.isContextLost = function () { return false; };
+  glProto.flush = function () {};
+  glProto.finish = function () {};
+  glProto.bindFramebuffer = function () {};
+  glProto.bindRenderbuffer = function () {};
+  glProto.framebufferTexture2D = function () {};
+  G.WebGLRenderingContext = RPWebGLRenderingContext;
 
   // ------------------------------------------------------------------
   // Canvas 2D façade
@@ -1552,8 +1714,8 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     try {
       if (/prefers-color-scheme\s*:\s*dark/.test(query)) mql.matches = true;
       if (/prefers-color-scheme\s*:\s*light/.test(query)) mql.matches = false;
-      if (/prefers-reduced-motion\s*:\s*reduce/.test(query)) mql.matches = false;
-      if (/prefers-reduced-motion\s*:\s*no-preference/.test(query)) mql.matches = true;
+      if (/prefers-reduced-motion\s*:\s*reduce/.test(query)) mql.matches = !!G.__rpReducedMotion;
+      if (/prefers-reduced-motion\s*:\s*no-preference/.test(query)) mql.matches = !G.__rpReducedMotion;
       if (/orientation\s*:\s*landscape/.test(query)) mql.matches = state.width >= state.height;
       if (/orientation\s*:\s*portrait/.test(query)) mql.matches = state.height > state.width;
       var mw = /\(\s*(min|max)-width\s*:\s*([\d.]+)px\s*\)/.exec(query);
@@ -2041,6 +2203,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     state.width = data.w || 1280;
     state.height = data.h || 720;
     state.now = 0;
+    G.__rpReducedMotion = !!data.reducedMotion;
     byId = {};
     canvases = {};
     lastHover = null;
@@ -2150,6 +2313,10 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     }
     if (name === 'audio') {
       try { if (typeof G.__rustpaperPushAudio === 'function' && data) G.__rustpaperPushAudio(data); } catch (e4) { logLine('error', 'audio bridge: ' + errText(e4)); }
+      return;
+    }
+    if (name === 'reducedMotion') {
+      G.__rpReducedMotion = !!(data && data.reduce);
       return;
     }
     if (name === 'userProps') {

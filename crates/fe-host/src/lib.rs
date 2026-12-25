@@ -13,17 +13,33 @@
 //!
 //! Liveness is tracked with per-config named kernel objects (a mutex and a
 //! reload event) owned by the running daemon, so a crashed daemon is never
-//! mistaken for a running one. The pure helpers in [`pause`] and [`retry`]
-//! compile and are tested on every platform. [`run_daemon`] returns
-//! [`HostError::UnsupportedPlatform`] outside Windows.
+//! mistaken for a running one. The pure helpers in [`pause`], [`effective`],
+//! [`resolve`], [`retry`], [`rules`] and [`playlist`] compile and are tested on
+//! every platform. [`run_daemon`] returns [`HostError::UnsupportedPlatform`]
+//! outside Windows.
 
 use std::path::Path;
 
+pub mod effective;
 pub mod pause;
+pub mod playlist;
+pub mod resolve;
 pub mod retry;
+pub mod rules;
 
+pub use effective::{
+    effective_state, playback_settings, EffectiveState, PlaybackSettings, IDLE_AFTER_SECS,
+};
 pub use pause::{evaluate_pause, PauseInput, PauseReason};
+pub use playlist::PlaylistPlan;
+pub use resolve::{
+    lookup_monitor_id, playlist_signature, resolve_for_monitor, span_source_rect, ResolvedWallpaper,
+};
 pub use retry::EngineBackoff;
+pub use rules::{
+    app_rule_action, evaluate_app_rules, AppAction, AppRule, ForegroundApp, MAX_THROTTLE_FPS,
+    MIN_THROTTLE_FPS,
+};
 
 #[cfg(windows)]
 mod windows;

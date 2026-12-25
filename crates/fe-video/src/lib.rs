@@ -12,11 +12,35 @@ use std::time::{Duration, Instant};
 
 use fe_core::PlaybackControl;
 
+mod apps;
+mod audio_resample;
+mod gif;
 mod presenter;
 #[allow(unused_imports)]
 pub(crate) use presenter::cover_uv;
+mod timeline;
+mod transform;
+#[cfg(windows)]
+mod app_capture;
+#[cfg(windows)]
+mod audio_player;
 #[cfg(windows)]
 mod windows_impl;
+
+pub use apps::{
+    is_gif_extension, is_still_image_extension, pick_window, process_matches, title_matches,
+    window_matches, ApplicationOptions, WindowInfo,
+};
+pub use gif::{
+    advance_gif_position, gif_frame_at, load_gif, GifClip, GifFrame, MAX_FRAME_DELAY_MS,
+    ZERO_DELAY_REPLACEMENT_MS,
+};
+pub use audio_resample::{RateResampler, MAX_RATE, MIN_RATE};
+pub use timeline::{effective_rate, scaled_offset, PlaybackTimeline};
+pub use transform::{
+    apply_brightness, apply_colour, grade_pixel, linear_to_srgb, normalize_source_rect, srgb_to_linear,
+    uv_transform, UvMode, UvTransform,
+};
 
 /// Hard upper bound for the FPS cap accepted by the runners.
 pub const MAX_FPS_CAP: u32 = 240;
@@ -40,13 +64,20 @@ pub enum VideoError {
 }
 
 /// Options for looped video playback.
+///
+/// Speed, volume, seek, fit, brightness, alignment, saturation, contrast and
+/// HDR tone mapping are read from the shared [`PlaybackControl`] (`rate()`,
+/// `volume()`, `take_seek()`, `fit()`, `alignment()`, `brightness()`,
+/// `saturation()`, `contrast()`, `hdr()`, `source_rect()`, `gpu()`,
+/// `reduced_motion()`).
 #[derive(Clone, Debug)]
 pub struct VideoOptions {
     /// Maximum presentation rate. `0` is clamped to [`MIN_FPS_CAP`].
     pub fps_cap: u32,
     /// Restart from the beginning when the end of the stream is reached.
     pub looping: bool,
-    /// Sound is never played by RustPaper video wallpapers. Kept for clarity.
+    /// Mute the video's own audio track. When `false` the audio is played at
+    /// `PlaybackControl::volume()` (where the decoder and device allow it).
     pub muted: bool,
 }
 
@@ -151,7 +182,8 @@ pub fn run_video_wallpaper(
     }
 }
 
-/// Show a still image as a wallpaper on the given host window.
+/// Show a still image or an animated GIF as a wallpaper on the given host
+/// window.
 ///
 /// Blocks the calling thread until `control.is_stopped()` becomes true or a
 /// fatal decode/GPU error occurs.
@@ -169,6 +201,41 @@ pub fn run_image_wallpaper(
     {
         let _ = (hwnd, file, control, options);
         Err(VideoError::UnsupportedPlatform)
+    }
+}
+
+/// Mirror a running application window as the wallpaper.
+///
+/// The window is chosen by process name and/or window title (see
+/// [`ApplicationOptions`]). Blocks until `control.is_stopped()` becomes true,
+/// the source window disappears, or a fatal error occurs. Only available on
+/// Windows; other platforms return [`VideoError::UnsupportedPlatform`].
+pub fn run_application_wallpaper(
+    hwnd: isize,
+    control: PlaybackControl,
+    options: ApplicationOptions,
+) -> Result<(), VideoError> {
+    #[cfg(windows)]
+    {
+        windows_impl::run_application(hwnd, control, options)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, control, options);
+        Err(VideoError::UnsupportedPlatform)
+    }
+}
+
+/// Lists visible top-level windows that can be mirrored as an application
+/// wallpaper. Returns an empty list outside Windows.
+pub fn list_windows() -> Vec<WindowInfo> {
+    #[cfg(windows)]
+    {
+        windows_impl::list_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -240,8 +307,13 @@ mod tests {
             Err(VideoError::UnsupportedPlatform)
         ));
         assert!(matches!(
-            run_image_wallpaper(0, path, control, ImageOptions::default()),
+            run_image_wallpaper(0, path, control.clone(), ImageOptions::default()),
             Err(VideoError::UnsupportedPlatform)
         ));
+        assert!(matches!(
+            run_application_wallpaper(0, control, ApplicationOptions::default()),
+            Err(VideoError::UnsupportedPlatform)
+        ));
+        assert!(list_windows().is_empty());
     }
 }

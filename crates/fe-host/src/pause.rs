@@ -17,13 +17,22 @@ pub struct PauseInput {
     pub session_locked: bool,
     /// The machine runs on battery power.
     pub on_battery: bool,
+    /// A normal (not fullscreen) window covers this monitor.
+    pub covered_by_window: bool,
+    /// No keyboard or mouse input for a while (`IDLE_AFTER_SECS`). The
+    /// wallpaper keeps playing at `performance.idle_fps`.
+    pub machine_idle: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseReason {
     Manual,
+    /// A per-application rule paused wallpapers.
+    App,
     Fullscreen,
     SessionLocked,
+    /// A normal window covers the monitor and `pause_on_covered` is on.
+    Covered,
     Battery,
 }
 
@@ -31,8 +40,10 @@ impl fmt::Display for PauseReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             PauseReason::Manual => "paused by the user",
+            PauseReason::App => "an application rule paused wallpapers",
             PauseReason::Fullscreen => "a fullscreen app is on this monitor",
             PauseReason::SessionLocked => "the session is locked",
+            PauseReason::Covered => "a window covers this monitor",
             PauseReason::Battery => "the machine is on battery",
         })
     }
@@ -104,6 +115,8 @@ mod tests {
             fullscreen_on_monitor: false,
             session_locked: false,
             on_battery: false,
+            covered_by_window: false,
+            machine_idle: false,
         };
         assert_eq!(evaluate_pause(&rules(true, true, true), false, &other_monitor), None);
     }
@@ -140,6 +153,8 @@ mod tests {
             fullscreen_on_monitor: true,
             session_locked: true,
             on_battery: true,
+            covered_by_window: true,
+            machine_idle: false,
         };
         let r = rules(true, true, true);
         assert_eq!(evaluate_pause(&r, true, &all), Some(PauseReason::Manual));
@@ -149,6 +164,8 @@ mod tests {
             fullscreen_on_monitor: false,
             session_locked: true,
             on_battery: true,
+            covered_by_window: false,
+            machine_idle: false,
         };
         assert_eq!(
             evaluate_pause(&r, false, &lock_and_battery),
@@ -170,7 +187,15 @@ mod tests {
             fullscreen_on_monitor: true,
             session_locked: true,
             on_battery: true,
+            covered_by_window: true,
+            machine_idle: false,
         };
         assert_eq!(evaluate_pause(&none, false, &all), None);
+    }
+
+    #[test]
+    fn new_reasons_have_readable_text() {
+        assert!(PauseReason::App.to_string().contains("application rule"));
+        assert!(PauseReason::Covered.to_string().contains("covers this monitor"));
     }
 }

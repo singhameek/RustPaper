@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use fe_pkg::{canonical_entry_path, Package};
+
 use crate::project::resolve_contained_file;
 use crate::{
     library_dir, Config, CoreError, Project, ValidationReport, WallpaperType,
@@ -199,6 +201,11 @@ pub fn slugify(input: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// Largest single file accepted inside a share bundle.
+const MAX_BUNDLE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+/// Largest total unpacked size accepted from a share bundle.
+const MAX_BUNDLE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Bounded, filesystem-safe version of a slug for use as a folder name.
 fn safe_folder_slug(slug: &str) -> String {
     let base = if slug.is_empty() { "wallpaper" } else { slug };
@@ -333,12 +340,18 @@ pub fn import_wallpaper(config: &mut Config, source: &Path) -> Result<LibraryEnt
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
+        if ext == "pkg" {
+            return import_scene_package(&root, source);
+        }
+        if ext == "rpkg" {
+            return import_share_bundle_into(&root, source);
+        }
         let kind = match ext.as_str() {
             "mp4" | "webm" | "mov" | "m4v" | "avi" | "wmv" => WallpaperType::Video,
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => WallpaperType::Image,
             _ => {
                 return Err(CoreError::InvalidInput(format!(
-                    "cannot import '{}': expected a wallpaper folder or a video/image file",
+                    "cannot import '{}': expected a wallpaper folder, a .pkg/.rpkg bundle, or a video/image file",
                     source.display()
                 )))
             }
@@ -457,6 +470,148 @@ pub fn import_wallpaper(config: &mut Config, source: &Path) -> Result<LibraryEnt
     Ok(entry)
 }
 
+/// Validates an installed folder and rolls it back when it is not a usable
+/// wallpaper.
+fn install_entry(dest: PathBuf, project: Project) -> Result<LibraryEntry, CoreError> {
+    let id = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(slugify)
+        .unwrap_or_else(|| "wallpaper".into());
+    let entry = build_entry(dest.clone(), id, project);
+    if !entry.valid {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(validation_error(&entry.report));
+    }
+    Ok(entry)
+}
+
+/// Imports a `.pkg` scene package as a scene wallpaper named after the file.
+fn import_scene_package(root: &Path, source: &Path) -> Result<LibraryEntry, CoreError> {
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("scene");
+    let dest = create_unique_destination(root, &slugify(stem))?;
+    let result: Result<Project, CoreError> = (|| {
+        let package = Package::open(source)
+            .map_err(|e| CoreError::InvalidInput(format!("cannot import '{}': {e}", source.display())))?;
+        if package.entries().is_empty() {
+            return Err(CoreError::InvalidInput(format!(
+                "'{}' contains no files",
+                source.display()
+            )));
+        }
+        drop(package);
+        std::fs::copy(source, dest.join("scene.pkg"))?;
+        let project = Project {
+            title: Some(stem.to_string()),
+            wallpaper_type: WallpaperType::Scene,
+            file: Some("scene.pkg".into()),
+            ..Project::default()
+        };
+        std::fs::write(
+            dest.join("project.json"),
+            format!("{}\n", serde_json::to_string_pretty(&project)?),
+        )?;
+        Ok(project)
+    })();
+    match result {
+        Ok(project) => install_entry(dest, project),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            Err(err)
+        }
+    }
+}
+
+/// Packs a wallpaper folder into a shareable `.rpkg` bundle: a PKGV package
+/// that holds `project.json` and every content file. The folder must be a valid
+/// wallpaper. Returns the number of files packed.
+pub fn export_share_bundle(folder: &Path, out: &Path) -> Result<usize, CoreError> {
+    let project = Project::load(&folder.join("project.json"))?;
+    let report = project.validate(folder);
+    if !report.is_valid() {
+        return Err(validation_error(&report));
+    }
+    let count = fe_pkg::pack_directory(folder, out).map_err(|e| {
+        CoreError::InvalidInput(format!("cannot write bundle '{}': {e}", out.display()))
+    })?;
+    Ok(count)
+}
+
+/// Imports a `.rpkg` share bundle into the library. Existing wallpapers are
+/// never overwritten; a failed import is rolled back.
+pub fn import_share_bundle(source: &Path) -> Result<LibraryEntry, CoreError> {
+    let root = library_dir();
+    std::fs::create_dir_all(&root)?;
+    import_share_bundle_into(&root, source)
+}
+
+fn import_share_bundle_into(root: &Path, source: &Path) -> Result<LibraryEntry, CoreError> {
+    let package = Package::open(source)
+        .map_err(|e| CoreError::InvalidInput(format!("cannot import bundle '{}': {e}", source.display())))?;
+    let project_bytes = package.read_entry("project.json").map_err(|_| {
+        CoreError::InvalidProject(format!(
+            "bundle '{}' has no project.json",
+            source.display()
+        ))
+    })?;
+    let project_text = String::from_utf8(project_bytes)
+        .map_err(|_| CoreError::InvalidProject("bundle project.json is not UTF-8".into()))?;
+    let project = Project::from_json_str(&project_text)?;
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("wallpaper");
+    let dest = create_unique_destination(root, &slugify(stem))?;
+    let result: Result<(), CoreError> = (|| {
+        let mut total = 0u64;
+        for (index, entry) in package.entries().iter().enumerate() {
+            let rel = canonical_entry_path(&entry.path).map_err(|e| {
+                CoreError::InvalidInput(format!(
+                    "bundle entry '{}' is unsafe: {e}",
+                    entry.path
+                ))
+            })?;
+            if entry.size as usize > MAX_BUNDLE_ENTRY_BYTES {
+                return Err(CoreError::InvalidInput(format!(
+                    "bundle entry '{}' is too large ({} bytes, limit {MAX_BUNDLE_ENTRY_BYTES} bytes)",
+                    entry.path, entry.size
+                )));
+            }
+            total = total.saturating_add(entry.size);
+            if total > MAX_BUNDLE_TOTAL_BYTES {
+                return Err(CoreError::InvalidInput(format!(
+                    "bundle is too large to unpack (limit {MAX_BUNDLE_TOTAL_BYTES} bytes)"
+                )));
+            }
+            let data = package.read_entry_by_index(index).map_err(|e| {
+                CoreError::InvalidInput(format!(
+                    "cannot read bundle entry '{}': {e}",
+                    entry.path
+                ))
+            })?;
+            let mut target = dest.clone();
+            for part in rel.split('/') {
+                target.push(part);
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, data)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(err);
+    }
+    install_entry(dest, project)
+}
+
 #[allow(dead_code)]
 fn _assert_entry_paths_are_safe(entry: &LibraryEntry) -> bool {
     entry
@@ -544,8 +699,7 @@ mod tests {
         fs::create_dir_all(scenes.join("empty")).unwrap();
 
         let gamma = videos.join("Gamma");
-        write_project(&gamma, r#"{"title":"Gamma","type":"application","file":"app.exe"}"#);
-        fs::write(gamma.join("app.exe"), "x").unwrap();
+        write_project(&gamma, r#"{"title":"Gamma","type":"application","application":{"process":"app.exe"}}"#);
 
         let lib = Library::scan_dirs(&[scenes.clone(), videos.clone(), scenes.clone()]);
         let titles: Vec<_> = lib.entries.iter().map(|e| e.title.as_str()).collect();
@@ -564,9 +718,9 @@ mod tests {
         assert!(beta_entry.report.warnings().any(|i| i.code == "missing_title" || i.code == "missing_preview") || beta_entry.valid);
 
         let gamma_entry = lib.find("gamma").unwrap();
-        assert!(!gamma_entry.valid);
-        assert!(gamma_entry.report.errors().any(|i| i.code == "application_not_supported"));
+        assert!(gamma_entry.valid, "{:?}", gamma_entry.report.issues);
         assert_eq!(gamma_entry.content_file, None);
+        assert_eq!(gamma_entry.wallpaper_type, WallpaperType::Application);
     }
 
     #[test]
@@ -648,12 +802,18 @@ mod tests {
         ));
 
         let app = src_root.path().join("app");
-        write_project(&app, r#"{"title":"App","type":"application","file":"x.exe"}"#);
-        fs::write(app.join("x.exe"), "x").unwrap();
+        write_project(&app, r#"{"title":"App","type":"application"}"#);
         assert!(matches!(
             import_wallpaper(&mut cfg, &app),
             Err(CoreError::Validation(_))
         ));
+
+        // An application wallpaper with a target window is accepted.
+        let app_ok = src_root.path().join("app-ok");
+        write_project(&app_ok, r#"{"title":"App Ok","type":"application","application":{"process":"game.exe"}}"#);
+        let entry = import_wallpaper(&mut cfg, &app_ok).unwrap();
+        assert_eq!(entry.wallpaper_type, WallpaperType::Application);
+        assert_eq!(entry.content_file, None);
 
         let missing = src_root.path().join("nope");
         assert!(matches!(
@@ -766,6 +926,95 @@ mod tests {
         assert!(err.to_string().contains("contains the RustPaper library folder"), "{err}");
         let leftovers: Vec<_> = fs::read_dir(home.join("library")).unwrap().collect();
         assert!(leftovers.is_empty(), "no partial destination folder is left behind");
+    }
+
+    #[test]
+    fn import_pkg_and_share_bundle_roundtrip() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let (_guard, home) = HomeGuard::new();
+        let src_root = tempfile::tempdir().unwrap();
+
+        // A bare .pkg scene package becomes a scene wallpaper.
+        let pkg_path = src_root.path().join("Neon City.pkg");
+        let mut builder = fe_pkg::PkgBuilder::with_version("PKGV0016");
+        builder
+            .add_file("scene.json", br#"{"layers":[]}"#.to_vec())
+            .unwrap();
+        builder.write(&pkg_path).unwrap();
+        let mut cfg = Config::default();
+        let scene = import_wallpaper(&mut cfg, &pkg_path).unwrap();
+        assert_eq!(scene.id, "neon-city");
+        assert_eq!(scene.wallpaper_type, WallpaperType::Scene);
+        assert_eq!(
+            scene.content_file.as_deref(),
+            Some(home.join("library/neon-city/scene.pkg").as_path())
+        );
+        assert!(scene.valid);
+        // A broken .pkg is rejected and leaves nothing behind.
+        let broken = src_root.path().join("Broken.pkg");
+        fs::write(&broken, b"not a pkg").unwrap();
+        assert!(matches!(import_wallpaper(&mut cfg, &broken), Err(CoreError::InvalidInput(_))));
+        assert!(!home.join("library/broken").exists());
+
+        // Folder -> .rpkg bundle -> import into the library.
+        let wall = src_root.path().join("Web Wall");
+        write_project(
+            &wall,
+            r#"{"title":"Web Wall","type":"web","file":"index.html","preview":"preview.png","tags":["calm"]}"#,
+        );
+        fs::write(wall.join("index.html"), "<html><body>hi</body></html>").unwrap();
+        fs::write(wall.join("preview.png"), "x").unwrap();
+        fs::create_dir_all(wall.join("js")).unwrap();
+        fs::write(wall.join("js/app.js"), "1").unwrap();
+        let bundle = src_root.path().join("web-wall.rpkg");
+        assert_eq!(export_share_bundle(&wall, &bundle).unwrap(), 4);
+        let imported = import_share_bundle(&bundle).unwrap();
+        assert_eq!(imported.id, "web-wall");
+        assert_eq!(imported.title, "Web Wall");
+        assert!(imported.valid, "{:?}", imported.report.issues);
+        assert_eq!(
+            fs::read_to_string(home.join("library/web-wall/js/app.js")).unwrap(),
+            "1"
+        );
+        // Never overwrites: a second import gets a new folder.
+        let again = import_share_bundle(&bundle).unwrap();
+        assert_eq!(again.id, "web-wall-2");
+
+        // Invalid sources are rejected without leaving folders behind.
+        let garbage = src_root.path().join("garbage.rpkg");
+        fs::write(&garbage, b"PKGV-not-really").unwrap();
+        assert!(import_share_bundle(&garbage).is_err());
+        let no_project = src_root.path().join("noproject.rpkg");
+        let mut b = fe_pkg::PkgBuilder::new();
+        b.add_file("index.html", b"<html></html>".to_vec()).unwrap();
+        b.write(&no_project).unwrap();
+        assert!(matches!(
+            import_share_bundle(&no_project),
+            Err(CoreError::InvalidProject(_))
+        ));
+        let evil = src_root.path().join("evil.rpkg");
+        let mut b = fe_pkg::PkgBuilder::new();
+        b.add_file(
+            "project.json",
+            br#"{"title":"Evil","type":"web","file":"missing.html"}"#.to_vec(),
+        )
+        .unwrap();
+        b.write(&evil).unwrap();
+        assert!(matches!(
+            import_share_bundle(&evil),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(!home.join("library/evil").exists());
+        assert!(!home.join("library/garbage").exists());
+        assert!(!home.join("library/noproject").exists());
+
+        // An invalid folder cannot be exported.
+        let bad_folder = src_root.path().join("bad-folder");
+        write_project(&bad_folder, r#"{"title":"Nope","type":"web","file":"missing.html"}"#);
+        assert!(matches!(
+            export_share_bundle(&bad_folder, &src_root.path().join("bad.rpkg")),
+            Err(CoreError::Validation(_))
+        ));
     }
 
     #[cfg(unix)]

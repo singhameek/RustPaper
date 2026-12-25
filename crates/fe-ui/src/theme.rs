@@ -25,6 +25,48 @@ pub const AMBER: Color32 = Color32::from_rgb(245, 185, 74);
 pub const RED: Color32 = Color32::from_rgb(240, 106, 106);
 pub const SKY: Color32 = Color32::from_rgb(124, 196, 255);
 
+/// Accent colours offered by the Customise page.
+pub const ACCENT_PRESETS: [(&str, &str); 6] = [
+    ("Ember", "#ff6b3d"),
+    ("Mint", "#45d6c2"),
+    ("Gold", "#f5b94a"),
+    ("Sky", "#7cc4ff"),
+    ("Rose", "#ff7aa8"),
+    ("Violet", "#a78bfa"),
+];
+
+/// Parses `#rrggbb` into a colour; anything else falls back to [`EMBER`].
+pub fn accent_from_hex(hex: &str) -> Color32 {
+    let hex = hex.trim();
+    let bytes = hex.as_bytes();
+    if bytes.len() == 7 && bytes[0] == b'#' {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[1..3], 16),
+            u8::from_str_radix(&hex[3..5], 16),
+            u8::from_str_radix(&hex[5..7], 16),
+        ) {
+            return Color32::from_rgb(r, g, b);
+        }
+    }
+    EMBER
+}
+
+/// Accent colour from a config (falls back to ember).
+pub fn accent_for(config: &fe_core::Config) -> Color32 {
+    accent_from_hex(&config.theme.accent)
+}
+
+/// Readable text colour on top of `accent`.
+pub fn accent_text_color(accent: Color32) -> Color32 {
+    let [r, g, b, _] = accent.to_srgba_unmultiplied();
+    let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if luma > 150.0 {
+        Color32::from_rgb(20, 18, 22)
+    } else {
+        Color32::from_rgb(255, 247, 240)
+    }
+}
+
 pub const DISPLAY: &str = "rp-display";
 pub const SEMIBOLD: &str = "rp-semibold";
 pub const MEDIUM: &str = "rp-medium";

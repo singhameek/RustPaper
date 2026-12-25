@@ -5,6 +5,9 @@ pub const ART_WIDTH: u32 = 512;
 pub const ART_HEIGHT: u32 = 320;
 pub const DEMO_ART_COUNT: usize = 6;
 
+/// One procedural ridge: baseline, amplitude, frequency, phase, lit colour, dark colour.
+type Ridge = (f32, f32, f32, f32, [f32; 3], [f32; 3]);
+
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
@@ -120,7 +123,7 @@ fn redraw_art(seed: usize, x: f32, y: f32) -> [f32; 3] {
                 let mask = smoothstep(0.08, 0.35, x) * smoothstep(0.97, 0.6, x);
                 add(&mut c, [1.0, 0.45, 0.32], band * mask * 0.3);
             }
-            let dunes: [(f32, f32, f32, f32, [f32; 3], [f32; 3]); 3] = [
+            let dunes: [Ridge; 3] = [
                 (0.60, 0.055, 5.6, 0.6, [0.66, 0.24, 0.18], [0.24, 0.09, 0.13]),
                 (0.72, 0.06, 4.1, 2.6, [0.86, 0.37, 0.19], [0.36, 0.11, 0.12]),
                 (0.84, 0.045, 5.2, 4.4, [0.22, 0.085, 0.10], [0.055, 0.025, 0.05]),
@@ -256,7 +259,7 @@ fn redraw_art(seed: usize, x: f32, y: f32) -> [f32; 3] {
                 let rim = smoothstep(mr, mr * 0.92, d);
                 c = mix(c, m, rim);
             }
-            let hills: [(f32, f32, f32, f32, [f32; 3], [f32; 3]); 3] = [
+            let hills: [Ridge; 3] = [
                 (0.60, 0.045, 5.0, 0.5, [0.25, 0.15, 0.36], [0.13, 0.08, 0.22]),
                 (0.72, 0.04, 3.6, 2.3, [0.17, 0.10, 0.27], [0.075, 0.05, 0.14]),
                 (0.85, 0.032, 4.6, 4.4, [0.085, 0.06, 0.14], [0.035, 0.025, 0.07]),
@@ -301,7 +304,7 @@ fn redraw_art(seed: usize, x: f32, y: f32) -> [f32; 3] {
             // spectrum bars along the bottom
             let bar_n = 44.0;
             let bx = (x * bar_n).floor();
-            let phase = hash2(bx, 3.7) * 6.28;
+            let phase = hash2(bx, 3.7) * std::f32::consts::TAU;
             let h = 0.05 + 0.24 * (0.5 + 0.5 * (phase + x * 10.0).sin()) * (0.4 + 0.6 * hash2(bx, 9.1));
             let frac = (x * bar_n).fract();
             if frac > 0.2 && frac < 0.8 && y > 1.0 - h && y < 0.985 {

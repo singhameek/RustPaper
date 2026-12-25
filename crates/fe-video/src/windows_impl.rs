@@ -1,29 +1,36 @@
-//! Windows-only video and image wallpaper runners.
+//! Windows-only video, image, GIF and application-wallpaper runners.
 //!
-//! Image: `image` decodes the file, wgpu presents it once and then idles.
-//! Video: Media Foundation's `IMFSourceReader` decodes to RGB32, frames are
-//! converted to RGBA and presented through the same wgpu [`Presenter`].
+//! * Image: `image` decodes the file, wgpu presents it once and then idles.
+//! * GIF: every frame is decoded once and paced by its frame delay (rate,
+//!   pause, seek and looping are honoured).
+//! * Video: Media Foundation's `IMFSourceReader` decodes to RGB32, frames are
+//!   converted to RGBA and paced by their timestamps through
+//!   [`crate::PlaybackTimeline`] (rate, seek, pause, looping, FPS cap). When
+//!   `VideoOptions::muted` is false the audio stream is played separately.
+//! * Application: a matched top-level window is captured with GDI and shown
+//!   through the same presenter.
 //!
-//! Both runners are called on the thread that owns the desktop host window,
-//! so they pump that thread's Win32 message queue while they run.
+//! All runners are called on the thread that owns the desktop host window, so
+//! they pump that thread's Win32 message queue while they run.
 
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fe_core::PlaybackControl;
+use fe_core::{GpuPreference, PlaybackControl};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
-use windows::core::HSTRING;
+use windows::core::{GUID, HSTRING, PROPVARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_RGB32,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_LITE, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -31,7 +38,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
 };
 
-use crate::presenter::Presenter;
+use crate::app_capture::{self, WindowCapture};
+use crate::apps::ApplicationOptions;
+use crate::audio_player::VideoAudio;
+use crate::apps::{is_gif_extension, WindowInfo};
+use crate::gif::{advance_gif_position, load_gif};
+use crate::presenter::{Presenter, RenderView};
+use crate::timeline::{effective_rate, PlaybackTimeline};
 use crate::{FramePacer, ImageOptions, VideoError, VideoOptions};
 
 const VIDEO_STREAM_INDEX: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -145,7 +158,30 @@ fn query_client_size(hwnd: isize, fallback: (u32, u32)) -> (u32, u32) {
     fallback
 }
 
-fn create_presenter(hwnd: isize, fallback_size: (u32, u32)) -> Result<Presenter, VideoError> {
+fn request_adapter(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'static>,
+    power: wgpu::PowerPreference,
+    fallback: bool,
+) -> Option<wgpu::Adapter> {
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: power,
+        compatible_surface: Some(surface),
+        force_fallback_adapter: fallback,
+    };
+    pollster::block_on(instance.request_adapter(&options))
+}
+
+/// Creates the swap chain presenter, choosing the adapter from the GPU
+/// preference and falling back through high-performance, low-power and
+/// software (WARP) adapters. HDR output is requested when `control.hdr()` is
+/// set and the surface supports the floating-point HDR format.
+fn create_presenter(
+    hwnd: isize,
+    fallback_size: (u32, u32),
+    control: &PlaybackControl,
+) -> Result<Presenter, VideoError> {
+    let gpu = control.gpu();
     let nonzero = NonZeroIsize::new(hwnd)
         .ok_or_else(|| VideoError::Surface("invalid host window handle".to_string()))?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -160,25 +196,26 @@ fn create_presenter(hwnd: isize, fallback_size: (u32, u32)) -> Result<Presenter,
     }
     .map_err(|err| VideoError::Surface(err.to_string()))?;
 
-    let size = query_client_size(hwnd, fallback_size);
-    let options = |power: wgpu::PowerPreference, fallback: bool| wgpu::RequestAdapterOptions {
-        power_preference: power,
-        compatible_surface: Some(&surface),
-        force_fallback_adapter: fallback,
-    };
-    let adapter = pollster::block_on(
-        instance.request_adapter(&options(wgpu::PowerPreference::HighPerformance, false)),
-    )
-    .or_else(|| {
-        pollster::block_on(instance.request_adapter(&options(wgpu::PowerPreference::LowPower, false)))
-    })
-    .or_else(|| {
-        pollster::block_on(instance.request_adapter(&options(wgpu::PowerPreference::LowPower, true)))
-    })
+    let high = wgpu::PowerPreference::HighPerformance;
+    let low = wgpu::PowerPreference::LowPower;
+    let adapter = match gpu {
+        GpuPreference::Software => request_adapter(&instance, &surface, low, true)
+            .or_else(|| request_adapter(&instance, &surface, high, false))
+            .or_else(|| request_adapter(&instance, &surface, low, false)),
+        GpuPreference::LowPower => request_adapter(&instance, &surface, low, false)
+            .or_else(|| request_adapter(&instance, &surface, high, false))
+            .or_else(|| request_adapter(&instance, &surface, low, true)),
+        GpuPreference::HighPerformance | GpuPreference::Auto => {
+            request_adapter(&instance, &surface, high, false)
+                .or_else(|| request_adapter(&instance, &surface, low, false))
+                .or_else(|| request_adapter(&instance, &surface, low, true))
+        }
+    }
     .ok_or_else(|| {
         VideoError::Gpu("no DX12 adapter can present to the desktop host window".to_string())
     })?;
 
+    let size = query_client_size(hwnd, fallback_size);
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("rustpaper-video-device"),
@@ -189,13 +226,34 @@ fn create_presenter(hwnd: isize, fallback_size: (u32, u32)) -> Result<Presenter,
     ))
     .map_err(|err| VideoError::Gpu(format!("GPU device request failed: {err}")))?;
 
-    Presenter::new(surface, &adapter, device, queue, size.0, size.1)
+    let presenter = Presenter::new(surface, &adapter, device, queue, size.0, size.1, control.hdr())?;
+    if presenter.uses_hdr_surface() {
+        log::info!("fe-video: presenting on the HDR floating-point surface");
+    }
+    Ok(presenter)
+}
+
+/// Presentation settings read from the shared playback control each frame.
+fn view_from_control(control: &PlaybackControl) -> RenderView {
+    RenderView {
+        fit: control.fit(),
+        align: control.alignment(),
+        brightness: control.brightness(),
+        saturation: control.saturation(),
+        contrast: control.contrast(),
+        hdr: control.hdr(),
+        source_rect: control.source_rect(),
+    }
 }
 
 /// Render one frame. Reconfigures and retries after a lost/outdated surface.
-fn render_with_recovery(presenter: &mut Presenter, hwnd: isize) -> Result<(), VideoError> {
+fn render_with_recovery(
+    presenter: &mut Presenter,
+    hwnd: isize,
+    view: RenderView,
+) -> Result<(), VideoError> {
     for _ in 0..4 {
-        match presenter.render([0.0, 0.0, 0.0, 1.0]) {
+        match presenter.render([0.0, 0.0, 0.0, 1.0], view) {
             Ok(()) => return Ok(()),
             Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
                 let size = query_client_size(hwnd, presenter.size());
@@ -212,13 +270,17 @@ fn render_with_recovery(presenter: &mut Presenter, hwnd: isize) -> Result<(), Vi
     Ok(())
 }
 
-/// Show a still image on the host window until `control` stops the thread.
+/// Show a still image or animated GIF on the host window until `control`
+/// stops the thread.
 pub(crate) fn run_image(
     hwnd: isize,
     file: &Path,
     control: PlaybackControl,
     _options: ImageOptions,
 ) -> Result<(), VideoError> {
+    if is_gif_extension(file) {
+        return run_gif(hwnd, file, control);
+    }
     let decoded = image::open(file)
         .map_err(|err| decode_err(&format!("image decode failed for {}", file.display()), err))?
         .to_rgba8();
@@ -227,7 +289,7 @@ pub(crate) fn run_image(
         return Err(VideoError::Decode("image has zero size".to_string()));
     }
 
-    let mut presenter = create_presenter(hwnd, (width, height))?;
+    let mut presenter = create_presenter(hwnd, (width, height), &control)?;
     presenter.set_texture(width, height, decoded.as_raw())?;
 
     let mut needs_redraw = true;
@@ -261,7 +323,7 @@ pub(crate) fn run_image(
             needs_redraw = true;
         }
         if needs_redraw {
-            render_with_recovery(&mut presenter, hwnd)?;
+            render_with_recovery(&mut presenter, hwnd, view_from_control(&control))?;
             needs_redraw = false;
             painted_once = true;
         }
@@ -270,6 +332,107 @@ pub(crate) fn run_image(
         }
     }
     Ok(())
+}
+
+/// Play an animated GIF with frame-delay pacing, rate, pause, seek and looping.
+fn run_gif(hwnd: isize, file: &Path, control: PlaybackControl) -> Result<(), VideoError> {
+    let clip = load_gif(file)?;
+    let first = &clip.frames[0];
+    let mut presenter = create_presenter(hwnd, (first.width, first.height), &control)?;
+
+    let mut position_ms = 0u64;
+    let mut last_index: Option<usize> = None;
+    let mut last_tick = Instant::now();
+    let mut pacer = FramePacer::new();
+    let mut painted_once = false;
+    let mut paused_at: Option<Instant> = None;
+
+    loop {
+        if pump_messages() || control.is_stopped() {
+            break;
+        }
+        if let Some(seek_ms) = control.take_seek() {
+            position_ms = if clip.total_ms > 0 {
+                seek_ms % clip.total_ms
+            } else {
+                0
+            };
+            last_index = None;
+            last_tick = Instant::now();
+            paused_at = None;
+        }
+        if control.is_paused() && painted_once {
+            if paused_at.is_none() {
+                paused_at = Some(Instant::now());
+            }
+            last_tick = Instant::now();
+            if !sleep_pumped(&control, Duration::from_millis(15)) {
+                break;
+            }
+            continue;
+        }
+        if paused_at.take().is_some() {
+            last_tick = Instant::now();
+        }
+
+        let now = Instant::now();
+        let elapsed_ms = now.saturating_duration_since(last_tick).as_millis() as u64;
+        if elapsed_ms > 0 {
+            match advance_gif_position(
+                position_ms,
+                elapsed_ms,
+                clip.total_ms,
+                control.rate(),
+                true,
+            ) {
+                Some(next) => position_ms = next,
+                None => break,
+            }
+            last_tick = now;
+        }
+
+        let current = query_client_size(hwnd, presenter.size());
+        if current != presenter.size() {
+            presenter.reconfigure(current.0, current.1);
+            last_index = None;
+        }
+
+        let index = clip.frame_at(position_ms).unwrap_or(0);
+        if last_index != Some(index) || !painted_once {
+            if let Some(frame) = clip.frames.get(index) {
+                presenter.set_texture(frame.width, frame.height, &frame.rgba)?;
+                render_with_recovery(&mut presenter, hwnd, view_from_control(&control))?;
+                painted_once = true;
+                last_index = Some(index);
+            }
+        }
+
+        // Enforce the FPS cap (also sleeps between frame changes).
+        if !pacer.wait(&control) {
+            if control.is_stopped() {
+                break;
+            }
+            // Paused: re-check at the top of the loop.
+        }
+    }
+    Ok(())
+}
+
+/// Starts the optional video audio thread; failures are logged and ignored so
+/// a file without audio still plays silently.
+fn start_audio(
+    file: &Path,
+    control: &PlaybackControl,
+    start_ms: u64,
+    muted: bool,
+) -> Option<VideoAudio> {
+    match VideoAudio::start(file, control.clone(), start_ms, muted) {
+        Ok(handle) => handle,
+        Err(err) => {
+            log::debug!("fe-video: audio not started for {}: {err}", file.display());
+            None
+        }
+    }
 }
 
 struct VideoFrame {
@@ -339,13 +502,17 @@ impl VideoReader {
         let url = HSTRING::from(canonical.to_string_lossy().as_ref());
 
         // Enable the source reader's video processor so codecs that output
-        // YUV only can still deliver RGB32 frames to us.
+        // YUV only can still deliver RGB32 frames, ask for hardware
+        // transforms (decoders fall back to software when unavailable), and
+        // enable advanced video processing where the driver supports it.
         let mut attributes: Option<IMFAttributes> = None;
         unsafe {
-            MFCreateAttributes(&mut attributes, 2)
+            MFCreateAttributes(&mut attributes, 3)
                 .map_err(|err| api_err("could not create Media Foundation attributes", err))?;
             if let Some(attrs) = attributes.as_ref() {
                 let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
             }
         }
 
@@ -422,6 +589,21 @@ impl VideoReader {
             self.height = height;
             self.stride = stride;
         }
+    }
+
+    /// Jumps the decoder to `position_ms`. The next frame read becomes media
+    /// time zero so the playback timeline restarts at the seek target.
+    fn seek(&mut self, position_ms: u64) -> Result<(), VideoError> {
+        let ticks = (position_ms as i128 * 10_000).min(i64::MAX as i128) as i64;
+        let position: PROPVARIANT = ticks.into();
+        // SAFETY: GUID_NULL means "100 ns units"; PROPVARIANT holds the offset.
+        let result: windows::core::Result<()> = unsafe {
+            self.reader
+                .SetCurrentPosition(&GUID::from_u128(0), &position)
+        };
+        self.first_timestamp = None;
+        self.last_timestamp = i64::MIN;
+        result.map_err(|err| decode_err("video seek failed", err))
     }
 
     fn read_next(&mut self) -> Result<ReadOutcome, VideoError> {
@@ -556,7 +738,7 @@ pub(crate) fn run_video(
     let _mf = MfGuard::new()?;
 
     let mut reader = VideoReader::open(file)?;
-    let mut presenter = create_presenter(hwnd, (1280, 720))?;
+    let mut presenter = create_presenter(hwnd, (1280, 720), &control)?;
     log::info!(
         "fe-video: playing {} ({}x{})",
         file.display(),
@@ -565,17 +747,30 @@ pub(crate) fn run_video(
     );
 
     let mut pending: Option<VideoFrame> = None;
+    let mut timeline = PlaybackTimeline::new();
     let mut pacer = FramePacer::new();
-    let mut play_start: Option<Instant> = None;
     let mut paused_at: Option<Instant> = None;
-    let mut paused_total = Duration::ZERO;
-    // A wallpaper that is already paused when it starts still paints its first
-    // frame, then freezes until playback resumes.
+    let mut last_rate = effective_rate(control.rate());
     let mut painted_once = false;
+    // Video sound is optional: only when the caller did not mute the video.
+    let mut audio: Option<VideoAudio> = start_audio(file, &control, 0, options.muted);
 
     'outer: loop {
         if pump_messages() || control.is_stopped() {
             break;
+        }
+        // Seeking works while playing and while paused; restarts audio too.
+        if let Some(seek_ms) = control.take_seek() {
+            if let Err(err) = reader.seek(seek_ms) {
+                log::warn!("fe-video: seek to {seek_ms} ms failed: {err}");
+            }
+            pending = None;
+            timeline.clear();
+            paused_at = None;
+            pacer.reset();
+            last_rate = effective_rate(control.rate());
+            audio = start_audio(file, &control, seek_ms, options.muted);
+            continue;
         }
         if control.is_paused() && painted_once {
             if paused_at.is_none() {
@@ -588,25 +783,35 @@ pub(crate) fn run_video(
             continue;
         }
         if let Some(paused) = paused_at.take() {
-            paused_total += paused.elapsed();
+            timeline.shift_pause(paused.elapsed());
+        }
+
+        // A speed change rebases the timeline at the pending frame so the
+        // stream continues from where it is at the new speed.
+        let rate = effective_rate(control.rate());
+        if (rate - last_rate).abs() > 1e-3 {
+            let media_now = pending
+                .as_ref()
+                .map(|frame| frame.media_time)
+                .unwrap_or(Duration::ZERO);
+            timeline.rebase(Instant::now(), media_now);
+            last_rate = rate;
         }
 
         if pending.is_none() {
             match reader.read_next()? {
                 ReadOutcome::Frame(frame) => {
-                    if play_start.is_none() {
-                        play_start = Some(Instant::now());
-                    }
                     pending = Some(frame);
                 }
                 ReadOutcome::EndOfStream => {
                     if options.looping {
                         reader = VideoReader::open(file)?;
                         pending = None;
-                        play_start = None;
+                        timeline.clear();
                         paused_at = None;
-                        paused_total = Duration::ZERO;
                         pacer.reset();
+                        last_rate = effective_rate(control.rate());
+                        audio = start_audio(file, &control, 0, options.muted);
                         continue;
                     }
                     break;
@@ -628,11 +833,21 @@ pub(crate) fn run_video(
         // starts paused is still visible (frozen) instead of blank.
         let show_first = !painted_once && control.is_paused();
         if !show_first {
-            // Hold the pending frame until its presentation time. Pauses extend
-            // the deadline so playback resumes exactly where it stopped.
+            if !timeline.is_started() {
+                timeline.start(Instant::now(), media_time);
+            }
+            // Hold the pending frame until its presentation time. Pauses shift
+            // the timeline so playback resumes exactly where it stopped.
             loop {
                 if pump_messages() || control.is_stopped() {
                     break 'outer;
+                }
+                if let Some(seek_ms) = control.take_seek() {
+                    // Re-issue the request for the outer loop (which resets
+                    // the reader, timeline and audio) and stop waiting here.
+                    control.request_seek(seek_ms);
+                    paused_at = None;
+                    continue 'outer;
                 }
                 if control.is_paused() {
                     if paused_at.is_none() {
@@ -642,11 +857,15 @@ pub(crate) fn run_video(
                     continue;
                 }
                 if let Some(paused) = paused_at.take() {
-                    paused_total += paused.elapsed();
+                    timeline.shift_pause(paused.elapsed());
                 }
-                let origin = play_start.unwrap_or_else(Instant::now);
-                let deadline = origin + media_time + paused_total;
+                let rate = effective_rate(control.rate());
+                if (rate - last_rate).abs() > 1e-3 {
+                    timeline.rebase(Instant::now(), media_time);
+                    last_rate = rate;
+                }
                 let now = Instant::now();
+                let deadline = timeline.deadline(media_time, rate, now);
                 if now >= deadline {
                     break;
                 }
@@ -674,11 +893,89 @@ pub(crate) fn run_video(
         let Some(frame) = pending.take() else {
             continue;
         };
+        let current = query_client_size(hwnd, presenter.size());
+        if current != presenter.size() {
+            presenter.reconfigure(current.0, current.1);
+        }
         let (width, height) = reader.dimensions();
         presenter.set_texture(width, height, &frame.rgba)?;
-        render_with_recovery(&mut presenter, hwnd)?;
+        render_with_recovery(&mut presenter, hwnd, view_from_control(&control))?;
         painted_once = true;
     }
 
+    // Stops (and joins) the audio thread before the COM/MF guards release.
+    if let Some(mut audio) = audio.take() {
+        audio.stop();
+    }
     Ok(())
+}
+
+/// Mirror a running application window on the host window.
+pub(crate) fn run_application(
+    hwnd: isize,
+    control: PlaybackControl,
+    options: ApplicationOptions,
+) -> Result<(), VideoError> {
+    let Some(capture) = WindowCapture::open(&options)? else {
+        return Err(VideoError::Decode(
+            "no running window matches the application wallpaper target".to_string(),
+        ));
+    };
+    let mut presenter = create_presenter(hwnd, (1280, 720), &control)?;
+    let mut pacer = FramePacer::new();
+    let mut painted_once = false;
+    let mut black_painted = false;
+
+    loop {
+        if pump_messages() || control.is_stopped() {
+            break;
+        }
+        if !capture.is_alive() {
+            log::info!("fe-video: application window closed; stopping capture");
+            break;
+        }
+        if control.is_paused() && painted_once {
+            if !sleep_pumped(&control, Duration::from_millis(30)) {
+                break;
+            }
+            continue;
+        }
+        if capture.is_minimized() {
+            // Minimized windows cannot be captured; keep the last frame while
+            // they are hidden.
+            if !painted_once && !black_painted {
+                black_painted = true;
+                if presenter.set_texture(1, 1, &[0, 0, 0, 255]).is_ok() {
+                    render_with_recovery(&mut presenter, hwnd, view_from_control(&control))?;
+                }
+            }
+            if !sleep_pumped(&control, Duration::from_millis(50)) {
+                break;
+            }
+            continue;
+        }
+        match capture.capture() {
+            Ok((width, height, rgba)) => {
+                let current = query_client_size(hwnd, presenter.size());
+                if current != presenter.size() {
+                    presenter.reconfigure(current.0, current.1);
+                }
+                presenter.set_texture(width, height, &rgba)?;
+                render_with_recovery(&mut presenter, hwnd, view_from_control(&control))?;
+                painted_once = true;
+            }
+            Err(err) => {
+                log::debug!("fe-video: application capture skipped a frame: {err}");
+            }
+        }
+        if !pacer.wait(&control) && control.is_stopped() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Lists visible top-level windows for application wallpapers.
+pub(crate) fn list_windows() -> Vec<WindowInfo> {
+    app_capture::list_windows()
 }

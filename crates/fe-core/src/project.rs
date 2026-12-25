@@ -41,11 +41,15 @@ impl WallpaperType {
         }
     }
 
-    /// Application wallpapers are deliberately unsupported.
+    /// True for every wallpaper kind RustPaper can show.
     pub fn is_supported(&self) -> bool {
         matches!(
             self,
-            WallpaperType::Video | WallpaperType::Web | WallpaperType::Scene | WallpaperType::Image
+            WallpaperType::Video
+                | WallpaperType::Web
+                | WallpaperType::Scene
+                | WallpaperType::Image
+                | WallpaperType::Application
         )
     }
 
@@ -98,8 +102,36 @@ pub struct GeneralSettings {
     pub properties: BTreeMap<String, serde_json::Value>,
 }
 
+/// Which running window an application wallpaper shows. At least one field
+/// must be set. `process` matches the window's image file name (`notepad.exe`
+/// or `notepad`, case-insensitive); `title_contains` matches a substring of
+/// the window title (case-insensitive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ApplicationTarget {
+    #[serde(default)]
+    pub process: Option<String>,
+    #[serde(default, alias = "title")]
+    pub title_contains: Option<String>,
+}
+
+impl ApplicationTarget {
+    /// True when `process` or `title_contains` is a non-empty string.
+    pub fn is_valid(&self) -> bool {
+        self.process
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false)
+            || self
+                .title_contains
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+    }
+}
+
 /// Parsed `project.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Project {
     #[serde(default)]
     pub title: Option<String>,
@@ -123,24 +155,9 @@ pub struct Project {
     pub version: Option<u32>,
     #[serde(default, rename = "contentrating", alias = "content_rating")]
     pub content_rating: Option<String>,
-}
-
-impl Default for Project {
-    fn default() -> Self {
-        Self {
-            title: None,
-            description: None,
-            wallpaper_type: WallpaperType::default(),
-            file: None,
-            preview: None,
-            thumbnail: None,
-            author: None,
-            tags: Vec::new(),
-            general: GeneralSettings::default(),
-            version: None,
-            content_rating: None,
-        }
-    }
+    /// Target window for `type: "application"` wallpapers.
+    #[serde(default, rename = "application", alias = "app")]
+    pub application: Option<ApplicationTarget>,
 }
 
 impl Project {
@@ -241,7 +258,7 @@ impl ValidationReport {
 /// Windows and may resolve to a device instead.
 fn is_reserved_windows_name(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or(part);
-    let upper = stem.trim_end_matches(|c| c == ' ' || c == '.').to_ascii_uppercase();
+    let upper = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
     if matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
@@ -322,7 +339,10 @@ pub fn has_allowed_extension(kind: &WallpaperType, file: &str) -> bool {
         WallpaperType::Web => matches!(ext.as_str(), "html" | "htm"),
         WallpaperType::Image => matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"),
         WallpaperType::Scene => matches!(ext.as_str(), "json" | "pkg"),
-        WallpaperType::Application | WallpaperType::Unknown(_) => false,
+        // Application wallpapers do not need a content file; any `file` value
+        // is optional metadata.
+        WallpaperType::Application => true,
+        WallpaperType::Unknown(_) => false,
     }
 }
 
@@ -331,10 +351,19 @@ pub fn validate_project(project: &Project, dir: &Path) -> ValidationReport {
     let mut report = ValidationReport::default();
 
     match &project.wallpaper_type {
-        WallpaperType::Application => report.error(
-            "application_not_supported",
-            "application wallpapers are not supported on purpose for security",
-        ),
+        WallpaperType::Application => {
+            let valid_target = project
+                .application
+                .as_ref()
+                .map(ApplicationTarget::is_valid)
+                .unwrap_or(false);
+            if !valid_target {
+                report.error(
+                    "missing_application_target",
+                    "application wallpapers need an 'application' block with a process name or window title",
+                );
+            }
+        }
         WallpaperType::Unknown(kind) => report.error(
             "unsupported_type",
             format!("unsupported wallpaper type '{kind}'"),
@@ -362,7 +391,7 @@ pub fn validate_project(project: &Project, dir: &Path) -> ValidationReport {
 
     match project.file.as_deref().map(str::trim) {
         None | Some("") => {
-            if !scene_pkg_present {
+            if !scene_pkg_present && project.wallpaper_type != WallpaperType::Application {
                 report.error(
                     "missing_file",
                     if project.file.is_none() {
@@ -377,6 +406,7 @@ pub fn validate_project(project: &Project, dir: &Path) -> ValidationReport {
             "path_escape",
             format!("content file '{file}' must be a relative path inside the wallpaper folder"),
         ),
+        Some(_file) if project.wallpaper_type == WallpaperType::Application => {}
         Some(file) => {
             if project.wallpaper_type.is_supported() && !has_allowed_extension(&project.wallpaper_type, file) {
                 report.error(
@@ -474,7 +504,20 @@ mod tests {
         assert_eq!(serde_json::to_string(&p.wallpaper_type).unwrap(), "\"hologram\"");
         let app = Project::from_json_str(r#"{"type":"application","file":"x.exe"}"#).unwrap();
         assert_eq!(app.wallpaper_type, WallpaperType::Application);
-        assert!(!app.wallpaper_type.is_supported());
+        assert!(app.wallpaper_type.is_supported());
+        let target = Project::from_json_str(
+            r#"{"type":"application","application":{"process":"game.exe","title":"Main"}}"#,
+        )
+        .unwrap();
+        let application = target.application.unwrap();
+        assert_eq!(application.process.as_deref(), Some("game.exe"));
+        assert_eq!(application.title_contains.as_deref(), Some("Main"));
+        assert!(application.is_valid());
+        assert!(!ApplicationTarget::default().is_valid());
+        assert!(!ApplicationTarget { process: Some("  ".into()), title_contains: None }.is_valid());
+        // `app` is accepted as an alias.
+        let alias = Project::from_json_str(r#"{"type":"application","app":{"process":"x"}}"#).unwrap();
+        assert!(alias.application.unwrap().is_valid());
         let empty = Project::from_json_str(r#"{"title":"No type"}"#).unwrap();
         assert_eq!(empty.wallpaper_type, WallpaperType::Unknown(String::new()));
     }
@@ -521,7 +564,16 @@ mod tests {
         let app = Project::from_json_str(r#"{"title":"App","type":"application","file":"x.exe","preview":"p.jpg"}"#).unwrap();
         let r = app.validate(dir.path());
         assert!(!r.is_valid());
-        assert!(r.errors().any(|i| i.code == "application_not_supported"));
+        assert!(r.errors().any(|i| i.code == "missing_application_target"));
+
+        // With a target window the application wallpaper is valid, even when
+        // it has no content file and no preview.
+        let app = Project::from_json_str(
+            r#"{"title":"App","type":"application","application":{"process":"game.exe"}}"#,
+        )
+        .unwrap();
+        let r = app.validate(dir.path());
+        assert!(r.is_valid(), "{:?}", r.issues);
 
         let unknown = Project::from_json_str(r#"{"title":"?","type":"mystery","file":"x.bin","preview":"p.jpg"}"#).unwrap();
         let r = unknown.validate(dir.path());
@@ -595,6 +647,7 @@ mod tests {
             }
             assert!(!has_allowed_extension(&kind, "a.exe"));
         }
+        assert!(has_allowed_extension(&WallpaperType::Application, "anything"));
     }
 
     #[test]

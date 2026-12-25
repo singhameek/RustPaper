@@ -203,13 +203,10 @@ impl Canvas {
         match args.get(index) {
             Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) as f32,
             Some(Value::String(s)) => s.trim().parse::<f32>().unwrap_or(0.0),
-            Some(Value::Bool(b)) => {
-                if *b {
+            Some(Value::Bool(b))
+                if *b => {
                     1.0
-                } else {
-                    0.0
                 }
-            }
             _ => 0.0,
         }
     }
@@ -222,7 +219,7 @@ impl Canvas {
         }
     }
 
-    fn str_arg<'a>(args: &'a [Value], index: usize) -> &'a str {
+    fn str_arg(args: &[Value], index: usize) -> &str {
         args.get(index).and_then(|v| v.as_str()).unwrap_or("")
     }
 
@@ -250,8 +247,10 @@ impl Canvas {
         images: &'a HashMap<u32, ImageAsset>,
         canvases: &'a HashMap<u32, Canvas>,
     ) -> Option<Paint<'a>> {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
         match fill {
             CanvasFill::Color(c) => {
                 if c.a <= 0.001 {
@@ -772,8 +771,10 @@ impl Canvas {
                     Self::arg(args, 3),
                 );
                 if let Some(rect) = normalized_rect(x, y, w, h) {
-                    let mut paint = Paint::default();
-                    paint.blend_mode = BlendMode::Clear;
+                    let mut paint = Paint {
+                        blend_mode: BlendMode::Clear,
+                        ..Default::default()
+                    };
                     paint.set_color(SkColor::BLACK);
                     self.pixmap.fill_rect(
                         rect,
@@ -892,6 +893,7 @@ impl Canvas {
                     size: self.state.font_size,
                     weight: self.state.font_weight,
                     mono: self.state.font_mono,
+                    family: None,
                     letter_spacing: 0.0,
                 };
                 let width = fonts::measure(text, &spec);
@@ -938,6 +940,7 @@ impl Canvas {
                     size: self.state.font_size,
                     weight: self.state.font_weight,
                     mono: self.state.font_mono,
+                    family: None,
                     letter_spacing: 0.0,
                 };
                 let width = fonts::measure(text, &spec);
@@ -1139,8 +1142,10 @@ impl Canvas {
         let oy = self.state.shadow_offset_y;
         let ts = Transform::from_translate(ox - x0 as f32, oy - y0 as f32)
             .pre_concat(self.state.transform);
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
         paint.set_color(self.shadow_skia_color());
         if let Some(stroke) = stroke {
             scratch.stroke_path(path, &paint, stroke, ts, None);
@@ -1414,10 +1419,12 @@ impl Canvas {
             self.state.global_alpha.clamp(0.0, 1.0),
             patt_transform,
         );
-        let mut paint = Paint::default();
-        paint.shader = pattern;
-        paint.blend_mode = self.state.blend;
-        paint.anti_alias = true;
+        let paint = Paint {
+            shader: pattern,
+            blend_mode: self.state.blend,
+            anti_alias: true,
+            ..Default::default()
+        };
         self.pixmap
             .fill_rect(dst, &paint, self.state.transform, self.state.clip.as_ref());
         self.dirty = true;
@@ -1533,7 +1540,7 @@ pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
 
 pub(crate) fn b64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -1815,7 +1822,7 @@ mod tests {
         let mut c = Canvas::new(40, 40).unwrap();
         run(&mut c, "setFill", &[json!("white")]);
         run(&mut c, "beginPath", &[]);
-        run(&mut c, "arc", &[json!(20), json!(20), json!(10), json!(0), json!(6.2831853), json!(false)]);
+        run(&mut c, "arc", &[json!(20), json!(20), json!(10), json!(0), json!(std::f64::consts::TAU), json!(false)]);
         run(&mut c, "fill", &[]);
         assert!(pixel(&c, 20, 20)[3] > 200);
         assert_eq!(pixel(&c, 2, 2)[3], 0);

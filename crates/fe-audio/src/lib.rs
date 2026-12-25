@@ -209,6 +209,152 @@ pub fn spectrum_from_samples(samples: &[f32], sample_rate: u32) -> Spectrum {
     out
 }
 
+/// Smooths `next` into `prev` per bin: rising values move by `attack`,
+/// falling values by `release` (both clamped to 0..=1; non-finite values use
+/// 0.5). The result is always finite and clamped to 0..=1.
+pub fn smooth_spectrum(prev: &Spectrum, next: &Spectrum, attack: f32, release: f32) -> Spectrum {
+    let attack = if attack.is_finite() { attack.clamp(0.0, 1.0) } else { 0.5 };
+    let release = if release.is_finite() { release.clamp(0.0, 1.0) } else { 0.5 };
+    let mut out = [0.0f32; SPECTRUM_BINS];
+    for i in 0..SPECTRUM_BINS {
+        let previous = if prev[i].is_finite() { prev[i].clamp(0.0, 1.0) } else { 0.0 };
+        let target = if next[i].is_finite() { next[i].clamp(0.0, 1.0) } else { 0.0 };
+        let coeff = if target >= previous { attack } else { release };
+        let value = previous + (target - previous) * coeff;
+        out[i] = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    out
+}
+
+/// Applies an input gain multiplier to mono samples in place. Non-finite
+/// samples become zero; non-finite or negative gain silences the buffer;
+/// values are clamped to -4..=4 so one bad packet cannot blow up the FFT.
+pub fn apply_gain_samples(samples: &mut [f32], gain: f32) {
+    let gain = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 0.0 };
+    for sample in samples.iter_mut() {
+        let value = if sample.is_finite() { *sample * gain } else { 0.0 };
+        *sample = value.clamp(-4.0, 4.0);
+    }
+}
+
+/// Applies a gain multiplier to an already computed spectrum (clamped 0..=1).
+pub fn apply_gain_spectrum(spectrum: &Spectrum, gain: f32) -> Spectrum {
+    let gain = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 0.0 };
+    let mut out = [0.0f32; SPECTRUM_BINS];
+    for i in 0..SPECTRUM_BINS {
+        let value = if spectrum[i].is_finite() { spectrum[i] * gain } else { 0.0 };
+        out[i] = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    out
+}
+
+/// Combines two spectra bin by bin with the louder value (used when loopback
+/// and microphone capture are both enabled).
+pub fn mix_spectra(a: &Spectrum, b: &Spectrum) -> Spectrum {
+    let mut out = [0.0f32; SPECTRUM_BINS];
+    for i in 0..SPECTRUM_BINS {
+        let va = if a[i].is_finite() { a[i].clamp(0.0, 1.0) } else { 0.0 };
+        let vb = if b[i].is_finite() { b[i].clamp(0.0, 1.0) } else { 0.0 };
+        out[i] = va.max(vb);
+    }
+    out
+}
+
+/// Which capture inputs a configuration selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSource {
+    Loopback,
+    Microphone,
+    Both,
+}
+
+/// Audio capture options shared by the host and the CLI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioCaptureConfig {
+    /// Capture the system playback mix (WASAPI loopback).
+    pub loopback: bool,
+    /// Capture the default (or named) microphone.
+    pub microphone: bool,
+    /// Render device id for loopback; `None` uses the default render device.
+    pub device: Option<String>,
+    /// Capture device id for the microphone; `None` uses the default device.
+    pub microphone_device: Option<String>,
+    /// Input gain multiplier (0.0..=4.0).
+    pub gain: f32,
+}
+
+impl Default for AudioCaptureConfig {
+    fn default() -> Self {
+        Self {
+            loopback: true,
+            microphone: false,
+            device: None,
+            microphone_device: None,
+            gain: 1.0,
+        }
+    }
+}
+
+/// Resolves which source a configuration selects; `None` when neither input
+/// is enabled.
+pub fn selected_source(config: &AudioCaptureConfig) -> Option<AudioSource> {
+    match (config.loopback, config.microphone) {
+        (true, true) => Some(AudioSource::Both),
+        (true, false) => Some(AudioSource::Loopback),
+        (false, true) => Some(AudioSource::Microphone),
+        (false, false) => None,
+    }
+}
+
+/// Running capture with any combination of loopback and microphone inputs.
+/// Dropping it stops all capture threads.
+pub struct CaptureHandle {
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    joins: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for CaptureHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureHandle")
+            .field("running", &self.is_running())
+            .finish()
+    }
+}
+
+impl CaptureHandle {
+    /// Stops and joins every capture thread. Idempotent.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for join in self.joins.drain(..) {
+            let _ = join.join();
+        }
+        self.running.store(false, Ordering::Relaxed);
+    }
+
+    /// True while the capture is running.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for CaptureHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts capture for the selected loopback and/or microphone inputs.
+pub fn start_capture(config: AudioCaptureConfig, bus: AudioBus) -> Result<CaptureHandle, AudioError> {
+    platform::start_capture(config, bus)
+}
+
+/// Friendly names of the active capture (microphone) endpoints. Returns an
+/// empty list outside Windows.
+pub fn list_capture_devices() -> Vec<String> {
+    platform::list_capture_devices()
+}
+
 /// Running WASAPI loopback capture. Dropping it stops the capture thread.
 pub struct LoopbackCapture {
     stop: Arc<AtomicBool>,
@@ -256,251 +402,19 @@ mod platform {
     pub fn start(_bus: AudioBus) -> Result<LoopbackCapture, AudioError> {
         Err(AudioError::UnsupportedPlatform)
     }
+
+    pub fn start_capture(_config: AudioCaptureConfig, _bus: AudioBus) -> Result<CaptureHandle, AudioError> {
+        Err(AudioError::UnsupportedPlatform)
+    }
+
+    pub fn list_capture_devices() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
-mod platform {
-    use super::*;
-    use std::ffi::c_void;
-    use windows::core::GUID;
-    use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
-    };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
-    };
-
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-
-    pub fn start(bus: AudioBus) -> Result<LoopbackCapture, AudioError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let running = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let thread_stop = stop.clone();
-        let thread_running = running.clone();
-        let join = std::thread::Builder::new()
-            .name("rustpaper-audio".into())
-            .spawn(move || {
-                capture_thread(bus, thread_stop, thread_running, ready_tx);
-            })
-            .map_err(|e| AudioError::Io(e))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(LoopbackCapture {
-                stop,
-                running,
-                join: Some(join),
-            }),
-            Ok(Err(message)) => {
-                let _ = join.join();
-                Err(AudioError::Device(message))
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err(AudioError::Capture("capture thread ended before starting".into()))
-            }
-        }
-    }
-
-    fn capture_thread(
-        bus: AudioBus,
-        stop: Arc<AtomicBool>,
-        running: Arc<AtomicBool>,
-        ready: std::sync::mpsc::Sender<Result<(), String>>,
-    ) {
-        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let result = run_capture(&bus, &stop, &running, &ready);
-        if let Err(err) = result {
-            log::warn!("WASAPI loopback capture stopped: {err}");
-        }
-        running.store(false, Ordering::Relaxed);
-        if com_initialized {
-            unsafe { CoUninitialize() };
-        }
-    }
-
-    fn run_capture(
-        bus: &AudioBus,
-        stop: &Arc<AtomicBool>,
-        running: &Arc<AtomicBool>,
-        ready: &std::sync::mpsc::Sender<Result<(), String>>,
-    ) -> Result<(), String> {
-        // Reports the failure to `start()` as well as the log, so callers get
-        // the real cause instead of a generic thread-exit message.
-        macro_rules! fail {
-            ($($arg:tt)*) => {{
-                let msg = format!($($arg)*);
-                let _ = ready.send(Err(msg.clone()));
-                return Err(msg);
-            }};
-        }
-        // KSDATAFORMAT_SUBTYPE_* GUIDs in their in-memory byte layout.
-        const SUBTYPE_PCM: [u8; 16] = [
-            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
-            0x71,
-        ];
-        const SUBTYPE_IEEE_FLOAT: [u8; 16] = [
-            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
-            0x71,
-        ];
-        unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-                    Ok(e) => e,
-                    Err(e) => fail!("no audio device enumerator: {e}"),
-                };
-            let device = match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-                Ok(d) => d,
-                Err(e) => fail!("no default playback device: {e}"),
-            };
-            let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
-                Ok(c) => c,
-                Err(e) => fail!("cannot open playback device: {e}"),
-            };
-            let mix_format: *mut WAVEFORMATEX = match client.GetMixFormat() {
-                Ok(f) => f,
-                Err(e) => fail!("cannot read mix format: {e}"),
-            };
-            if mix_format.is_null() {
-                fail!("audio device returned no mix format");
-            }
-            let fmt = *mix_format;
-            // WAVEFORMATEXTENSIBLE stores its real sample format in a
-            // sub-format GUID after the base WAVEFORMATEX (18 bytes), a
-            // 2-byte sample union and a 4-byte channel mask. Read it before
-            // the mix format is freed.
-            let mut subformat: Option<[u8; 16]> = None;
-            if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
-                let raw = std::slice::from_raw_parts(mix_format as *const u8, 40);
-                let mut guid = [0u8; 16];
-                guid.copy_from_slice(&raw[24..40]);
-                subformat = Some(guid);
-            }
-            let init = client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                0,
-                0,
-                mix_format,
-                None,
-            );
-            CoTaskMemFree(Some(mix_format as *const c_void));
-            if let Err(e) = init {
-                fail!("cannot start loopback stream: {e}");
-            }
-            let capture: IAudioCaptureClient = match client.GetService() {
-                Ok(c) => c,
-                Err(e) => fail!("cannot get capture client: {e}"),
-            };
-            if let Err(e) = client.Start() {
-                fail!("cannot start audio client: {e}");
-            }
-
-            let channels = fmt.nChannels.max(1) as usize;
-            let rate = fmt.nSamplesPerSec;
-            let bits = fmt.wBitsPerSample;
-            let block_align = fmt.nBlockAlign.max(1) as usize;
-            let tag = fmt.wFormatTag;
-            let (is_float, is_pcm16) = match tag {
-                WAVE_FORMAT_IEEE_FLOAT => (bits == 32, false),
-                WAVE_FORMAT_PCM => (false, bits == 16),
-                WAVE_FORMAT_EXTENSIBLE => match subformat {
-                    Some(guid) if guid == SUBTYPE_IEEE_FLOAT => (bits == 32, false),
-                    Some(guid) if guid == SUBTYPE_PCM => (false, bits == 16),
-                    _ => (false, false),
-                },
-                _ => (false, false),
-            };
-            if !is_float && !is_pcm16 {
-                fail!("unsupported audio mix format (tag {tag}, {bits} bits)");
-            }
-
-            running.store(true, Ordering::Relaxed);
-            let _ = ready.send(Ok(()));
-
-            let mut mono: Vec<f32> = Vec::with_capacity(8192);
-            let mut smooth = [0.0f32; SPECTRUM_BINS];
-            while !stop.load(Ordering::Relaxed) {
-                let packet_frames = match capture.GetNextPacketSize() {
-                    Ok(n) => n,
-                    Err(err) => {
-                        log::warn!("GetNextPacketSize failed: {err}");
-                        break;
-                    }
-                };
-                if packet_frames == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                    continue;
-                }
-                let mut data: *mut u8 = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                if let Err(err) = capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
-                    log::warn!("GetBuffer failed: {err}");
-                    break;
-                }
-                if frames > 0 {
-                    mono.clear();
-                    let silent = flags & 0x2 != 0; // AUDCLNT_BUFFERFLAGS_SILENT
-                    if silent || data.is_null() {
-                        mono.resize(frames as usize, 0.0);
-                    } else {
-                        let bytes = (frames as usize).saturating_mul(block_align);
-                        let slice = std::slice::from_raw_parts(data, bytes);
-                        mono.reserve(frames as usize);
-                        if is_float {
-                            for frame in slice.chunks_exact(block_align) {
-                                let mut sum = 0.0f32;
-                                for ch in 0..channels {
-                                    let off = ch * 4;
-                                    if off + 4 <= frame.len() {
-                                        let v = f32::from_le_bytes([
-                                            frame[off],
-                                            frame[off + 1],
-                                            frame[off + 2],
-                                            frame[off + 3],
-                                        ]);
-                                        sum += if v.is_finite() { v } else { 0.0 };
-                                    }
-                                }
-                                mono.push(sum / channels as f32);
-                            }
-                        } else {
-                            for frame in slice.chunks_exact(block_align) {
-                                let mut sum = 0.0f32;
-                                for ch in 0..channels {
-                                    let off = ch * 2;
-                                    if off + 2 <= frame.len() {
-                                        let v = i16::from_le_bytes([frame[off], frame[off + 1]]);
-                                        sum += v as f32 / 32768.0;
-                                    }
-                                }
-                                mono.push(sum / channels as f32);
-                            }
-                        }
-                    }
-                    let spectrum = spectrum_from_samples(&mono, rate);
-                    // Light temporal smoothing makes visualizers less jittery.
-                    for i in 0..SPECTRUM_BINS {
-                        smooth[i] = (smooth[i] * 0.55 + spectrum[i] * 0.45).clamp(0.0, 1.0);
-                    }
-                    bus.publish(smooth);
-                }
-                if let Err(err) = capture.ReleaseBuffer(frames) {
-                    log::warn!("ReleaseBuffer failed: {err}");
-                    break;
-                }
-            }
-            let _ = client.Stop();
-            // Keep these types referenced on all windows crate versions.
-            let _: Option<GUID> = None;
-            Ok(())
-        }
-    }
-}
+#[path = "windows_capture.rs"]
+mod platform;
 
 #[cfg(test)]
 mod tests {
@@ -656,5 +570,113 @@ mod tests {
         assert_eq!(frequency_to_bin(-5.0), 0);
         assert_eq!(frequency_to_bin(1.0e9), SPECTRUM_BINS - 1);
         let _ = max_frequency(0);
+    }
+
+    #[test]
+    fn smoothing_uses_attack_when_rising_and_release_when_falling() {
+        let prev = [0.2f32; SPECTRUM_BINS];
+        let mut next = [0.2f32; SPECTRUM_BINS];
+        next[0] = 0.8; // rising
+        next[1] = 0.0; // falling
+        let out = smooth_spectrum(&prev, &next, 0.5, 0.25);
+        assert!((out[0] - 0.5).abs() < 1e-5, "0.2 + (0.8-0.2)*0.5");
+        assert!((out[1] - 0.15).abs() < 1e-5, "0.2 + (0.0-0.2)*0.25");
+        assert!((out[2] - 0.2).abs() < 1e-6);
+
+        // Coefficients are clamped; 0 keeps prev, 1 jumps to next.
+        let hold = smooth_spectrum(&prev, &next, 0.0, 0.0);
+        assert!((hold[0] - 0.2).abs() < 1e-6 && (hold[1] - 0.2).abs() < 1e-6);
+        let jump = smooth_spectrum(&prev, &next, 9.0, 9.0);
+        assert!((jump[0] - 0.8).abs() < 1e-6 && jump[1].abs() < 1e-6);
+        // Non-finite coefficients use 0.5; dirty inputs are sanitized.
+        let mut dirty_prev = prev;
+        dirty_prev[3] = f32::NAN;
+        let mut dirty_next = next;
+        dirty_next[3] = f32::INFINITY;
+        dirty_next[4] = 9.0;
+        let out = smooth_spectrum(&dirty_prev, &dirty_next, f32::NAN, f32::NAN);
+        assert!(out.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!((out[3] - 0.0).abs() < 1e-6);
+        assert!((out[4] - 0.6).abs() < 1e-5, "clamped target 1.0 -> 0.2 + 0.8*0.5");
+    }
+
+    #[test]
+    fn gain_scales_samples_and_spectrum() {
+        let mut samples = vec![0.25f32, -0.5, 0.0, 3.0, f32::NAN];
+        apply_gain_samples(&mut samples, 2.0);
+        assert_eq!(samples[0], 0.5);
+        assert_eq!(samples[1], -1.0);
+        assert_eq!(samples[2], 0.0);
+        assert_eq!(samples[3], 4.0, "clamped to the safe range");
+        assert_eq!(samples[4], 0.0);
+        let mut quiet = vec![0.5f32, -0.5];
+        apply_gain_samples(&mut quiet, 0.0);
+        assert_eq!(quiet, vec![0.0, 0.0]);
+        let mut dirty = vec![1.0f32];
+        apply_gain_samples(&mut dirty, f32::NAN);
+        assert_eq!(dirty, vec![0.0]);
+        let mut negative = vec![1.0f32];
+        apply_gain_samples(&mut negative, -2.0);
+        assert_eq!(negative, vec![0.0]);
+
+        let mut spectrum = [0.0f32; SPECTRUM_BINS];
+        spectrum[0] = 0.3;
+        spectrum[1] = 0.9;
+        spectrum[2] = f32::NAN;
+        let boosted = apply_gain_spectrum(&spectrum, 2.0);
+        assert!((boosted[0] - 0.6).abs() < 1e-6);
+        assert_eq!(boosted[1], 1.0, "clamped to 0..=1");
+        assert_eq!(boosted[2], 0.0);
+        assert_eq!(apply_gain_spectrum(&spectrum, 0.0)[0], 0.0);
+        assert_eq!(apply_gain_spectrum(&spectrum, f32::NAN)[0], 0.0);
+    }
+
+    #[test]
+    fn mixing_takes_the_louder_bin_and_sanitizes() {
+        let mut a = [0.0f32; SPECTRUM_BINS];
+        let mut b = [0.0f32; SPECTRUM_BINS];
+        a[0] = 0.8;
+        b[0] = 0.3;
+        a[1] = 0.1;
+        b[1] = 0.9;
+        a[2] = f32::NAN;
+        b[2] = 0.4;
+        let mixed = mix_spectra(&a, &b);
+        assert_eq!(mixed[0], 0.8);
+        assert_eq!(mixed[1], 0.9);
+        assert_eq!(mixed[2], 0.4);
+        assert!(mixed.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn source_selection_and_capture_config_defaults() {
+        let config = AudioCaptureConfig::default();
+        assert!(config.loopback && !config.microphone);
+        assert_eq!(config.device, None);
+        assert_eq!(config.microphone_device, None);
+        assert_eq!(config.gain, 1.0);
+        assert_eq!(selected_source(&config), Some(AudioSource::Loopback));
+        assert_eq!(
+            selected_source(&AudioCaptureConfig { loopback: false, microphone: true, ..config.clone() }),
+            Some(AudioSource::Microphone)
+        );
+        assert_eq!(
+            selected_source(&AudioCaptureConfig { loopback: true, microphone: true, ..config.clone() }),
+            Some(AudioSource::Both)
+        );
+        assert_eq!(
+            selected_source(&AudioCaptureConfig { loopback: false, microphone: false, ..config }),
+            None
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_capture_api_is_safe() {
+        assert!(list_capture_devices().is_empty());
+        assert!(matches!(
+            start_capture(AudioCaptureConfig::default(), AudioBus::new()),
+            Err(AudioError::UnsupportedPlatform)
+        ));
     }
 }

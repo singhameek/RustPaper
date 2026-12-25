@@ -353,7 +353,7 @@ pub fn canonical_entry_path(raw: &str) -> Result<String, PkgError> {
 /// are unusable as regular file names, with or without an extension.
 fn is_reserved_windows_name(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or(part);
-    let upper = stem.trim_end_matches(|c| c == ' ' || c == '.').to_ascii_uppercase();
+    let upper = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
     if matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
@@ -1043,10 +1043,12 @@ mod tests {
         assert_eq!(paths, vec!["scene.json", "tex.png"]);
         assert!(!pkg.contains("scene.pkg"));
         // No temp files remain in the source folder.
-        let names: Vec<_> = fs::read_dir(&src)
+        let mut names: Vec<_> = fs::read_dir(&src)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
+        // Directory order is file-system dependent; compare the sorted set.
+        names.sort();
         assert_eq!(names, vec!["scene.json", "scene.pkg", "tex.png"]);
     }
 
@@ -1084,7 +1086,7 @@ mod tests {
         fs::write(src.join("a.txt"), b"a").unwrap();
         symlink(&outside, src.join("escape.txt")).unwrap();
         symlink(&src, src.join("loop")).unwrap();
-        symlink(&src.join("sub"), src.join("sub-link")).unwrap();
+        symlink(src.join("sub"), src.join("sub-link")).unwrap();
         let out = dir.path().join("wall.pkg");
         assert_eq!(pack_directory(&src, &out).unwrap(), 1);
         let pkg = Package::open(&out).unwrap();

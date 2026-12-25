@@ -166,6 +166,7 @@ fn text_spec(style: &ComputedStyle) -> TextSpec {
         size: style.font_size,
         weight: style.font_weight,
         mono: style.mono,
+        family: style.font_family.clone(),
         letter_spacing: style.letter_spacing,
     }
 }
@@ -245,9 +246,9 @@ fn local_transform_for(
         m = m.pre_concat(op_m);
     }
     // Rotate/scale around the transform origin: T(o) * M * T(-o).
-    let around = Transform::from_translate(origin.0, origin.1)
-        .pre_concat(m.pre_concat(Transform::from_translate(-origin.0, -origin.1)));
-    around
+    
+    Transform::from_translate(origin.0, origin.1)
+        .pre_concat(m.pre_concat(Transform::from_translate(-origin.0, -origin.1)))
 }
 
 /// Number of lines `text` needs when wrapped at word boundaries to `max_w`,
@@ -1302,12 +1303,11 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                     }
                     items.push((child, st));
                 }
-                NodeKind::Text(text) => {
-                    if !text.trim().is_empty() {
+                NodeKind::Text(text)
+                    if !text.trim().is_empty() => {
                         // Wrap loose text in an anonymous item handled as a block.
                         items.push((child, style.clone()));
                     }
-                }
                 _ => {}
             }
         }
@@ -1555,25 +1555,16 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             }
             cursor += main + gap + extra_gap;
         }
-        if is_row {
-            let mut max_bottom = content.top();
-            for &c in &self.boxes[parent_idx].children {
-                let b = &self.boxes[c];
-                if !b.is_text {
-                    max_bottom = max_bottom.max(b.border.bottom());
-                }
+        // Both row and column layouts report the lowest child edge, which is
+        // also the natural cross-axis height for a wrapped flex line.
+        let mut max_bottom = content.top();
+        for &c in &self.boxes[parent_idx].children {
+            let b = &self.boxes[c];
+            if !b.is_text {
+                max_bottom = max_bottom.max(b.border.bottom());
             }
-            (max_bottom - content.top()).max(0.0)
-        } else {
-            let mut max_bottom = content.top();
-            for &c in &self.boxes[parent_idx].children {
-                let b = &self.boxes[c];
-                if !b.is_text {
-                    max_bottom = max_bottom.max(b.border.bottom());
-                }
-            }
-            (max_bottom - content.top()).max(0.0)
         }
+        (max_bottom - content.top()).max(0.0)
     }
 
     fn layout_absolute(&mut self, node: NodeId, anc_idx: usize, _dom_parent_box: usize) -> Option<usize> {
@@ -1627,8 +1618,8 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                 w + hpad
             }
         });
-        if width.is_none() && left.is_some() && right.is_some() {
-            let w = cb.width() - left.unwrap() - right.unwrap() - m[1] - m[3];
+        if let (None, Some(l), Some(r)) = (width, left, right) {
+            let w = cb.width() - l - r - m[1] - m[3];
             width = Some(w.max(0.0));
         }
         if width.is_none() {
@@ -1650,8 +1641,8 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                 h + vpad
             }
         });
-        if height.is_none() && top.is_some() && bottom.is_some() {
-            let h = cb.height() - top.unwrap() - bottom.unwrap() - m[0] - m[2];
+        if let (None, Some(t), Some(b)) = (height, top, bottom) {
+            let h = cb.height() - t - b - m[0] - m[2];
             height = Some(h.max(0.0));
         }
         let w = width.unwrap_or(hpad);
@@ -1684,8 +1675,8 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
             margin: Some([0.0; 4]),
         };
         let idx = self.layout_box(node, &bc, anc_idx, Some(&style));
-        if idx != usize::MAX {
-            if top.is_none() {
+        if idx != usize::MAX
+            && top.is_none() {
                 if let Some(b) = bottom {
                     let bh = self.boxes[idx].border.height();
                     let target_y = cb.top() + cb.height() - b - bh - m[2];
@@ -1695,7 +1686,6 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                     }
                 }
             }
-        }
         Some(idx)
     }
 }
@@ -1816,10 +1806,13 @@ pub fn layout_rects(ctx: &RenderCtx<'_>) -> Vec<(NodeId, (f32, f32, f32, f32))> 
 pub fn hit_test(ctx: &RenderCtx<'_>, x: f32, y: f32) -> Option<NodeId> {
     let rects = layout_rects(ctx);
     for (node, (rx, ry, rw, rh)) in rects.iter().rev() {
-        if x >= *rx && x <= rx + rw && y >= *ry && y <= ry + rh {
-            if ctx.dom.nodes.get(*node).map(|n| n.is_element()).unwrap_or(false) {
-                return Some(*node);
-            }
+        if x >= *rx
+            && x <= rx + rw
+            && y >= *ry
+            && y <= ry + rh
+            && ctx.dom.nodes.get(*node).map(|n| n.is_element()).unwrap_or(false)
+        {
+            return Some(*node);
         }
     }
     None
@@ -1887,10 +1880,12 @@ fn solid_paint(color: Color, alpha: f32, blend: BlendMode) -> Option<Paint<'stat
     if !color.is_visible() || alpha <= 0.001 {
         return None;
     }
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        blend_mode: blend,
+        ..Default::default()
+    };
     paint.set_color(color.to_skia(alpha));
-    paint.blend_mode = blend;
     Some(paint)
 }
 
@@ -1898,7 +1893,6 @@ fn gradient_shader(gradient: &Gradient, rect: Rect, alpha: f32) -> Option<Shader
     let stops: Vec<GradientStop> = gradient
         .skia_stops(alpha)
         .into_iter()
-        .map(|s| s)
         .collect();
     if stops.is_empty() {
         return None;
@@ -1962,9 +1956,11 @@ fn paint_background_image(
     match &style.background_image {
         Some(BackgroundImage::Gradient(gradient)) => {
             if let Some(shader) = gradient_shader(gradient, rect, alpha) {
-                let mut paint = Paint::default();
-                paint.shader = shader;
-                paint.anti_alias = true;
+                let paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Default::default()
+                };
                 fill_rounded(pixmap, rect, radii, &paint, box_layout.abs_transform, mask);
             }
         }
@@ -2036,9 +2032,11 @@ fn paint_background_image(
                 alpha.clamp(0.0, 1.0),
                 patt_transform,
             );
-            let mut paint = Paint::default();
-            paint.shader = pattern;
-            paint.anti_alias = true;
+            let paint = Paint {
+                shader: pattern,
+                anti_alias: true,
+                ..Default::default()
+            };
             fill_rounded(pixmap, fill_area, radii, &paint, box_layout.abs_transform, mask);
         }
         None => {}
@@ -2147,9 +2145,11 @@ fn paint_replaced(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, box_layout: &BoxLayo
         }
     };
     let pattern = Pattern::new(src_pixmap.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, alpha.clamp(0.0, 1.0), patt);
-    let mut paint = Paint::default();
-    paint.shader = pattern;
-    paint.anti_alias = true;
+    let paint = Paint {
+        shader: pattern,
+        anti_alias: true,
+        ..Default::default()
+    };
     pixmap.fill_rect(scaled_rect, &paint, box_layout.abs_transform, mask);
 }
 
@@ -2507,7 +2507,7 @@ mod tests {
 
     #[test]
     fn adjacent_inline_elements_do_not_gain_a_space() {
-        let spec = TextSpec { size: 20.0, weight: 400, mono: false, letter_spacing: 0.0 };
+        let spec = TextSpec { size: 20.0, weight: 400, mono: false, family: None, letter_spacing: 0.0 };
         let ab = fonts::measure("A", &spec) + fonts::measure("B", &spec);
         let space = fonts::measure(" ", &spec);
         assert!(space > 1.0);

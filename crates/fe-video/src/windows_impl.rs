@@ -498,8 +498,12 @@ fn ensure_rgb32(media_type: &IMFMediaType) -> windows::core::Result<()> {
 
 impl VideoReader {
     fn open(path: &Path) -> Result<Self, VideoError> {
+        // `canonicalize` returns a verbatim path (`\\?\...`) on Windows, which
+        // Media Foundation's URL reader misreads as a network name. Use the
+        // plain form for the URL.
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let url = HSTRING::from(canonical.to_string_lossy().as_ref());
+        let media_path = crate::media_path::media_foundation_path(&canonical);
+        let url = HSTRING::from(media_path.to_string_lossy().as_ref());
 
         // Enable the source reader's video processor so codecs that output
         // YUV only can still deliver RGB32 frames, ask for hardware

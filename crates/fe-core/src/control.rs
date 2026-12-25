@@ -1,12 +1,16 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use crate::{DEFAULT_FPS_CAP, MAX_FPS_CAP};
+use crate::{Fit, DEFAULT_FPS_CAP, MAX_FPS_CAP};
 
 /// Slowest playback rate accepted by [`PlaybackControl::set_rate`].
 pub const MIN_PLAYBACK_RATE: f32 = 0.25;
 /// Fastest playback rate accepted by [`PlaybackControl::set_rate`].
 pub const MAX_PLAYBACK_RATE: f32 = 4.0;
+/// Lowest brightness accepted by [`PlaybackControl::set_brightness`].
+pub const MIN_BRIGHTNESS: f32 = 0.1;
+/// Highest brightness accepted by [`PlaybackControl::set_brightness`].
+pub const MAX_BRIGHTNESS: f32 = 1.5;
 /// `seek_ms` value that means "no seek request pending".
 const SEEK_NONE: u64 = u64::MAX;
 
@@ -23,6 +27,10 @@ pub struct PlaybackControl {
     volume_milli: Arc<AtomicU32>,
     /// Pending seek target in milliseconds, or [`SEEK_NONE`].
     seek_ms: Arc<AtomicU64>,
+    /// Fit mode encoded as the index used by [`Fit`] (0 = cover).
+    fit: Arc<AtomicU8>,
+    /// Brightness in thousandths (1000 = 1.0x).
+    brightness_milli: Arc<AtomicU32>,
 }
 
 impl Default for PlaybackControl {
@@ -40,6 +48,8 @@ impl PlaybackControl {
             rate_milli: Arc::new(AtomicU32::new(1000)),
             volume_milli: Arc::new(AtomicU32::new(1000)),
             seek_ms: Arc::new(AtomicU64::new(SEEK_NONE)),
+            fit: Arc::new(AtomicU8::new(fit_to_u8(Fit::Cover))),
+            brightness_milli: Arc::new(AtomicU32::new(1000)),
         }
     }
 
@@ -118,6 +128,50 @@ impl PlaybackControl {
         let value = self.seek_ms.swap(SEEK_NONE, Ordering::AcqRel);
         (value != SEEK_NONE).then_some(value)
     }
+
+    /// Sets how the frame is fitted into the monitor.
+    pub fn set_fit(&self, fit: Fit) {
+        self.fit.store(fit_to_u8(fit), Ordering::Release);
+    }
+
+    /// Current fit mode, [`Fit::Cover`] when never set.
+    pub fn fit(&self) -> Fit {
+        fit_from_u8(self.fit.load(Ordering::Acquire))
+    }
+
+    /// Sets the brightness multiplier (0.1..=1.5). Non-finite values become 1.0.
+    pub fn set_brightness(&self, brightness: f32) {
+        let value = if brightness.is_finite() {
+            brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+        } else {
+            1.0
+        };
+        self.brightness_milli
+            .store((value * 1000.0).round() as u32, Ordering::Release);
+    }
+
+    /// Current brightness multiplier, 1.0 when never set.
+    pub fn brightness(&self) -> f32 {
+        self.brightness_milli.load(Ordering::Acquire) as f32 / 1000.0
+    }
+}
+
+fn fit_to_u8(fit: Fit) -> u8 {
+    match fit {
+        Fit::Cover => 0,
+        Fit::Contain => 1,
+        Fit::Fill => 2,
+        Fit::Tile => 3,
+    }
+}
+
+fn fit_from_u8(value: u8) -> Fit {
+    match value {
+        1 => Fit::Contain,
+        2 => Fit::Fill,
+        3 => Fit::Tile,
+        _ => Fit::Cover,
+    }
 }
 
 fn clamp_fps(fps: u32) -> u32 {
@@ -182,5 +236,26 @@ mod tests {
         assert_eq!(c.take_seek(), None, "taking clears the request for every clone");
         c.request_seek(u64::MAX);
         assert_eq!(c.take_seek(), Some(u64::MAX - 1), "the sentinel is never a seek target");
+    }
+
+    #[test]
+    fn fit_and_brightness_roundtrip_with_clamps() {
+        let c = PlaybackControl::new(60);
+        assert_eq!(c.fit(), Fit::Cover);
+        assert!((c.brightness() - 1.0).abs() < 1e-6);
+        for fit in [Fit::Contain, Fit::Fill, Fit::Tile, Fit::Cover] {
+            c.set_fit(fit);
+            assert_eq!(c.clone().fit(), fit);
+            assert_eq!(fit.to_string(), fit.as_str());
+            assert_eq!(fit.as_str().parse::<Fit>().unwrap(), fit);
+        }
+        c.set_brightness(1.25);
+        assert!((c.brightness() - 1.25).abs() < 1e-3);
+        c.set_brightness(99.0);
+        assert!((c.brightness() - MAX_BRIGHTNESS).abs() < 1e-6);
+        c.set_brightness(-5.0);
+        assert!((c.brightness() - MIN_BRIGHTNESS).abs() < 1e-6);
+        c.set_brightness(f32::NAN);
+        assert!((c.brightness() - 1.0).abs() < 1e-6);
     }
 }

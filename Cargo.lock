@@ -1044,6 +1044,7 @@ dependencies = [
 name = "fe-core"
 version = "0.1.0"
 dependencies = [
+ "fe-pkg",
  "serde",
  "serde_json",
  "tempfile",

@@ -25,6 +25,7 @@ use fe_core::PlaybackControl;
 mod animation;
 mod bridge;
 mod canvas;
+pub mod crop;
 mod css;
 mod engine;
 mod fonts;
@@ -46,6 +47,7 @@ pub use bridge::{
     bridge_script, build_audio_script, build_general_property_script, build_user_property_script,
     general_properties_script,
 };
+pub use crop::{crop_pixels, crop_pixmap, is_full_frame, normalize_rect};
 pub use engine::{FrameOutcome, WebEngine};
 
 #[derive(Debug, thiserror::Error)]

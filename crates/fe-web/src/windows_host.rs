@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, GetCursorPos, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
+use crate::crop::{crop_pixmap, is_full_frame};
 use crate::engine::WebEngine;
 use crate::present::{PresentError, Presenter};
 use crate::{WebError, WebOptions};
@@ -144,14 +145,16 @@ fn pressed(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Uploads a rendered pixmap and presents it, recovering from a lost surface.
-fn present_pixmap(presenter: &mut Presenter, hwnd: isize, pixmap: &Pixmap) -> Result<(), WebError> {
-    let (w, h) = (pixmap.width(), pixmap.height());
-    if presenter.size() != (w, h) {
-        presenter.reconfigure(w, h);
-    }
+/// Uploads a rendered frame and presents it, recovering from a lost surface.
+///
+/// The frame may be smaller than the swap chain when span mode cropped the
+/// page to this monitor's slice; the texture keeps the frame size while the
+/// surface stays at the host-window size, and the presenter's cover-fit shader
+/// scales the slice to fill the monitor.
+fn present_pixmap(presenter: &mut Presenter, hwnd: isize, frame: &Pixmap) -> Result<(), WebError> {
+    let (w, h) = (frame.width(), frame.height());
     presenter
-        .set_texture(w, h, pixmap.data())
+        .set_texture(w, h, frame.data())
         .map_err(WebError::from)?;
     for _ in 0..4 {
         match presenter.render([0.0, 0.0, 0.0, 1.0]) {
@@ -159,9 +162,6 @@ fn present_pixmap(presenter: &mut Presenter, hwnd: isize, pixmap: &Pixmap) -> Re
             Err(wgpu::SurfaceError::Lost) | Err(wgpu::SurfaceError::Outdated) => {
                 let size = query_client_size(hwnd, presenter.size());
                 presenter.reconfigure(size.0, size.1);
-                if size != (w, h) {
-                    return Ok(());
-                }
             }
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(wgpu::SurfaceError::OutOfMemory) => {
@@ -370,16 +370,24 @@ pub(crate) fn run(
         let repaint = engine.take_repaint();
         if outcome.raf || outcome.css_animating || repaint || dirty {
             let pixmap = engine.render();
-            if presenter.size() != (pixmap.width(), pixmap.height()) {
-                // The surface and the engine viewport disagreed (for example a
-                // resize raced this frame). Reconfigure the swap chain to the
-                // client size and render a matching frame on the next pass.
-                let resize = query_client_size(hwnd, (pixmap.width(), pixmap.height()));
-                presenter.reconfigure(resize.0, resize.1);
-                engine.set_viewport(resize.0, resize.1);
+            let client = query_client_size(hwnd, (pixmap.width(), pixmap.height()));
+            if presenter.size() != client || engine.viewport() != client {
+                // The surface and the engine viewport disagreed with the
+                // client area (for example a resize raced this frame).
+                // Reconfigure both and render a matching frame on the next pass.
+                presenter.reconfigure(client.0, client.1);
+                engine.set_viewport(client.0, client.1);
                 dirty = true;
             } else {
-                present_pixmap(&mut presenter, hwnd, &pixmap)?;
+                // Span mode: each monitor shows its slice of the virtual
+                // desktop, cropped exactly like the video and scene presenters.
+                let source_rect = control.source_rect();
+                if is_full_frame(source_rect) {
+                    present_pixmap(&mut presenter, hwnd, &pixmap)?;
+                } else {
+                    let cropped = crop_pixmap(&pixmap, source_rect);
+                    present_pixmap(&mut presenter, hwnd, &cropped)?;
+                }
                 dirty = false;
                 painted_once = true;
             }

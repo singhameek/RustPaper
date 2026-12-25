@@ -12,7 +12,7 @@ pub mod rules;
 
 pub use config::{
     config_dir, config_path, is_valid_accent, library_dir, AudioOptions, Config, DesktopOptions,
-    DisplayOptions, Fit, GpuPreference, PauseRules, PerformanceOptions, ThemeOptions,
+    DisplayOptions, Fit, GpuPreference, MultiMonitorMode, PauseRules, PerformanceOptions, ThemeOptions,
     WallpaperOverride, CONFIG_VERSION, DEFAULT_ACCENT, DEFAULT_FPS_CAP, MAX_FPS_CAP, MIN_FPS_CAP,
 };
 pub use control::{

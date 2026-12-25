@@ -136,6 +136,8 @@ pub struct DisplayOptions {
     pub saturation: f32,
     /// Contrast multiplier, 0.0 ..= 2.0.
     pub contrast: f32,
+    /// How several monitors share wallpapers.
+    pub multi_monitor: MultiMonitorMode,
 }
 
 impl Default for DisplayOptions {
@@ -148,6 +150,51 @@ impl Default for DisplayOptions {
             hdr: false,
             saturation: 1.0,
             contrast: 1.0,
+            multi_monitor: MultiMonitorMode::Independent,
+        }
+    }
+}
+
+/// How wallpapers are spread over several monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MultiMonitorMode {
+    /// Each monitor shows its own assignment (default).
+    #[default]
+    Independent,
+    /// Every monitor clones the primary monitor's wallpaper.
+    Clone,
+    /// One wallpaper spans the whole virtual desktop, cropped per monitor.
+    Span,
+}
+
+impl MultiMonitorMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MultiMonitorMode::Independent => "independent",
+            MultiMonitorMode::Clone => "clone",
+            MultiMonitorMode::Span => "span",
+        }
+    }
+}
+
+impl std::fmt::Display for MultiMonitorMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MultiMonitorMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "independent" => Ok(MultiMonitorMode::Independent),
+            "clone" | "mirror" => Ok(MultiMonitorMode::Clone),
+            "span" => Ok(MultiMonitorMode::Span),
+            other => Err(CoreError::InvalidInput(format!(
+                "unknown multi-monitor mode '{other}' (expected independent, clone or span)"
+            ))),
         }
     }
 }

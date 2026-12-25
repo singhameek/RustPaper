@@ -160,8 +160,12 @@ unsafe fn run_audio_inner(
         }};
     }
 
+    // `canonicalize` returns a verbatim path (`\\?\...`) on Windows, which
+    // Media Foundation's URL reader misreads as a network name. Use the plain
+    // form for the URL.
     let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let url = HSTRING::from(canonical.to_string_lossy().as_ref());
+    let media_path = crate::media_path::media_foundation_path(&canonical);
+    let url = HSTRING::from(media_path.to_string_lossy().as_ref());
     let reader = match MFCreateSourceReaderFromURL(&url, None) {
         Ok(r) => r,
         Err(err) => fail!("could not open {} for audio: {err}", file.display()),

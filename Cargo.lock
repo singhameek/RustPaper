@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "fe-audio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "fe-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "fe-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "fe-pkg",
  "serde",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "fe-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "fe-audio",
  "fe-core",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "fe-pkg"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "fe-scene"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "fe-audio",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "fe-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "egui",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "fe-video"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "fe-core",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "fe-web"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "boa_engine",
  "boa_gc",

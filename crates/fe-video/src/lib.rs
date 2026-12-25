@@ -15,6 +15,7 @@ use fe_core::PlaybackControl;
 mod apps;
 mod audio_resample;
 mod gif;
+mod media_path;
 mod presenter;
 #[allow(unused_imports)]
 pub(crate) use presenter::cover_uv;

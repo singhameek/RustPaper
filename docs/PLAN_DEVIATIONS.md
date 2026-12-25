@@ -228,3 +228,76 @@ no branch-protection or repo-setting changes).
 - Audio playback-device (loopback) listing is not exposed in CLI/UI.
 - Scene X/Y rotation and true 3D are parsed/stored but not rendered.
 - No installer, code signing, auto-update or CI workflow.
+
+## v1.0.1 hotfix (branch `fix/windows-media-path`, 2026-12-26)
+
+**Problem.** On a real Windows 10/11 PC, v1.0.0 failed every video and audio
+wallpaper the moment the engine started, on every display and library copy:
+
+```
+could not decode media: could not open C:\Users\...\library\...\....mp4: The network path was not found. (0x80070035)
+```
+
+and sometimes `The specified network name is no longer available. (0x80070040)`.
+
+Cause: `std::fs::canonicalize` on Windows returns a verbatim path
+(`\\?\C:\Users\...`). `crates/fe-video/src/windows_impl.rs`
+(`VideoReader::open`) and `crates/fe-video/src/audio_player.rs`
+(`run_audio_inner`) passed that string to `MFCreateSourceReaderFromURL`.
+Media Foundation's URL reader does not accept the `\\?\` prefix and resolves it
+as a UNC network name. Linux `canonicalize` returns a plain path, so Linux
+tests never caught it.
+
+**Fix.**
+
+- New `crates/fe-video/src/media_path.rs` with `media_foundation_path(&Path) -> PathBuf`:
+  strips a leading `\\?\`; converts `\\?\UNC\server\share\...` (also lowercase
+  `unc`) to `\\server\share\...`; leaves plain drive paths, relative paths and
+  non-verbatim UNC paths unchanged. Compiled on every platform, with four unit
+  tests that run on Linux.
+- `VideoReader::open` and `run_audio_inner` canonicalise as before, then pass
+  the result through `media_foundation_path` before building the `HSTRING`
+  URL. Chosen approach: strip the verbatim prefix (shortest and safe; keeps
+  canonicalisation and the URL reader). No `\\?\` string reaches Media
+  Foundation.
+- Audit: the only Media Foundation source-reader calls in the workspace are
+  those two (`MFCreateSourceReaderFromURL`). There are no
+  `MFCreateSourceReaderFromByteStream`, `MFCreateSourceReaderFromMediaSource`,
+  `MFCreateSourceResolver`, `IMFByteStream` or file-URL builder call sites.
+  The PR #5 (`v1.1/web-and-native-gaps`) wrappers `fe_video::VideoClip` and
+  `fe_video::AudioPlayer` call `VideoReader::open` and `VideoAudio::start`, so
+  they get the fix when both branches are merged; `crates/fe-video/src/media.rs`
+  on that branch has no URL code of its own.
+- WASAPI in `audio_player.rs` selects an endpoint through the device
+  enumerator; no path is passed to WASAPI.
+- `crates/fe-host/src/windows/daemon.rs` `config_key`: its `canonicalize`
+  result only feeds a lower-cased hash for the mutex/event object names. No
+  path is handed downstream or to Media Foundation/WASAPI, so it is unchanged
+  (this also keeps the object names stable).
+- Limit: a path longer than the legacy 260-character limit that needs the
+  verbatim form for file access is not handled specially; Media Foundation
+  receives the plain form. Normal library paths are far below that.
+
+**Version and artifacts.** Workspace version `1.0.0` → `1.0.1` (`Cargo.toml`,
+`Cargo.lock`, UI footer in `crates/fe-ui/src/pages.rs`); the ten UI screenshots
+in `docs/screenshots/` were regenerated with the 1.0.1 binary. Linux release
+built with `cargo build --release -p fe-cli`; Windows release built for
+`x86_64-pc-windows-gnu` with the portable llvm-mingw 23.1 toolchain
+(`x86_64-w64-mingw32-clang` linker, `x86_64-w64-mingw32-ar`). Both stripped and
+copied to `dist/`.
+
+| Artifact | Bytes | SHA-256 |
+| --- | --- | --- |
+| `dist/rustpaper-v1.0.1-linux-x86_64` | 10,579,312 | `832bcdc8e8808773d6f3bb8793fb1ab7b58beed1c2ff4cd694c43db5dc3d41f1` |
+| `dist/rustpaper-v1.0.1-windows-x86_64.exe` | 20,005,376 | `fbac428d0b4210e70f3d785e886a169392f54b26051ca906431a2d8ad4860ad9` |
+
+**Gate (workspace, on this branch).** `cargo test --workspace --no-fail-fast`:
+**442 passed, 0 failed** (fe-audio 15, fe-cli 21 = 17 unit + 4 integration,
+fe-core 66, fe-host 39, fe-pkg 21, fe-scene 56, fe-ui 56, fe-video 47,
+fe-web 121); `cargo clippy --workspace --all-targets -- -D warnings` exit 0
+(Cargo manifest `unused_dependencies` warnings for Windows-only deps only);
+`cargo check --workspace --all-targets` for `x86_64-pc-windows-gnu` and
+`x86_64-pc-windows-msvc` both exit 0.
+
+**Not checked.** The fix and the 1.0.1 Windows exe were not run on Windows
+(compile-checked only).

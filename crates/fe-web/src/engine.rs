@@ -10,7 +10,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use boa_engine::{Context, Finalize, JsString, JsValue, NativeFunction, Source, Trace};
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::context::ContextBuilder;
+use boa_engine::module::{Module, ModuleLoader, Referrer};
+use boa_engine::{
+    Context, Finalize, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source, Trace,
+};
 use serde_json::{json, Value};
 use tiny_skia::{IntSize, Pixmap};
 
@@ -18,11 +23,11 @@ use crate::animation::{
     any_animation_running, apply_animation_layer, Keyframes, Stylesheet, TransitionState,
 };
 use crate::canvas::{Canvas, ImageAsset, MAX_CANVAS_DIMENSION};
-use crate::css::{compute_styles, parse_stylesheet_full, ComputedStyle};
+use crate::css::{compute_styles, parse_stylesheet_full, ComputedStyle, Display};
 use crate::webgl::GlContext;
 use crate::html::{Dom, NodeId, NodeKind};
 use crate::prelude::PRELUDE_JS;
-use crate::render::{normalize_url, RenderCtx};
+use crate::render::{media_frame_key, normalize_url, RenderCtx};
 use crate::{WebError, WebOptions};
 
 /// Decoded images larger than this are skipped to keep memory bounded.
@@ -35,6 +40,8 @@ const MAX_IMAGES: usize = 256;
 /// Total memory budget for canvas backing stores and canvas count.
 const MAX_CANVAS_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CANVASES: usize = 256;
+/// Maximum number of live `<video>`/`<audio>` elements with decoded state.
+const MAX_MEDIA_ELEMENTS: usize = 64;
 
 /// One laid-out hit-test rectangle: the node and its `(x, y, width, height)`.
 type LayoutRect = (NodeId, (f32, f32, f32, f32));
@@ -95,6 +102,160 @@ struct HostState {
     loaded_font_faces: HashSet<String>,
     /// WebGL contexts keyed by canvas id.
     gl: HashMap<u32, GlContext>,
+    /// Decoded media sources for `<video>`/`<audio>` elements.
+    media: HashMap<NodeId, MediaEntry>,
+    /// Audio render handles for media elements (Windows Media Foundation /
+    /// WASAPI path; compile-checked only in the Linux build environment).
+    #[cfg(windows)]
+    media_audio: HashMap<NodeId, fe_video::AudioPlayer>,
+}
+
+/// Decoded source behind one `<video>`/`<audio>` element.
+enum MediaSource {
+    /// Animated GIF decoded through `fe_video::load_gif`.
+    Gif(fe_video::GifClip),
+    /// Still image or poster already stored in `images`.
+    Static {
+        #[allow(dead_code)]
+        image_id: u32,
+    },
+    /// Media Foundation video clip (Windows only).
+    #[cfg(windows)]
+    Video {
+        clip: fe_video::VideoClip,
+        last_ms: Option<u64>,
+    },
+}
+
+/// Decoded media state for one element.
+struct MediaEntry {
+    source: MediaSource,
+    width: u32,
+    height: u32,
+    /// Last time requested by page script (milliseconds).
+    last_request_ms: u64,
+    /// Index of the last GIF frame shown.
+    last_frame_index: Option<usize>,
+    /// Image id owned by this element for decoded video/GIF frames.
+    frame_image_id: Option<u32>,
+    /// Bytes charged to the image budget for `frame_image_id`.
+    frame_bytes: usize,
+}
+
+/// Result of asking a media entry for the frame at a given time.
+enum FramePoll {
+    /// Nothing new to decode (static source or the same frame is already shown).
+    Unchanged,
+    /// Decoded a new frame.
+    Decoded {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        index: Option<usize>,
+    },
+}
+
+/// Resolves a local media `src`/`poster` attribute strictly: only relative
+/// paths that stay inside the wallpaper folder are accepted. Network URLs,
+/// `data:`/`file:` URLs, absolute paths, drive prefixes and `..` segments that
+/// would escape the folder are rejected (not clamped like image URLs).
+fn resolve_local_media(folder: &Path, raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+    {
+        return None;
+    }
+    if raw.contains(':') {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in normalized.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    resolve_asset(folder, &parts.join("/"))
+}
+
+fn is_still_image_name(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "bmp")
+}
+
+/// Asks a media entry for the frame shown at `time_ms`. Static sources and
+/// repeated requests for the same time/frame report [`FramePoll::Unchanged`].
+fn poll_media_entry(entry: &mut MediaEntry, time_ms: u64) -> FramePoll {
+    match &mut entry.source {
+        MediaSource::Static { .. } => {
+            entry.last_request_ms = time_ms;
+            FramePoll::Unchanged
+        }
+        MediaSource::Gif(clip) => {
+            if entry.last_request_ms == time_ms && entry.frame_image_id.is_some() {
+                return FramePoll::Unchanged;
+            }
+            entry.last_request_ms = time_ms;
+            let idx = clip.frame_at(time_ms).unwrap_or(0);
+            if entry.last_frame_index == Some(idx) && entry.frame_image_id.is_some() {
+                return FramePoll::Unchanged;
+            }
+            match clip.frames.get(idx) {
+                Some(frame) => FramePoll::Decoded {
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: frame.rgba.clone(),
+                    index: Some(idx),
+                },
+                None => FramePoll::Unchanged,
+            }
+        }
+        #[cfg(windows)]
+        MediaSource::Video { clip, last_ms } => {
+            if entry.last_request_ms == time_ms
+                && entry.frame_image_id.is_some()
+                && *last_ms == Some(time_ms)
+            {
+                return FramePoll::Unchanged;
+            }
+            entry.last_request_ms = time_ms;
+            match clip.frame_at(time_ms) {
+                Ok(Some(frame)) => {
+                    *last_ms = Some(time_ms);
+                    FramePoll::Decoded {
+                        width: frame.width,
+                        height: frame.height,
+                        rgba: frame.rgba,
+                        index: Some(0),
+                    }
+                }
+                Ok(None) => {
+                    *last_ms = Some(time_ms);
+                    FramePoll::Unchanged
+                }
+                Err(err) => {
+                    log::warn!("fe-web: video frame decode failed at {time_ms} ms: {err}");
+                    FramePoll::Unchanged
+                }
+            }
+        }
+    }
 }
 
 fn node_id(req: &Value, key: &str) -> Option<NodeId> {
@@ -285,6 +446,9 @@ impl HostState {
             css_animating: false,
             loaded_font_faces: HashSet::new(),
             gl: HashMap::new(),
+            media: HashMap::new(),
+            #[cfg(windows)]
+            media_audio: HashMap::new(),
         }
     }
 
@@ -538,7 +702,8 @@ impl HostState {
                 }
             }
             self.keyframes = sheet.keyframes;
-            let new_base = compute_styles(&self.dom, &sheet.rules, self.viewport);
+            let mut new_base = compute_styles(&self.dom, &sheet.rules, self.viewport);
+            self.hide_audio_styles(&mut new_base);
             self.transitions
                 .on_base_change(&self.base_styles, &new_base, self.now_ms);
             self.base_styles = new_base;
@@ -547,7 +712,7 @@ impl HostState {
         }
         if self.styles_stale || (self.css_animating && self.styles_time != self.now_ms) {
             let vp = (self.viewport.0 as f32, self.viewport.1 as f32);
-            let (styles, animating) = apply_animation_layer(
+            let (mut styles, animating) = apply_animation_layer(
                 &self.base_styles,
                 &self.keyframes,
                 &mut self.transitions,
@@ -555,6 +720,7 @@ impl HostState {
                 16.0,
                 vp,
             );
+            self.hide_audio_styles(&mut styles);
             self.styles = styles;
             self.styles_time = self.now_ms;
             self.styles_stale = false;
@@ -634,6 +800,282 @@ impl HostState {
         crate::render::render_page(&ctx)
     }
 
+    /// `<audio>` elements have no visual box: force `display: none` so they
+    /// never take space in block, flex or grid layout.
+    fn hide_audio_styles(&self, styles: &mut [Option<ComputedStyle>]) {
+        for (id, slot) in styles.iter_mut().enumerate() {
+            if self.dom.tag(id) == Some("audio") {
+                if let Some(style) = slot {
+                    style.display = Display::None;
+                }
+            }
+        }
+    }
+
+    /// Releases the decoded state and frame image of one media node.
+    fn release_media_node(&mut self, node: NodeId) {
+        self.resolved_images.remove(&media_frame_key(node));
+        if let Some(entry) = self.media.remove(&node) {
+            if let Some(id) = entry.frame_image_id {
+                self.images.remove(&id);
+                self.image_bytes = self.image_bytes.saturating_sub(entry.frame_bytes);
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.media_audio.remove(&node);
+        }
+    }
+
+    /// Loads a local `<video>`/`<audio>` source. GIFs and still images use the
+    /// cross-platform decode paths (`fe_video::load_gif` and the `image`
+    /// crate); other video files use the Media Foundation clip on Windows.
+    /// A local poster image is shown when the source cannot be decoded.
+    fn media_load(&mut self, node: NodeId, src: &str, poster: &str) -> Value {
+        self.release_media_node(node);
+        if !(0..self.dom.nodes.len()).contains(&node) {
+            return json!({ "ok": false });
+        }
+        if self.media.len() >= MAX_MEDIA_ELEMENTS {
+            log::warn!("fe-web: media element limit ({MAX_MEDIA_ELEMENTS}) reached; skipping {src}");
+            return json!({ "ok": false });
+        }
+        let Some(path) = resolve_local_media(&self.folder, src) else {
+            log::warn!("fe-web: media source is remote, absolute, escaping or missing: {src}");
+            return json!({ "ok": false });
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rel = path
+            .strip_prefix(&self.folder)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| src.to_string());
+        let poster_id = if poster.trim().is_empty() {
+            None
+        } else {
+            self.load_image(poster).map(|(id, _, _)| id)
+        };
+
+        if ext == "gif" {
+            match fe_video::load_gif(&path) {
+                Ok(clip) if !clip.frames.is_empty() => {
+                    let (w, h) = (clip.frames[0].width, clip.frames[0].height);
+                    let duration_ms = clip.total_ms;
+                    self.media.insert(
+                        node,
+                        MediaEntry {
+                            source: MediaSource::Gif(clip),
+                            width: w,
+                            height: h,
+                            last_request_ms: u64::MAX,
+                            last_frame_index: None,
+                            frame_image_id: None,
+                            frame_bytes: 0,
+                        },
+                    );
+                    self.media_frame(node, 0);
+                    return json!({ "ok": true, "w": w, "h": h, "duration": duration_ms, "kind": "gif" });
+                }
+                Ok(_) => log::warn!("fe-web: GIF {src} contains no frames"),
+                Err(err) => log::warn!("fe-web: cannot decode GIF {src}: {err}"),
+            }
+        } else if is_still_image_name(&ext) {
+            if let Some((id, w, h)) = self.load_image(&rel) {
+                self.resolved_images.insert(media_frame_key(node), id);
+                self.media.insert(
+                    node,
+                    MediaEntry {
+                        source: MediaSource::Static { image_id: id },
+                        width: w,
+                        height: h,
+                        last_request_ms: 0,
+                        last_frame_index: None,
+                        frame_image_id: None,
+                        frame_bytes: 0,
+                    },
+                );
+                return json!({ "ok": true, "w": w, "h": h, "duration": 0, "kind": "image" });
+            }
+        } else {
+            #[cfg(windows)]
+            {
+                match fe_video::VideoClip::open(&path) {
+                    Ok(mut clip) => {
+                        let (w, h) = clip.dimensions();
+                        self.media.insert(
+                            node,
+                            MediaEntry {
+                                source: MediaSource::Video { clip, last_ms: None },
+                                width: w,
+                                height: h,
+                                last_request_ms: u64::MAX,
+                                last_frame_index: None,
+                                frame_image_id: None,
+                                frame_bytes: 0,
+                            },
+                        );
+                        self.media_frame(node, 0);
+                        return json!({ "ok": true, "w": w, "h": h, "duration": 0, "kind": "video" });
+                    }
+                    Err(err) => log::warn!("fe-web: cannot decode video {src}: {err}"),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                log::debug!("fe-web: video {src} needs Windows Media Foundation; using poster or placeholder");
+            }
+        }
+        if let Some(id) = poster_id {
+            if let Some(asset) = self.images.get(&id) {
+                let (w, h) = (asset.pixmap.width(), asset.pixmap.height());
+                self.resolved_images.insert(media_frame_key(node), id);
+                self.media.insert(
+                    node,
+                    MediaEntry {
+                        source: MediaSource::Static { image_id: id },
+                        width: w,
+                        height: h,
+                        last_request_ms: 0,
+                        last_frame_index: None,
+                        frame_image_id: None,
+                        frame_bytes: 0,
+                    },
+                );
+                return json!({ "ok": true, "w": w, "h": h, "duration": 0, "kind": "poster" });
+            }
+        }
+        json!({ "ok": false })
+    }
+
+    /// Decodes and stores the frame for `node` at `time_ms` in the wallpaper
+    /// clock. Returns true when the displayed frame changed.
+    fn media_frame(&mut self, node: NodeId, time_ms: u64) -> bool {
+        let Some(mut entry) = self.media.remove(&node) else {
+            return false;
+        };
+        let poll = poll_media_entry(&mut entry, time_ms);
+        let FramePoll::Decoded {
+            width: w,
+            height: h,
+            rgba,
+            index,
+        } = poll
+        else {
+            self.media.insert(node, entry);
+            return false;
+        };
+        let mut changed = false;
+        if w > 0 && h > 0 && w <= MAX_IMAGE_DIMENSION && h <= MAX_IMAGE_DIMENSION {
+            let bytes = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(4);
+            if let Some(pixmap) = pixmap_from_rgba(w, h, &rgba) {
+                if let Some(id) = entry.frame_image_id {
+                    let new_total = self.image_bytes.saturating_sub(entry.frame_bytes).saturating_add(bytes);
+                    if new_total <= MAX_IMAGE_BYTES {
+                        self.image_bytes = new_total;
+                        self.images.insert(id, ImageAsset { pixmap });
+                        changed = true;
+                    }
+                } else if self.images.len() < MAX_IMAGES
+                    && self.image_bytes.saturating_add(bytes) <= MAX_IMAGE_BYTES
+                {
+                    let id = self.next_image.max(1);
+                    self.next_image = id + 1;
+                    self.images.insert(id, ImageAsset { pixmap });
+                    self.image_bytes = self.image_bytes.saturating_add(bytes);
+                    self.resolved_images.insert(media_frame_key(node), id);
+                    entry.frame_image_id = Some(id);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            entry.width = w;
+            entry.height = h;
+            entry.frame_bytes = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(4);
+            entry.last_frame_index = index;
+            self.repaint = true;
+            self.layout_dirty = true;
+        }
+        self.media.insert(node, entry);
+        changed
+    }
+
+    /// Audio playback via the existing fe-video Media Foundation/WASAPI path
+    /// (Windows only; compile-checked in this environment).
+    #[cfg(windows)]
+    fn media_audio_op(&mut self, req: &Value) -> Value {
+        let Some(node) = node_id(req, "node") else {
+            return json!(false);
+        };
+        let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let volume = arg_f32(req, "volume").clamp(0.0, 1.0);
+        let muted = req.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
+        match action {
+            "play" | "seek" => {
+                let src = req.get("src").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(path) = resolve_local_media(&self.folder, src) else {
+                    return json!(false);
+                };
+                let start_ms = req.get("t").and_then(|v| v.as_u64()).unwrap_or(0);
+                self.media_audio.remove(&node);
+                match fe_video::AudioPlayer::play(&path, volume, muted, start_ms) {
+                    Ok(player) => {
+                        self.media_audio.insert(node, player);
+                        json!(true)
+                    }
+                    Err(err) => {
+                        log::debug!("fe-web: audio playback unavailable: {err}");
+                        json!(false)
+                    }
+                }
+            }
+            "pause" => {
+                if let Some(player) = self.media_audio.get_mut(&node) {
+                    player.set_paused(true);
+                    json!(true)
+                } else {
+                    json!(false)
+                }
+            }
+            "resume" => {
+                if let Some(player) = self.media_audio.get_mut(&node) {
+                    player.set_paused(false);
+                    json!(true)
+                } else {
+                    json!(false)
+                }
+            }
+            "volume" => {
+                if let Some(player) = self.media_audio.get_mut(&node) {
+                    player.set_muted(muted);
+                    player.set_volume(volume);
+                    json!(true)
+                } else {
+                    json!(false)
+                }
+            }
+            "stop" => {
+                self.media_audio.remove(&node);
+                json!(true)
+            }
+            _ => json!(false),
+        }
+    }
+
+    /// Non-Windows builds have no audio render path for media elements; the
+    /// element state machine in the page stays fully functional.
+    #[cfg(not(windows))]
+    fn media_audio_op(&mut self, _req: &Value) -> Value {
+        json!(false)
+    }
+
     fn op(&mut self, req: Value) -> Value {
         let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
         match op {
@@ -648,6 +1090,22 @@ impl HostState {
                 }
                 Value::Null
             }
+            "mediaLoad" => {
+                let Some(node) = node_id(&req, "node") else {
+                    return json!({ "ok": false });
+                };
+                let src = req.get("src").and_then(|v| v.as_str()).unwrap_or("");
+                let poster = req.get("poster").and_then(|v| v.as_str()).unwrap_or("");
+                self.media_load(node, src, poster)
+            }
+            "mediaFrame" => {
+                let Some(node) = node_id(&req, "node") else {
+                    return json!(false);
+                };
+                let t = req.get("t").and_then(|v| v.as_u64()).unwrap_or(0);
+                json!(self.media_frame(node, t))
+            }
+            "mediaAudio" => self.media_audio_op(&req),
             "query" => {
                 let sel = req.get("sel").and_then(|v| v.as_str()).unwrap_or("");
                 let root_req = node_id(&req, "root").unwrap_or(0);
@@ -1087,6 +1545,144 @@ fn eval_script(ctx: &mut Context, name: &str, code: &str) -> Result<(), String> 
     }
 }
 
+/// Loads local ES modules for `<script type="module">` and `import` statements.
+///
+/// Only relative specifiers (`./x.js`, `../lib/x.js`) are accepted. Every
+/// resolved path must stay inside `root` after canonicalisation, so network
+/// URLs, absolute paths, bare package names and escaping symlinks are rejected.
+/// Modules are cached by canonical path (each module is parsed once) and the
+/// cache lets cyclic imports resolve to the already-parsed module.
+struct WebModuleLoader {
+    root: PathBuf,
+    /// Directory of the entry page; inline modules resolve `./` imports here.
+    entry_dir: PathBuf,
+    cache: RefCell<HashMap<PathBuf, Module>>,
+}
+
+impl WebModuleLoader {
+    fn new(root: PathBuf, entry_dir: PathBuf) -> Self {
+        Self {
+            root,
+            entry_dir,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Resolves a relative module specifier against the importing module's file
+    /// (or the entry page directory for inline modules). Unlike image URLs,
+    /// an escaping `..` is rejected instead of being clamped to the folder.
+    fn resolve(&self, referrer: Option<&Path>, spec: &str) -> Result<PathBuf, String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Err("empty module specifier".to_string());
+        }
+        let relative = spec.starts_with("./") || spec.starts_with("../");
+        if !relative {
+            return Err(format!(
+                "module specifier '{spec}' is not a relative local path (only ./ and ../ imports are supported)"
+            ));
+        }
+        if spec.contains('\\') || spec.contains(':') || spec.contains('\0') {
+            return Err(format!("invalid module specifier '{spec}'"));
+        }
+        let base = referrer
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.entry_dir.clone());
+        let rel_base = base
+            .strip_prefix(&self.root)
+            .map_err(|_| format!("module base for '{spec}' is outside the wallpaper folder"))?;
+        let mut parts: Vec<String> = Vec::new();
+        for comp in rel_base.components() {
+            if let Component::Normal(s) = comp {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+        }
+        for part in spec.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Err(format!("module specifier '{spec}' escapes the wallpaper folder"));
+                    }
+                }
+                other => parts.push(other.to_string()),
+            }
+        }
+        let rel = parts.join("/");
+        if rel.is_empty() {
+            return Err(format!("invalid module specifier '{spec}'"));
+        }
+        resolve_asset(&self.root, &rel)
+            .ok_or_else(|| format!("module '{spec}' is missing or outside the wallpaper folder"))
+    }
+
+    /// Reads, parses and caches a module file (or returns the cached module).
+    fn load_file(&self, path: &Path, context: &mut Context) -> JsResult<Module> {
+        if let Some(module) = self.cache.borrow().get(path) {
+            return Ok(module.clone());
+        }
+        let source = Source::from_filepath(path).map_err(|err| {
+            JsNativeError::typ().with_message(format!("cannot read module {}: {err}", path.display()))
+        })?;
+        let module = Module::parse(source, None, context).map_err(|err| {
+            JsNativeError::syntax()
+                .with_message(format!("cannot parse module {}", path.display()))
+                .with_cause(err)
+        })?;
+        self.cache.borrow_mut().insert(path.to_path_buf(), module.clone());
+        Ok(module)
+    }
+
+    fn load_specifier(&self, referrer: Option<&Path>, spec: &str, context: &mut Context) -> JsResult<Module> {
+        let path = self
+            .resolve(referrer, spec)
+            .map_err(|msg| JsNativeError::typ().with_message(msg))?;
+        self.load_file(&path, context)
+    }
+}
+
+impl ModuleLoader for WebModuleLoader {
+    fn load_imported_module(
+        &self,
+        referrer: Referrer,
+        specifier: JsString,
+        finish_load: Box<dyn FnOnce(JsResult<Module>, &mut Context)>,
+        context: &mut Context,
+    ) {
+        let spec = specifier.to_std_string_escaped();
+        let result = self.load_specifier(referrer.path(), &spec, context);
+        finish_load(result, context);
+    }
+}
+
+/// Links and evaluates a parsed module, turning a rejected promise into a
+/// readable error string. Module scripts run deferred, so a module that never
+/// settles (for example because it uses top-level await) is reported as an
+/// error instead of hanging.
+fn eval_module(ctx: &mut Context, name: &str, module: Module) -> Result<(), String> {
+    let promise = module.load_link_evaluate(ctx);
+    for _ in 0..16 {
+        if !matches!(promise.state(), PromiseState::Pending) {
+            break;
+        }
+        ctx.run_jobs();
+    }
+    match promise.state() {
+        PromiseState::Fulfilled(_) => Ok(()),
+        PromiseState::Rejected(value) => {
+            let detail = value
+                .to_string(ctx)
+                .map(|s| s.to_std_string_escaped())
+                .unwrap_or_else(|_| "module evaluation failed".to_string());
+            Err(format!("{name}: {detail}"))
+        }
+        PromiseState::Pending => Err(format!(
+            "{name}: module did not finish evaluating (top-level await is not supported)"
+        )),
+    }
+}
+
 /// A running web wallpaper: Boa context, DOM mirror, styles, canvases and
 /// decoded images.
 pub struct WebEngine {
@@ -1110,8 +1706,13 @@ impl WebEngine {
         let html = std::fs::read_to_string(&entry)?;
         let dom = Dom::parse(&html);
         let host = Rc::new(RefCell::new(HostState::new(folder.clone(), viewport, dom)));
+        let entry_dir = entry.parent().map(Path::to_path_buf).unwrap_or_else(|| folder.clone());
+        let module_loader = Rc::new(WebModuleLoader::new(folder.clone(), entry_dir));
 
-        let mut context = Context::default();
+        let mut context = ContextBuilder::default()
+            .module_loader(module_loader.clone())
+            .build()
+            .map_err(|e| WebError::Render(format!("cannot create script context: {e}")))?;
         // Guard against runaway loops and deep recursion in page scripts.
         context.runtime_limits_mut().set_loop_iteration_limit(50_000_000);
         context.runtime_limits_mut().set_recursion_limit(400);
@@ -1163,29 +1764,65 @@ impl WebEngine {
 
         engine.eval_named("compatibility bridge", crate::bridge::bridge_script().to_string());
 
-        // Page scripts, in document order.
+        // Page scripts in document order: classic scripts first (they are
+        // parser-blocking in a browser), then deferred `<script type="module">`
+        // scripts, which run before DOMContentLoaded/load.
         let scripts = {
             let h = engine.host.borrow();
-            h.dom.collect_scripts()
+            h.dom.collect_script_tags()
         };
         let mut index = 0usize;
-        for (is_inline, content) in scripts {
+        for tag in scripts.iter().filter(|t| !t.is_module) {
             index += 1;
-            if is_inline {
-                engine.eval_named(&format!("inline script #{index}"), content);
+            if tag.inline {
+                engine.eval_named(&format!("inline script #{index}"), tag.content.clone());
             } else {
-                let norm = normalize_url(&content);
+                let norm = normalize_url(&tag.content);
                 let Some(path) = resolve_asset(&folder, &norm) else {
                     engine.errors += 1;
-                    log::warn!("fe-web: script is missing or outside the wallpaper folder: {content}");
+                    log::warn!("fe-web: script is missing or outside the wallpaper folder: {}", tag.content);
                     continue;
                 };
                 match std::fs::read_to_string(&path) {
-                    Ok(code) => engine.eval_named(&format!("script {content}"), code),
+                    Ok(code) => engine.eval_named(&format!("script {}", tag.content), code),
                     Err(e) => {
                         engine.errors += 1;
-                        log::warn!("fe-web: cannot read script {content}: {e}");
+                        log::warn!("fe-web: cannot read script {}: {e}", tag.content);
                     }
+                }
+            }
+        }
+        for tag in scripts.iter().filter(|t| t.is_module) {
+            index += 1;
+            let name = if tag.inline {
+                format!("inline module #{index}")
+            } else {
+                format!("module {}", tag.content)
+            };
+            let parsed = if tag.inline {
+                Module::parse(Source::from_bytes(tag.content.as_str()), None, &mut engine.context)
+                    .map_err(|e| format!("{name}: {e}"))
+            } else {
+                let norm = normalize_url(&tag.content);
+                match resolve_asset(&folder, &norm) {
+                    Some(path) => module_loader
+                        .load_file(&path, &mut engine.context)
+                        .map_err(|e| format!("{name}: {e}")),
+                    None => Err(format!(
+                        "{name}: script is missing or outside the wallpaper folder"
+                    )),
+                }
+            };
+            match parsed {
+                Ok(module) => {
+                    if let Err(err) = eval_module(&mut engine.context, &name, module) {
+                        engine.errors += 1;
+                        log::warn!("fe-web: {err}");
+                    }
+                }
+                Err(err) => {
+                    engine.errors += 1;
+                    log::warn!("fe-web: {err}");
                 }
             }
         }
@@ -2445,4 +3082,792 @@ mod tests {
             let _ = img.save(out);
         }
     }
+    #[test]
+    fn grid_layout_auto_placement_spans_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #101010; }
+              #grid { display: grid; width: 400px; height: 200px; grid-template-columns: 100px 1fr 2fr; grid-template-rows: 60px 1fr; gap: 10px 20px; }
+              #a { background: #ff0000; grid-column: 1 / span 2; }
+              #b { background: #00ff00; }
+              #c { background: #0000ff; width: 20px; height: 20px; justify-self: center; align-self: center; }
+              #d { background: #ffff00; height: 30px; grid-column: 1 / 4; }
+            </style></head><body><div id="grid"><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div></div></body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (600, 400))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        let red = pixel(&pixmap, 20, 20);
+        assert!(red[0] > 200 && red[1] < 40, "a spans columns 1-2 (red): {red:?}");
+        let red2 = pixel(&pixmap, 150, 20);
+        assert!(red2[0] > 200 && red2[1] < 40, "a covers the 1fr column: {red2:?}");
+        let green = pixel(&pixmap, 250, 20);
+        assert!(green[1] > 200 && green[0] < 40, "b auto-places in column 3: {green:?}");
+        // A spanning item covers the gap between its own tracks, but the gap
+        // between column 2 (ends at ~206.7) and column 3 (starts at ~226.7)
+        // stays empty.
+        let col_gap = pixel(&pixmap, 215, 20);
+        assert!(
+            col_gap[0] < 40 && col_gap[1] < 40 && col_gap[2] < 40,
+            "column gap stays empty: {col_gap:?}"
+        );
+        let row_gap = pixel(&pixmap, 150, 65);
+        assert!(
+            row_gap[0] < 40 && row_gap[1] < 40 && row_gap[2] < 40,
+            "row gap stays empty: {row_gap:?}"
+        );
+        let blue = pixel(&pixmap, 50, 115);
+        assert!(
+            blue[2] > 200 && blue[0] < 40 && blue[1] < 40,
+            "c is centered in row 2 column 1 (90px fr row): {blue:?}"
+        );
+        let around_c = pixel(&pixmap, 10, 115);
+        assert!(
+            around_c[0] < 40 && around_c[2] < 40,
+            "c does not stretch across its cell: {around_c:?}"
+        );
+        let yellow = pixel(&pixmap, 150, 185);
+        assert!(
+            yellow[0] > 200 && yellow[1] > 200 && yellow[2] < 40,
+            "d lands in the implicit row below the template: {yellow:?}"
+        );
+    }
+
+    #[test]
+    fn grid_alignment_content_and_items() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #101010; }
+              #g1 { display: grid; width: 300px; height: 100px; grid-template-columns: 50px 50px; grid-template-rows: 20px; justify-content: space-between; align-content: center; align-items: center; }
+              #g1 .i { height: 20px; background: #ff8800; }
+              #g2 { display: grid; position: absolute; left: 0; top: 120px; width: 200px; height: 100px; grid-template-columns: 40px; grid-template-rows: 20px; justify-content: center; align-content: end; justify-items: end; align-items: start; }
+              #x { width: 10px; height: 10px; background: #00ccff; }
+            </style></head><body>
+              <div id="g1"><div class="i" id="i1"></div><div class="i" id="i2"></div></div>
+              <div id="g2"><div id="x"></div></div>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (400, 300))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        // g1: two 50px tracks with space-between -> x 0..50 and 250..300;
+        // the 20px row is centred vertically -> y 40..60.
+        let a = pixel(&pixmap, 25, 50);
+        assert!(a[0] > 200 && a[1] > 100 && a[2] < 60, "space-between first track: {a:?}");
+        let b = pixel(&pixmap, 275, 50);
+        assert!(b[0] > 200 && b[1] > 100 && b[2] < 60, "space-between second track: {b:?}");
+        let middle = pixel(&pixmap, 150, 50);
+        assert!(middle[0] < 60 && middle[1] < 60, "space between the tracks: {middle:?}");
+        let above = pixel(&pixmap, 25, 20);
+        assert!(above[0] < 60 && above[1] < 60, "align-content centers the row: {above:?}");
+        // g2 at y 120: 40px column centred -> x 80..120; 20px row at the
+        // bottom -> y 200..220; item is end-aligned (x 110..120) and
+        // start-aligned (y 200..210).
+        let cyan = pixel(&pixmap, 115, 205);
+        assert!(cyan[2] > 200 && cyan[1] > 150 && cyan[0] < 60, "justify-items end: {cyan:?}");
+        let left = pixel(&pixmap, 85, 205);
+        assert!(left[0] < 60 && left[2] < 60, "item shrinks inside the cell: {left:?}");
+        let below = pixel(&pixmap, 115, 215);
+        assert!(below[0] < 60 && below[2] < 60, "align-items start keeps the item at the top: {below:?}");
+    }
+
+    #[test]
+    fn grid_auto_rows_and_content_height() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #101010; }
+              #g { display: grid; width: 200px; grid-template-columns: 1fr 1fr; gap: 10px; }
+              .cell { height: 40px; background: #e04040; }
+            </style></head><body><div id="g"><div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div></div>
+            <div id="info"></div>
+            <script>var r = document.getElementById('g').getBoundingClientRect();
+              document.getElementById('info').textContent = String(Math.round(r.height));</script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (320, 240))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "90", "two auto rows of 40px plus a 10px gap");
+        let pixmap = engine.render();
+        let first = pixel(&pixmap, 10, 10);
+        assert!(first[0] > 180 && first[1] < 90, "first auto row: {first:?}");
+        let gap = pixel(&pixmap, 10, 45);
+        assert!(gap[0] < 60 && gap[1] < 60, "row gap: {gap:?}");
+        let second = pixel(&pixmap, 10, 60);
+        assert!(second[0] > 180 && second[1] < 90, "second auto row: {second:?}");
+        let after = pixel(&pixmap, 10, 95);
+        assert!(after[0] < 60 && after[1] < 60, "container ends after the second row: {after:?}");
+    }
+
+    #[test]
+    fn grid_render_writes_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0a0e1a; color: #e8eefc; font-family: sans-serif; }
+              #layout { display: grid; width: 800px; height: 500px; padding: 18px; box-sizing: border-box; grid-template-columns: 200px 1fr 1fr; grid-template-rows: 64px 1fr 1fr 56px; gap: 14px; }
+              .card { border-radius: 12px; padding: 14px 16px; }
+              #head { grid-column: 1 / 4; background: linear-gradient(90deg, #ff8a4c, #ff4f8b); color: #14101f; font-size: 26px; font-weight: bold; padding: 12px 20px; border-radius: 12px; }
+              #side { grid-column: 1; grid-row: 2 / 4; background: #151d38; font-size: 15px; }
+              #a { grid-column: 2; grid-row: 2; background: #1b2a5e; }
+              #b { grid-column: 3; grid-row: 2; background: #14364a; }
+              #c { grid-column: 2; grid-row: 3; background: #2a1b4e; justify-self: center; align-self: center; width: 170px; height: 86px; text-align: center; font-size: 15px; }
+              #d { grid-column: 3; grid-row: 3; background: #1c3a2a; }
+              #foot { grid-column: 1 / 4; background: #111827; color: #9fb2d8; font-size: 14px; padding: 16px 20px; border-radius: 12px; }
+              h3 { margin: 0 0 8px 0; font-size: 18px; }
+              p { margin: 0; color: #b7c6ea; font-size: 13px; }
+            </style></head><body>
+              <div id="layout">
+                <div id="head">CSS GRID &middot; tracks, gaps, spans, alignment</div>
+                <div id="side" class="card"><h3>Sidebar</h3><p>grid-column: 1; grid-row: 2 / 4 &mdash; one cell spanning two rows.</p></div>
+                <div id="a" class="card"><h3>1fr</h3><p>grid-column: 2; grid-row: 2</p></div>
+                <div id="b" class="card"><h3>1fr</h3><p>grid-column: 3; grid-row: 2</p></div>
+                <div id="c" class="card"><h3>centred</h3><p>justify-self / align-self: center</p></div>
+                <div id="d" class="card"><h3>1fr</h3><p>grid-column: 3; grid-row: 3</p></div>
+                <div id="foot">grid-template-columns: 200px 1fr 1fr &middot; grid-template-rows: 64px 1fr 1fr 56px &middot; gap: 14px &middot; header and footer span 1 / 4</div>
+              </div>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (800, 500))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        let header = pixel(&pixmap, 400, 50);
+        assert!(header[0] > 180 && header[1] < 180, "header spans all columns: {header:?}");
+        let side = pixel(&pixmap, 100, 300);
+        assert!(side[2] > 40 && side[0] < 60, "sidebar spans rows 2-3: {side:?}");
+        let centred = pixel(&pixmap, 330, 330);
+        assert!(centred[2] > 60 && centred[0] > 30 && centred[1] < 50, "centred card: {centred:?}");
+        let outside_card = pixel(&pixmap, 250, 275);
+        assert!(outside_card[0] < 40 && outside_card[2] < 60, "card does not fill its cell: {outside_card:?}");
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-grid.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
+    }
+
+    #[test]
+    fn woff_font_face_renders_and_writes_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttf = include_bytes!("../../../assets/fonts/SpaceGrotesk-Bold.ttf");
+        write(dir.path(), "fonts/custom.woff", &crate::fonts::make_woff_for_test(ttf));
+        let page = br##"<!doctype html><html><head><style>
+              @font-face { font-family: "Woff Display"; src: url("fonts/custom.woff"); }
+              html, body { margin: 0; background: #0b1020; color: #e8eefc; font-family: sans-serif; }
+              body { padding: 34px; }
+              #title { font-family: "Woff Display", sans-serif; font-size: 62px; font-weight: 400; color: #ffb37a; line-height: 1.05; }
+              #sub { font-size: 21px; margin-top: 12px; color: #9fb2d8; }
+              #tag { display: inline-block; margin-top: 24px; padding: 10px 16px; border-radius: 10px; background: #16213f; font-size: 16px; color: #cfe0ff; }
+            </style></head><body>
+              <div id="title">WOFF Font</div>
+              <div id="sub">Rendered from a local WOFF 1.0 @font-face file</div>
+              <div id="tag">zlib tables rebuilt into sfnt &middot; no system fonts &middot; no WebView2</div>
+            </body></html>"##;
+        write(dir.path(), "index.html", page);
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (800, 360))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let pixmap = engine.render();
+        // Text pixels exist in the title area.
+        let lit = (60u32..340).flat_map(|x| (40u32..110).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixel(&pixmap, x, y);
+                p[0] > 120 && p[1] > 60
+            })
+            .count();
+        assert!(lit > 400, "WOFF title text should be visible, got {lit} lit pixels");
+        // The same page with a missing family falls back to the built-in face:
+        // the rendered title area must differ, proving the WOFF was used.
+        let fallback_page = String::from_utf8(page.to_vec()).unwrap().replace("Woff Display", "Missing Family");
+        let dir2 = tempfile::tempdir().unwrap();
+        write(dir2.path(), "index.html", fallback_page.as_bytes());
+        let mut fallback =
+            WebEngine::new(dir2.path(), Path::new("index.html"), &WebOptions::default(), (800, 360))
+                .unwrap();
+        let fallback_pixmap = fallback.render();
+        let mut differing = 0;
+        for x in 60..340 {
+            for y in 40..110 {
+                if pixel(&pixmap, x, y) != pixel(&fallback_pixmap, x, y) {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 150, "WOFF glyphs must differ from the fallback face, differing={differing}");
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-fonts.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
+    }
+
+    #[test]
+    fn es_modules_import_export_order_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="out"></div>
+              <script>
+                window.__order = ['classic'];
+                document.addEventListener('DOMContentLoaded', function () { window.__order.push('dcl'); });
+                window.addEventListener('load', function () {
+                  window.__order.push('load');
+                  var o = document.getElementById('out');
+                  o.textContent += ' | order=' + window.__order.join(',') + ' loads=' + window.__mathLoads + '/' + window.__tagLoads;
+                });
+              </script>
+              <script type="module" src="main.js"></script>
+              <script type="module">
+                import { tag } from './lib/tag.js';
+                window.__order.push('inline-module');
+                var o = document.getElementById('out');
+                o.textContent += ' ' + tag();
+              </script>
+            </body></html>"##,
+        );
+        write(
+            dir.path(),
+            "main.js",
+            br##"import config, { add, PI as pi } from './lib/math.js';
+import * as ns from './lib/math.js';
+import { tag } from './lib/tag.js';
+import { reexported } from './lib/reexport.js';
+window.__order.push('module');
+var out = document.getElementById('out');
+out.textContent = 'sum=' + add(2, 3) + ' pi=' + pi.toFixed(2) + ' cfg=' + config.name + ' ns=' + ns.add(1, 1) + ' re=' + reexported(2, 3);"##,
+        );
+        write(
+            dir.path(),
+            "lib/math.js",
+            br##"window.__mathLoads = (window.__mathLoads || 0) + 1;
+export default { name: 'cfg' };
+export function add(a, b) { return a + b; }
+export const PI = 3.14159;"##,
+        );
+        write(
+            dir.path(),
+            "lib/tag.js",
+            br##"import { add } from './math.js';
+window.__tagLoads = (window.__tagLoads || 0) + 1;
+export function tag() { return 'tag-' + add(1, 1); }"##,
+        );
+        write(
+            dir.path(),
+            "lib/reexport.js",
+            br##"export { add as reexported } from './math.js';"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (400, 100)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(
+            engine.dom_summary(),
+            "sum=5 pi=3.14 cfg=cfg ns=2 re=5 tag-2 | order=classic,module,inline-module,dcl,load loads=1/1",
+            "default/named/namespace/re-export imports work, modules run in order, and each module loads once"
+        );
+    }
+
+    #[test]
+    fn es_modules_cycles_and_local_only_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><body><div id="out"></div>
+              <script type="module" src="main.js"></script></body></html>"##,
+        );
+        write(
+            dir.path(),
+            "main.js",
+            br##"import { getB, a } from './a.js';
+import { getA, b } from './b.js';
+document.getElementById('out').textContent = a + b + getB() + getA();"##,
+        );
+        write(
+            dir.path(),
+            "a.js",
+            br##"import { b } from './b.js';
+export const a = 'A';
+export function getB() { return b; }"##,
+        );
+        write(
+            dir.path(),
+            "b.js",
+            br##"import { a } from './a.js';
+export const b = 'B';
+export function getA() { return a; }"##,
+        );
+        let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 60)).unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "ABBA", "circular imports settle without hanging");
+
+        // Network URLs, absolute paths, bare specifiers, data: URLs, escaping
+        // paths and missing files are all rejected before the module body runs.
+        let bad_specs = [
+            "http://example.com/x.js",
+            "https://example.com/x.js",
+            "//cdn.example.com/x.js",
+            "/etc/x.js",
+            "../escape.js",
+            "lib.js",
+            "data:text/javascript,export const x = 1;",
+            "./missing.js",
+        ];
+        for spec in bad_specs {
+            let dir = tempfile::tempdir().unwrap();
+            write(
+                dir.path(),
+                "index.html",
+                format!(
+                    "<!doctype html><html><body><div id=\"out\">start</div><script type=\"module\">import {{ x }} from '{spec}'; document.getElementById('out').textContent = 'RAN';</script></body></html>"
+                )
+                .as_bytes(),
+            );
+            let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 60)).unwrap();
+            assert!(engine.errors() >= 1, "specifier {spec} must be rejected");
+            assert_eq!(engine.dom_summary(), "start", "module body must not run for {spec}");
+        }
+
+        // A symlink inside the folder that resolves outside is rejected too.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            write(outside.path(), "secret.js", b"export const x = 1;");
+            let dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path().join("secret.js"), dir.path().join("link.js")).unwrap();
+            write(
+                dir.path(),
+                "index.html",
+                br##"<!doctype html><html><body><div id="out">start</div>
+                  <script type="module">import { x } from './link.js'; document.getElementById('out').textContent = 'RAN';</script></body></html>"##,
+            );
+            let engine = WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 60)).unwrap();
+            assert!(engine.errors() >= 1, "escaping symlink must be rejected");
+            assert_eq!(engine.dom_summary(), "start");
+        }
+    }
+
+    #[test]
+    fn renders_web_modules_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: linear-gradient(150deg, #070b16 0%, #101a38 55%, #1e1440 100%); color: #e8eefc; font-family: sans-serif; }
+              #wrap { position: absolute; left: 40px; top: 30px; right: 40px; }
+              #title { font-size: 44px; font-weight: bold; color: #ffb27a; }
+              #sub { font-size: 19px; color: #9fb2d8; margin-top: 6px; }
+              #card { margin-top: 18px; padding: 14px 22px; border-radius: 14px; background: rgba(10, 16, 32, 0.8); border: 1px solid rgba(120, 160, 255, 0.3); }
+              .row { display: block; font-size: 20px; color: #dbe6ff; padding: 5px 0; }
+              .ok { color: #7ef2b0; }
+              #foot { position: absolute; left: 40px; bottom: 24px; font-size: 16px; color: #8ea4cc; }
+            </style></head><body>
+              <div id="wrap">
+                <div id="title">ES MODULES</div>
+                <div id="sub">local import / export with a per-page module cache</div>
+                <div id="card"></div>
+              </div>
+              <div id="foot">RustPaper web engine - ./ and ../ relative imports only - no network</div>
+              <script type="module" src="./app.js"></script>
+            </body></html>"##,
+        );
+        write(
+            dir.path(),
+            "app.js",
+            br##"import settings, { add } from './lib/math.js';
+import { badge } from './lib/reexport.js';
+import * as ns from './lib/math.js';
+import './lib/side.js';
+var card = document.getElementById('card');
+var items = [
+  ['default import\u2003', 'settings.name = ' + settings.name],
+  ['named import\u2003', 'add(20, 22) = ' + add(20, 22)],
+  ['namespace import', 'ns.multiply(6, 7) = ' + ns.multiply(6, 7)],
+  ['re-export\u2003', 'badge(11, 31) = ' + badge(11, 31)],
+  ['side-effect import', window.__sideLoaded ? 'side.js ran once' : 'missing'],
+  ['module cache\u2003', 'math.js loads: ' + window.__mathLoads]
+];
+for (var i = 0; i < items.length; i++) {
+  var row = document.createElement('div');
+  row.className = 'row ok';
+  row.textContent = 'OK   ' + items[i][0] + '  ' + items[i][1];
+  card.appendChild(row);
+}"##,
+        );
+        write(
+            dir.path(),
+            "lib/math.js",
+            br##"window.__mathLoads = (window.__mathLoads || 0) + 1;
+export default { name: 'night-drift' };
+export function add(a, b) { return a + b; }
+export function multiply(a, b) { return a * b; }"##,
+        );
+        write(
+            dir.path(),
+            "lib/side.js",
+            br##"window.__sideLoaded = true;"##,
+        );
+        write(
+            dir.path(),
+            "lib/reexport.js",
+            br##"export { add as badge } from './math.js';"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (800, 420))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let summary = engine.dom_summary();
+        assert!(summary.contains("add(20, 22) = 42"), "summary: {summary}");
+        assert!(summary.contains("math.js loads: 1"), "summary: {summary}");
+        let pixmap = engine.render();
+        assert_eq!((pixmap.width(), pixmap.height()), (800, 420));
+        // The title and the first module-written row must be painted.
+        let title = pixel(&pixmap, 46, 52);
+        assert!(title[0] > 200 && title[1] > 100, "orange title pixels: {title:?}");
+        let mut green = 0;
+        for x in 60..740 {
+            for y in 150..340 {
+                let p = pixel(&pixmap, x, y);
+                if p[1] > 170 && p[0] < 170 && p[2] < 200 {
+                    green += 1;
+                }
+            }
+        }
+        assert!(green > 500, "green module rows must be painted, green={green}");
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-modules.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
+    }
+
+
+    fn write_test_gif(path: &Path, frames: &[(u8, u8, u8, u32)]) {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = GifEncoder::new(file);
+        for (r, g, b, delay_ms) in frames {
+            let image = RgbaImage::from_pixel(16, 12, Rgba([*r, *g, *b, 255]));
+            let frame = Frame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(*delay_ms, 1));
+            encoder.encode_frame(frame).unwrap();
+        }
+    }
+
+    #[test]
+    fn video_element_gif_playback_loop_pause_and_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_gif(&dir.path().join("clip.gif"), &[(230, 40, 40, 200), (30, 80, 230, 200)]);
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; background: #000; }
+              #v { position: absolute; left: 10px; top: 5px; width: 64px; height: 48px; object-fit: fill; }
+              #out { position: absolute; left: 10px; top: 60px; font-size: 10px; color: #fff; }
+            </style></head><body>
+              <video id="v" src="clip.gif"></video>
+              <div id="out"></div>
+              <script>
+                var v = document.getElementById('v');
+                window.__log = [];
+                v.addEventListener('play', function () { window.__log.push('play'); });
+                v.addEventListener('pause', function () { window.__log.push('pause'); });
+                v.addEventListener('ended', function () {
+                  window.__log.push('ended');
+                  document.getElementById('out').textContent = 'ENDED t=' + v.currentTime.toFixed(2) + ' paused=' + v.paused + ' ended=' + v.ended + ' log=' + window.__log.join(',');
+                });
+                var r = v.getBoundingClientRect();
+                document.getElementById('out').textContent = 'dur=' + v.duration.toFixed(2) + ' paused=' + v.paused + ' rect=' + Math.round(r.width) + 'x' + Math.round(r.height) + '@' + Math.round(r.left) + ',' + Math.round(r.top);
+                setTimeout(function () { v.play(); }, 10);
+                setTimeout(function () { v.pause(); }, 250);
+                setTimeout(function () { v.loop = true; v.play(); }, 500);
+                setTimeout(function () { v.loop = false; }, 800);
+              </script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 120))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(engine.dom_summary(), "dur=0.40 paused=true rect=64x48@10,5");
+        let first = engine.render();
+        let p = pixel(&first, 20, 15);
+        assert!(p[0] > 180 && p[2] < 90, "initial GIF frame is red: {p:?}");
+        engine.frame(0.0);
+        engine.frame(10.0);
+        engine.frame(210.0);
+        let blue = engine.render();
+        let p = pixel(&blue, 20, 15);
+        assert!(p[2] > 180 && p[0] < 90, "GIF advanced to the blue frame at 0.2s: {p:?}");
+        engine.frame(250.0);
+        engine.frame(400.0);
+        let paused = engine.render();
+        let p = pixel(&paused, 20, 15);
+        assert!(p[2] > 180 && p[0] < 90, "paused frame stays blue: {p:?}");
+        engine.frame(500.0);
+        engine.frame(690.0);
+        engine.frame(720.0);
+        let looped = engine.render();
+        let p = pixel(&looped, 20, 15);
+        assert!(p[0] > 180 && p[2] < 90, "looping GIF wraps back to the red frame: {p:?}");
+        engine.frame(800.0);
+        engine.frame(1250.0);
+        let summary = engine.dom_summary();
+        assert!(
+            summary.contains("ENDED t=0.40 paused=true ended=true log=play,pause,play,ended"),
+            "summary: {summary}"
+        );
+        // The video element is laid out as a replaced box at its absolute position.
+        let mut h = engine.host.borrow_mut();
+        let vid = h.dom.query_selector(h.dom.root, "#v").unwrap();
+        let rect = h.op(json!({ "op": "rect", "id": vid }));
+        assert_eq!(rect, json!([10.0, 5.0, 64.0, 48.0]));
+    }
+
+    #[test]
+    fn audio_element_state_machine_volume_and_no_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_gif(&dir.path().join("clip.gif"), &[(200, 200, 40, 400)]);
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; background: #000; font-size: 10px; color: #fff; }
+              #box { width: 40px; height: 20px; background: #0f0; }
+            </style></head><body>
+              <audio id="a" src="clip.gif"></audio>
+              <div id="box"></div>
+              <div id="out"></div>
+              <script>
+                var a = document.getElementById('a');
+                window.__alog = [];
+                a.addEventListener('play', function () { window.__alog.push('play'); });
+                a.addEventListener('pause', function () { window.__alog.push('pause'); });
+                a.addEventListener('ended', function () { window.__alog.push('ended'); });
+                a.muted = true;
+                a.volume = 5;
+                var clamped = a.volume;
+                a.volume = 0.6;
+                var r = a.getBoundingClientRect();
+                var b = document.getElementById('box').getBoundingClientRect();
+                var display = getComputedStyle(a).display;
+                document.getElementById('out').textContent = 'muted=' + a.muted + ' vol=' + a.volume.toFixed(2) + ' clamped=' + clamped + ' audio=' + Math.round(r.width) + 'x' + Math.round(r.height) + ' display=' + display + ' box=' + Math.round(b.top) + ',' + Math.round(b.width);
+                setTimeout(function () { a.muted = false; a.loop = true; a.play(); }, 20);
+                setTimeout(function () {
+                  document.getElementById('out').textContent += ' state=' + (a.paused ? 'paused' : 'playing') + ',' + (a.ended ? 'ended' : 'rolling') + ',t=' + a.currentTime.toFixed(2) + ',muted=' + a.muted + ',log=' + window.__alog.join(',');
+                }, 440);
+              </script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 100))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        assert_eq!(
+            engine.dom_summary(),
+            "muted=true vol=0.60 clamped=1 audio=0x0 display=none box=0,40"
+        );
+        engine.frame(0.0);
+        engine.frame(20.0);
+        engine.frame(230.0);
+        engine.frame(430.0);
+        engine.frame(440.0);
+        // At 430 ms the 0.41 s position wraps around the 0.40 s clip (loop);
+        // the timer at 440 ms reads t=0.01 s while still playing.
+        let summary = engine.dom_summary();
+        assert!(
+            summary.contains("state=playing,rolling,t=0.01,muted=false,log=play"),
+            "summary: {summary}"
+        );
+    }
+
+    #[test]
+    fn media_sources_are_local_only_and_poster_fallback_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "poster.png", &tiny_png());
+        write(dir.path(), "movie.mp4", b"not a real video file");
+        write_test_gif(&dir.path().join("clip.gif"), &[(10, 200, 10, 200)]);
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; background: #000; }
+              video { display: block; width: 40px; height: 30px; object-fit: fill; }
+              #out { font-size: 10px; color: #fff; }
+            </style></head><body>
+              <video id="remote" src="http://example.com/x.gif"></video>
+              <video id="escape" src="../outside.gif"></video>
+              <video id="abs" src="/abs.gif"></video>
+              <video id="data" src="data:image/gif;base64,AAAA"></video>
+              <audio id="audio" src="https://example.com/a.mp3"></audio>
+              <video id="poster" src="movie.mp4" poster="poster.png"></video>
+              <div id="out"></div>
+              <script>
+                var ids = ['remote', 'escape', 'abs', 'data', 'audio'];
+                var parts = [];
+                for (var i = 0; i < ids.length; i++) {
+                  var el = document.getElementById(ids[i]);
+                  parts.push(ids[i] + ':' + (el.error ? 'err' : 'ok') + '/' + el.paused + '/' + (el.duration || 0));
+                }
+                var p = document.getElementById('poster');
+                parts.push('poster:' + (p.error ? 'err' : 'ok') + '/' + p.duration);
+                document.getElementById('out').textContent = parts.join(' ');
+              </script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (200, 170))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        let summary = engine.dom_summary();
+        assert_eq!(
+            summary,
+            "remote:err/true/0 escape:err/true/0 abs:err/true/0 data:err/true/0 audio:err/true/0 poster:ok/0"
+        );
+        let pixmap = engine.render();
+        // poster.png is a 2x2 image: red left column, blue right column.
+        // The four rejected videos and the hidden audio take no image, the
+        // poster box is the last 40x30 box at y=120..150.
+        let red = pixel(&pixmap, 5, 130);
+        assert!(red[0] > 180 && red[2] < 90, "poster left half red: {red:?}");
+        let blue = pixel(&pixmap, 35, 130);
+        assert!(blue[2] > 180 && blue[0] < 90, "poster right half blue: {blue:?}");
+    }
+
+    #[test]
+    fn renders_web_media_snapshot() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let file = std::fs::File::create(dir.path().join("clip.gif")).unwrap();
+            let mut encoder = GifEncoder::new(file);
+            let mut warm = RgbaImage::new(64, 36);
+            let mut cool = RgbaImage::new(64, 36);
+            for y in 0..36u32 {
+                for x in 0..64u32 {
+                    let r = 255u8.saturating_sub((x * 2) as u8);
+                    let g = 90u8.saturating_add((x * 2) as u8);
+                    let b = 40u8.saturating_add((x) as u8);
+                    warm.put_pixel(x, y, Rgba([r, g, b, 255]));
+                    cool.put_pixel(x, y, Rgba([30 + x as u8, 160 + (y * 2) as u8, 240, 255]));
+                }
+            }
+            encoder
+                .encode_frame(Frame::from_parts(warm, 0, 0, Delay::from_numer_denom_ms(300, 1)))
+                .unwrap();
+            encoder
+                .encode_frame(Frame::from_parts(cool, 0, 0, Delay::from_numer_denom_ms(300, 1)))
+                .unwrap();
+        }
+        write(
+            dir.path(),
+            "index.html",
+            br##"<!doctype html><html><head><style>
+              html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: linear-gradient(150deg, #070b16 0%, #101a38 55%, #1e1440 100%); color: #e8eefc; font-family: sans-serif; }
+              #title { position: absolute; left: 40px; top: 24px; font-size: 42px; font-weight: bold; color: #ffb27a; }
+              #sub { position: absolute; left: 40px; top: 78px; font-size: 18px; color: #9fb2d8; }
+              #v { position: absolute; left: 40px; top: 118px; width: 480px; height: 270px; border-radius: 14px; border: 2px solid rgba(120, 160, 255, 0.4); object-fit: cover; background: #000; }
+              #side { position: absolute; left: 552px; top: 118px; width: 210px; padding: 14px 18px; border-radius: 14px; background: rgba(10, 16, 32, 0.82); border: 1px solid rgba(120, 160, 255, 0.3); font-size: 17px; color: #dbe6ff; }
+              #side div { display: block; padding: 4px 0; }
+              #cap { position: absolute; left: 40px; bottom: 26px; font-size: 17px; color: #8ea4cc; }
+            </style></head><body>
+              <div id="title">MEDIA ELEMENTS</div>
+              <div id="sub">local video and audio elements using the existing fe-video decode paths</div>
+              <video id="v" src="clip.gif" muted></video>
+              <div id="side"></div>
+              <div id="cap"></div>
+              <script>
+                var v = document.getElementById('v');
+                v.muted = true;
+                v.loop = true;
+                v.play();
+                var side = document.getElementById('side');
+                function row(t) { var d = document.createElement('div'); d.textContent = t; side.appendChild(d); }
+                row('src: clip.gif');
+                row('duration: ' + v.duration.toFixed(2) + ' s');
+                row('loop: ' + (v.loop ? 'on' : 'off'));
+                row('muted: ' + (v.muted ? 'true' : 'false'));
+                row('volume: ' + v.volume.toFixed(1));
+                row('audio element: hidden');
+                var caps = document.getElementById('cap');
+                function tick() {
+                  caps.textContent = 'decoded frame at t=' + v.currentTime.toFixed(2) + ' s / ' + v.duration.toFixed(2) + ' s  -  fe-video GIF decode path on CPU';
+                  requestAnimationFrame(tick);
+                }
+                requestAnimationFrame(tick);
+              </script>
+            </body></html>"##,
+        );
+        let mut engine =
+            WebEngine::new(dir.path(), Path::new("index.html"), &WebOptions::default(), (800, 450))
+                .unwrap();
+        assert_eq!(engine.errors(), 0);
+        engine.frame(0.0);
+        engine.frame(150.0);
+        engine.frame(160.0);
+        let summary = engine.dom_summary();
+        assert!(summary.contains("duration: 0.60 s"), "summary: {summary}");
+        assert!(summary.contains("t=0.15 s / 0.60 s"), "summary: {summary}");
+        let pixmap = engine.render();
+        assert_eq!((pixmap.width(), pixmap.height()), (800, 450));
+        let frame_px = pixel(&pixmap, 40 + 240, 118 + 135);
+        assert!(frame_px[0] > 170 && frame_px[2] < 160, "warm GIF frame visible: {frame_px:?}");
+        let mut orange = 0;
+        for x in 30..70 {
+            for y in 30..70 {
+                let p = pixel(&pixmap, x, y);
+                if p[0] > 200 && p[1] > 100 && p[2] < 160 {
+                    orange += 1;
+                }
+            }
+        }
+        assert!(orange > 100, "orange title pixels: {orange}");
+        if let Some(img) =
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/screenshots/web-media.png");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = img.save(out);
+        }
+    }
+
 }

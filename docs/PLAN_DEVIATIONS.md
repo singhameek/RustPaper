@@ -228,3 +228,120 @@ no branch-protection or repo-setting changes).
 - Audio playback-device (loopback) listing is not exposed in CLI/UI.
 - Scene X/Y rotation and true 3D are parsed/stored but not rendered.
 - No installer, code signing, auto-update or CI workflow.
+
+## v1.1 pass (unreleased, branch `v1.1/web-and-native-gaps`)
+
+Branch cut from `main` (`1628102`, v1.0.0). Version stays `1.0.0`; no release is
+made from this pass. It closes the gaps a desktop user meets first.
+
+**1. No console window on Windows (`fe-cli`, commit `bb1f8e3`)**
+
+- `crates/fe-cli/src/main.rs` is now a Windows GUI-subsystem binary
+  (`#![cfg_attr(windows, windows_subsystem = "windows")]`), so double-clicking
+  `rustpaper.exe` opens no console window.
+- **Approach chosen:** one GUI-subsystem binary that attaches to the parent
+  console (`AttachConsole(ATTACH_PARENT_PROCESS)`) for every terminal task
+  (all CLI subcommands, `--version`/`-V`, `--help`/`-h`, `--snapshot`, `--daemon`,
+  `run`, and `--console`) and takes `--console` to allocate a console
+  (`AllocConsole`) when there is no parent console. **Why:** a second
+  `rustpaper-cli` executable would double the build and confuse which binary to
+  run; with console attach the existing `rustpaper <subcommand>` commands keep
+  working from a terminal and normal double-click stays quiet. Redirected
+  pipes are left alone; missing `CONIN$`/`CONOUT$` handles are reopened only
+  when needed.
+- **Logging:** new `src/logfile.rs` writes `<data folder>/logs/rustpaper.log`
+  (`%APPDATA%\RustPaper\logs\rustpaper.log` on Windows; `RUSTPAPER_HOME` works).
+  Each session appends a timestamped header; before a session passes 1 MiB the
+  file rotates `rustpaper.log` → `.1` → `.2` (two backups kept). It installs a
+  `log::Log` file logger (replacing `env_logger`, removed from the workspace).
+  In GUI mode on Windows, stdout and stderr point at the log file; in console
+  mode they stay on the terminal. `doctor` prints `Log file:` and
+  `doctor --json` includes `log_file`. Non-Windows stdout is never redirected
+  (tests and `--snapshot` rely on it), but the log file is still written.
+- Tests: launch-mode classification, log rotation/session tests, and CLI
+  integration tests for `--version`, log file content, doctor text/JSON and
+  `--console`. Windows console attach/redirect is **compile-checked only**.
+
+**2. Web engine (`fe-web`, commits `3b91051`, `f2c6fd8`; additive `fe-video` API)**
+
+- **CSS grid:** real `display: grid`/`inline-grid`; `grid-template-columns/rows`
+  with px, %, fr, auto, `minmax()` and `repeat()`; `gap`/`row-gap`/`column-gap`;
+  `grid-column`/`grid-row` (start/end/span, `-1` end line) and simple
+  `grid-area`; row-major auto-placement with spans; `justify-items`,
+  `align-items`, `justify-self`, `align-self`, `justify-content`,
+  `align-content`. Not implemented: `auto-fit`/`auto-fill`, named lines/areas,
+  `subgrid`, `grid-auto-flow: column/dense`, `order`, `fit-content()`/
+  `min-content`/`max-content` (treated as `auto`). Proof:
+  `docs/screenshots/web-grid.png`.
+- **WOFF fonts:** WOFF 1.0 decoding (zlib tables via `flate2`, which was already
+  in the lockfile/offline cache; sfnt rebuild with sorted tables, 4-byte
+  alignment, checksums and `head.checkSumAdjustment`). TTF/OTF unchanged.
+  **WOFF2 is blocked and rejected with a warning:** no Brotli/WOFF2
+  decompressor crate is in the offline cargo cache, WOFF2 also needs glyf/loca
+  transform reconstruction, and there are no real WOFF2 fixtures to verify
+  against. Proof: `docs/screenshots/web-fonts.png`.
+- **ES modules:** `<script type="module">` inline and `src`, with `import`/
+  `export` (default, named, aliases, namespace, re-exports, side-effect
+  imports, cycles) through Boa 0.19's module loader. Only relative local paths
+  inside the wallpaper folder resolve; network, absolute, `data:`/`file:`,
+  bare specifiers and escaping/escaping-symlink paths are rejected before the
+  module runs. Modules are cached once and run deferred after classic scripts,
+  before `DOMContentLoaded`/`load`. Not implemented: dynamic `import()`,
+  import attributes, top-level await (reported as an error). Proof:
+  `docs/screenshots/web-modules.png`.
+- **`<video>` and `<audio>` elements:** local `src` only; `loop`, `paused`,
+  `muted`, `volume` (0..=1), `autoplay`, `currentTime`, `ended`, `poster`,
+  `play()`/`pause()`/`load()`, events `play`/`playing`/`pause`/`ended`/
+  `timeupdate`, `new Audio()`. `<video>` is a replaced box with the existing
+  object-fit painting; `<audio>` is always hidden and takes no layout space.
+  Decode paths are **reused, not replaced**: animated GIF frames and still
+  images go through `fe-video`'s existing `load_gif`/image path on every
+  platform; real video files (mp4/webm/mov/m4v/avi/wmv) and audio output go
+  through a new additive public `fe_video::VideoClip`/`AudioPlayer` wrapping
+  the existing Media Foundation `VideoReader` and MF→WASAPI audio thread on
+  Windows only (compile-checked only). Windows video `duration` reports 0.
+  Proof: `docs/screenshots/web-media.png` (GIF frame at t=0.15 s in a
+  `<video>` box).
+
+**3. GPU scene effects (`fe-scene`, commit `9423702`)**
+
+- `wgpu_runner.rs` now renders `bloom` (bright pass + blur + additive glow),
+  `blur` (separable Gaussian), `twist` (swirl UV) and `wave` (sine UV) in WGSL
+  passes on an offscreen target for layers that list them, then composites back
+  into the frame. `pulse`, `tint`, `shake`, timelines, audio bands and custom
+  shaders are unchanged.
+- New `src/effects.rs` holds the pure parameter maths mirroring `cpu.rs`
+  (blur radius/kernel, bright-pass, twist/wave params and UVs, chain parser,
+  uniform builders) and the WGSL sources. `src/cpu.rs` was **not touched**, so
+  the CPU fallback/preview output is byte-for-byte identical.
+- Deliberate GPU/CPU differences documented in code: GPU runs in premultiplied
+  linear light vs CPU straight-alpha sRGB; bloom/blur are Gaussian rather than
+  box; patch origin uses integer pixel bounds.
+- Headless verification: a test validates all nine WGSL shader modules with
+  `naga` 0.20 (`parse_str` + `Validator::validate`) and confirms naga rejects
+  syntax and type errors. Real GPU pipeline creation and rendered effect output
+  were **not verified** (no GPU adapter or display in this VM).
+
+**4. `.tex`: skipped** as instructed; `.tex` textures still produce a warning
+and are skipped.
+
+**Gate (workspace, after `f2c6fd8` + docs):** `cargo test --workspace
+--no-fail-fast` **472 passed, 0 failed** (fe-audio 15, fe-cli 30 = 24 unit + 6
+integration, fe-core 66, fe-host 39, fe-pkg 21, fe-scene 66, fe-ui 56,
+fe-video 43, fe-web 136); `cargo clippy --workspace --all-targets -- -D
+warnings` exit 0 (only Cargo `unused_dependencies` manifest warnings for
+Windows-only deps); `cargo check --workspace --all-targets` for
+`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc` both exit 0. Four new
+headless screenshots viewed: `web-grid.png`, `web-fonts.png`,
+`web-modules.png`, `web-media.png`. `target/` kept; disk 12 GB used / 4.0 GB
+free.
+
+**Still not done / limits after v1.1**
+
+- No Windows runtime: Windows console attach/log redirect, MF/WASAPI media in
+  web elements, all earlier Windows host/engine code remain compile-checked
+  only. `cmd.exe` does not wait for GUI-subsystem programs.
+- GPU scene effect passes validated with naga only; not run on a GPU adapter.
+- WOFF2 blocked (see above). `.tex` unsupported. Grid limits listed above.
+- WebGL remains a CPU subset; app capture is GDI `BitBlt`; no installer, code
+  signing, auto-update or CI.

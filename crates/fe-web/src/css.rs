@@ -1298,6 +1298,8 @@ pub enum Display {
     Inline,
     InlineBlock,
     Flex,
+    Grid,
+    InlineGrid,
     None,
 }
 
@@ -1338,6 +1340,41 @@ pub enum AlignItems {
     Start,
     Center,
     End,
+}
+
+/// One track of a grid template (`grid-template-columns` / `-rows`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    Px(f32),
+    Percent(f32),
+    /// Flexible track: a share of the leftover space (`1fr`).
+    Fr(f32),
+    /// Sized from the content of the items in the track.
+    Auto,
+    MinMax(Box<GridTrack>, Box<GridTrack>),
+}
+
+/// One edge of a grid item placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridLine {
+    Auto,
+    /// 1-based grid line; negative counts from the end (`-1` = last line).
+    Line(i32),
+    /// Number of tracks spanned (`span 2`).
+    Span(u32),
+}
+
+/// `grid-column` / `grid-row` placement: a start and an end line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridPlacement {
+    pub start: GridLine,
+    pub end: GridLine,
+}
+
+impl Default for GridPlacement {
+    fn default() -> Self {
+        Self { start: GridLine::Auto, end: GridLine::Auto }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1497,6 +1534,21 @@ pub struct ComputedStyle {
     pub flex_basis: Option<Length>,
     pub flex_wrap: bool,
     pub gap: f32,
+    /// Grid row and column gaps (pixels). `gap` also holds the row gap for
+    /// the flex layout code.
+    pub row_gap: f32,
+    pub column_gap: f32,
+    pub grid_template_columns: Vec<GridTrack>,
+    pub grid_template_rows: Vec<GridTrack>,
+    /// Grid inline-axis item alignment (`justify-items`).
+    pub justify_items: AlignItems,
+    /// Grid item self-alignment (`align-self` / `justify-self`); `None` is `auto`.
+    pub align_self: Option<AlignItems>,
+    pub justify_self: Option<AlignItems>,
+    /// Grid block-axis track distribution (`align-content`).
+    pub align_content: Justify,
+    pub grid_column: GridPlacement,
+    pub grid_row: GridPlacement,
     pub z_index: i32,
     /// First family named in `font-family`, lower-cased, when it is a custom
     /// (`@font-face`) or named family; `None` uses the built-in faces.
@@ -1553,6 +1605,16 @@ impl Default for ComputedStyle {
             flex_basis: None,
             flex_wrap: false,
             gap: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            justify_items: AlignItems::Stretch,
+            align_self: None,
+            justify_self: None,
+            align_content: Justify::Start,
+            grid_column: GridPlacement::default(),
+            grid_row: GridPlacement::default(),
             z_index: 0,
             font_family: None,
             animations: Vec::new(),
@@ -2734,6 +2796,170 @@ fn parse_border_shorthand(
 
 /// Applies a set of declarations to `style`. `root_font_size` and `viewport`
 /// provide the units context. `current_color` is used for `currentColor`.
+fn parse_justify_keyword(lower: &str) -> Justify {
+    match lower.trim() {
+        "center" => Justify::Center,
+        "flex-end" | "end" | "right" => Justify::End,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        _ => Justify::Start,
+    }
+}
+
+fn parse_align_keyword(lower: &str) -> Option<AlignItems> {
+    Some(match lower.trim() {
+        "center" => AlignItems::Center,
+        "flex-start" | "start" | "left" | "self-start" => AlignItems::Start,
+        "flex-end" | "end" | "right" | "self-end" => AlignItems::End,
+        "stretch" | "normal" | "auto" => AlignItems::Stretch,
+        _ => return None,
+    })
+}
+
+/// Parses one grid line value: `auto`, a 1-based line number (negative counts
+/// from the end) or `span n`. Unknown values become `auto`.
+pub fn parse_grid_line(input: &str) -> GridLine {
+    let s = input.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "auto" {
+        return GridLine::Auto;
+    }
+    if let Some(rest) = s.strip_prefix("span") {
+        let n = rest.trim().parse::<i32>().unwrap_or(1).clamp(1, 64) as u32;
+        return GridLine::Span(n);
+    }
+    if let Ok(n) = s.parse::<i32>() {
+        if n == 0 {
+            return GridLine::Auto;
+        }
+        return GridLine::Line(n.clamp(-64, 64));
+    }
+    GridLine::Auto
+}
+
+fn normalize_placement(start: GridLine, end: GridLine) -> GridPlacement {
+    match (start, end) {
+        (GridLine::Span(n), GridLine::Auto) | (GridLine::Span(n), GridLine::Span(_)) => {
+            GridPlacement { start: GridLine::Auto, end: GridLine::Span(n) }
+        }
+        (s, e) => GridPlacement { start: s, end: e },
+    }
+}
+
+/// Parses `grid-column` / `grid-row`: `start / end` (or one value).
+pub fn parse_grid_placement(input: &str) -> GridPlacement {
+    let parts: Vec<&str> = input
+        .split('/')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => GridPlacement::default(),
+        [one] => normalize_placement(parse_grid_line(one), GridLine::Auto),
+        [a, b, ..] => normalize_placement(parse_grid_line(a), parse_grid_line(b)),
+    }
+}
+
+/// Parses a `grid-template-columns` / `grid-template-rows` value into tracks.
+/// Supports px, %, other resolved lengths, `fr`, `auto`, `minmax(a, b)` and
+/// `repeat(n, ...)`; caps the list at 64 tracks.
+pub fn parse_grid_tracks(
+    value: &str,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> Vec<GridTrack> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" {
+        return Vec::new();
+    }
+    let ctx = LengthCtx {
+        percent: None,
+        font_size,
+        root_font_size,
+        vw: viewport.0,
+        vh: viewport.1,
+    };
+    let mut out = Vec::new();
+    for token in split_value_tokens(&lower) {
+        let token = token.trim();
+        if token.is_empty() || (token.starts_with('[') && token.ends_with(']')) {
+            continue;
+        }
+        append_track_token(token, &ctx, &mut out);
+        if out.len() >= 64 {
+            out.truncate(64);
+            break;
+        }
+    }
+    out
+}
+
+fn append_track_token(token: &str, ctx: &LengthCtx, out: &mut Vec<GridTrack>) {
+    if let Some(inner) = token.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+        let parts = split_top_level_commas(inner);
+        if parts.len() != 2 {
+            return;
+        }
+        let Ok(count) = parts[0].trim().parse::<usize>() else {
+            // `auto-fill` / `auto-fit` are not supported; skip the token.
+            return;
+        };
+        let count = count.clamp(0, 64);
+        let inner_tracks: Vec<GridTrack> = split_value_tokens(&parts[1])
+            .iter()
+            .filter_map(|t| parse_single_track(t, ctx))
+            .collect();
+        if inner_tracks.is_empty() {
+            return;
+        }
+        for _ in 0..count {
+            for t in &inner_tracks {
+                if out.len() >= 64 {
+                    return;
+                }
+                out.push(t.clone());
+            }
+        }
+    } else if let Some(t) = parse_single_track(token, ctx) {
+        out.push(t);
+    }
+}
+
+fn parse_single_track(token: &str, ctx: &LengthCtx) -> Option<GridTrack> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if matches!(t, "auto" | "min-content" | "max-content") {
+        return Some(GridTrack::Auto);
+    }
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+        let parts = split_top_level_commas(inner);
+        if parts.len() != 2 {
+            return None;
+        }
+        let min = parse_single_track(&parts[0], ctx)?;
+        let max = parse_single_track(&parts[1], ctx)?;
+        return Some(GridTrack::MinMax(Box::new(min), Box::new(max)));
+    }
+    if t.starts_with("fit-content(") {
+        return Some(GridTrack::Auto);
+    }
+    if let Some(num) = t.strip_suffix("fr") {
+        let v: f32 = num.trim().parse().ok()?;
+        if v.is_finite() && v >= 0.0 {
+            return Some(GridTrack::Fr(v));
+        }
+        return None;
+    }
+    match Length::parse(t)? {
+        Length::Percent(p) => Some(GridTrack::Percent(p)),
+        Length::Auto => Some(GridTrack::Auto),
+        other => ctx.resolve(other).map(|v| GridTrack::Px(v.max(0.0))),
+    }
+}
+
 pub(crate) fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) {
     // Pass 1: custom properties.
     for decl in decls {
@@ -2826,8 +3052,10 @@ pub(crate) fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration
                 style.display = match lower.as_str() {
                     "block" | "table" | "list-item" | "flow-root" => Display::Block,
                     "inline" | "contents" => Display::Inline,
-                    "inline-block" | "inline-flex" | "inline-grid" => Display::InlineBlock,
-                    "flex" | "grid" => Display::Flex,
+                    "inline-block" | "inline-flex" => Display::InlineBlock,
+                    "flex" => Display::Flex,
+                    "grid" => Display::Grid,
+                    "inline-grid" => Display::InlineGrid,
                     "none" => Display::None,
                     other => {
                         // Unknown display value keeps the previous value.
@@ -3101,22 +3329,22 @@ pub(crate) fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration
                 style.flex_direction = if lower.starts_with("column") { FlexDirection::Column } else { FlexDirection::Row };
             }
             "justify-content" => {
-                style.justify = match lower.as_str() {
-                    "center" => Justify::Center,
-                    "flex-end" | "end" | "right" => Justify::End,
-                    "space-between" => Justify::SpaceBetween,
-                    "space-around" => Justify::SpaceAround,
-                    "space-evenly" => Justify::SpaceEvenly,
-                    _ => Justify::Start,
-                };
+                style.justify = parse_justify_keyword(&lower);
+            }
+            "align-content" => {
+                style.align_content = parse_justify_keyword(&lower);
+            }
+            "justify-items" => {
+                style.justify_items = parse_align_keyword(&lower).unwrap_or(AlignItems::Stretch);
             }
             "align-items" => {
-                style.align_items = match lower.as_str() {
-                    "center" => AlignItems::Center,
-                    "flex-start" | "start" => AlignItems::Start,
-                    "flex-end" | "end" => AlignItems::End,
-                    _ => AlignItems::Stretch,
-                };
+                style.align_items = parse_align_keyword(&lower).unwrap_or(AlignItems::Stretch);
+            }
+            "align-self" => {
+                style.align_self = if lower == "auto" { None } else { parse_align_keyword(&lower) };
+            }
+            "justify-self" => {
+                style.justify_self = if lower == "auto" { None } else { parse_align_keyword(&lower) };
             }
             "flex-grow" => {
                 style.flex_grow = lower.parse::<f32>().unwrap_or(0.0).max(0.0);
@@ -3165,9 +3393,65 @@ pub(crate) fn apply_declarations(style: &mut ComputedStyle, decls: &[Declaration
             "flex-wrap" => style.flex_wrap = lower != "nowrap",
             "gap" | "row-gap" | "column-gap" => {
                 let ctx = LengthCtx { percent: None, font_size: style.font_size, root_font_size, vw: viewport.0, vh: viewport.1 };
-                if let Some(first) = split_value_tokens(&lower).first() {
-                    if let Some(l) = Length::parse(first) {
-                        style.gap = ctx.resolve(l).unwrap_or(0.0).max(0.0);
+                let tokens = split_value_tokens(&lower);
+                let len = |t: &str| Length::parse(t).and_then(|l| ctx.resolve(l)).map(|v| v.max(0.0));
+                let first = tokens.first().and_then(|t| len(t));
+                let second = tokens.get(1).and_then(|t| len(t)).or(first);
+                match decl.name.as_str() {
+                    "row-gap" => {
+                        if let Some(v) = first {
+                            style.row_gap = v;
+                            style.gap = v;
+                        }
+                    }
+                    "column-gap" => {
+                        if let Some(v) = first {
+                            style.column_gap = v;
+                        }
+                    }
+                    _ => {
+                        if let Some(v) = first {
+                            style.gap = v;
+                            style.row_gap = v;
+                            style.column_gap = second.unwrap_or(v);
+                        }
+                    }
+                }
+            }
+            "grid-template-columns" => {
+                style.grid_template_columns = parse_grid_tracks(&lower, style.font_size, root_font_size, viewport);
+            }
+            "grid-template-rows" => {
+                style.grid_template_rows = parse_grid_tracks(&lower, style.font_size, root_font_size, viewport);
+            }
+            "grid-column-start" => style.grid_column.start = parse_grid_line(&lower),
+            "grid-column-end" => style.grid_column.end = parse_grid_line(&lower),
+            "grid-row-start" => style.grid_row.start = parse_grid_line(&lower),
+            "grid-row-end" => style.grid_row.end = parse_grid_line(&lower),
+            "grid-column" => style.grid_column = parse_grid_placement(&lower),
+            "grid-row" => style.grid_row = parse_grid_placement(&lower),
+            "grid-area" => {
+                let parts: Vec<&str> = lower.split('/').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                let line = |i: usize| parts.get(i).map(|s| parse_grid_line(s)).unwrap_or(GridLine::Auto);
+                match parts.len() {
+                    0 => {}
+                    1 => {
+                        let g = line(0);
+                        let p = normalize_placement(g, g);
+                        style.grid_row = p;
+                        style.grid_column = p;
+                    }
+                    2 => {
+                        style.grid_row = normalize_placement(line(0), GridLine::Auto);
+                        style.grid_column = normalize_placement(line(1), GridLine::Auto);
+                    }
+                    3 => {
+                        style.grid_row = normalize_placement(line(0), line(2));
+                        style.grid_column = normalize_placement(line(1), GridLine::Auto);
+                    }
+                    _ => {
+                        style.grid_row = normalize_placement(line(0), line(2));
+                        style.grid_column = normalize_placement(line(1), line(3));
                     }
                 }
             }
@@ -3453,6 +3737,73 @@ mod tests {
         assert_eq!(parse_nth("even"), Some((2, 0)));
         assert_eq!(parse_nth("-n+3"), Some((-1, 3)));
         assert_eq!(parse_nth("4"), Some((0, 4)));
+    }
+
+    #[test]
+    fn grid_properties_parse() {
+        let css = r#"
+            #g { display: grid; grid-template-columns: 80px repeat(2, 1fr) minmax(40px, 20%); grid-template-rows: auto 1fr 25%; gap: 10px 20px; justify-content: space-between; align-content: center; justify-items: end; align-items: start; grid-column: 1 / span 2; grid-row: 2 / 4; }
+            #ig { display: inline-grid; }
+            #a { grid-column: 2; grid-row: span 2; align-self: center; justify-self: stretch; }
+            #b { grid-area: 1 / 2 / 3 / 4; gap: 6px; }
+        "#;
+        let rules = parse_stylesheet(css, (1000.0, 800.0));
+        let dom = Dom::parse("<body><div id='g'><div id='ig'></div><div id='a'></div><div id='b'></div></div></body>");
+        let styles = compute_styles(&dom, &rules, (1000, 800));
+        let g = styles[dom.get_element_by_id("g").unwrap()].as_ref().unwrap();
+        assert_eq!(g.display, Display::Grid);
+        assert_eq!(
+            g.grid_template_columns,
+            vec![
+                GridTrack::Px(80.0),
+                GridTrack::Fr(1.0),
+                GridTrack::Fr(1.0),
+                GridTrack::MinMax(Box::new(GridTrack::Px(40.0)), Box::new(GridTrack::Percent(20.0))),
+            ]
+        );
+        assert_eq!(g.grid_template_rows, vec![GridTrack::Auto, GridTrack::Fr(1.0), GridTrack::Percent(25.0)]);
+        assert_eq!(g.row_gap, 10.0);
+        assert_eq!(g.column_gap, 20.0);
+        assert_eq!(g.gap, 10.0);
+        assert_eq!(g.justify, Justify::SpaceBetween);
+        assert_eq!(g.align_content, Justify::Center);
+        assert_eq!(g.justify_items, AlignItems::End);
+        assert_eq!(g.align_items, AlignItems::Start);
+        assert_eq!(g.grid_column, GridPlacement { start: GridLine::Line(1), end: GridLine::Span(2) });
+        assert_eq!(g.grid_row, GridPlacement { start: GridLine::Line(2), end: GridLine::Line(4) });
+        let ig = styles[dom.get_element_by_id("ig").unwrap()].as_ref().unwrap();
+        assert_eq!(ig.display, Display::InlineGrid);
+        let a = styles[dom.get_element_by_id("a").unwrap()].as_ref().unwrap();
+        assert_eq!(a.grid_column, GridPlacement { start: GridLine::Line(2), end: GridLine::Auto });
+        assert_eq!(a.grid_row, GridPlacement { start: GridLine::Auto, end: GridLine::Span(2) });
+        assert_eq!(a.align_self, Some(AlignItems::Center));
+        assert_eq!(a.justify_self, Some(AlignItems::Stretch));
+        let b = styles[dom.get_element_by_id("b").unwrap()].as_ref().unwrap();
+        assert_eq!(b.grid_row, GridPlacement { start: GridLine::Line(1), end: GridLine::Line(3) });
+        assert_eq!(b.grid_column, GridPlacement { start: GridLine::Line(2), end: GridLine::Line(4) });
+        assert_eq!(b.row_gap, 6.0);
+        assert_eq!(b.column_gap, 6.0);
+        // Negative lines and single-value placements.
+        assert_eq!(parse_grid_line("-1"), GridLine::Line(-1));
+        assert_eq!(parse_grid_line("span 3"), GridLine::Span(3));
+        assert_eq!(parse_grid_line("auto"), GridLine::Auto);
+        assert_eq!(parse_grid_line("junk"), GridLine::Auto);
+        assert_eq!(
+            parse_grid_placement("span 2"),
+            GridPlacement { start: GridLine::Auto, end: GridLine::Span(2) }
+        );
+        let tracks = parse_grid_tracks("10px 2fr auto 50% 1em", 16.0, 16.0, (500.0, 400.0));
+        assert_eq!(
+            tracks,
+            vec![
+                GridTrack::Px(10.0),
+                GridTrack::Fr(2.0),
+                GridTrack::Auto,
+                GridTrack::Percent(50.0),
+                GridTrack::Px(16.0),
+            ]
+        );
+        assert!(parse_grid_tracks("none", 16.0, 16.0, (500.0, 400.0)).is_empty());
     }
 
     #[test]

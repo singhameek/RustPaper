@@ -15,6 +15,7 @@ use fe_core::PlaybackControl;
 mod apps;
 mod audio_resample;
 mod gif;
+mod media;
 mod presenter;
 #[allow(unused_imports)]
 pub(crate) use presenter::cover_uv;
@@ -35,6 +36,7 @@ pub use gif::{
     advance_gif_position, gif_frame_at, load_gif, GifClip, GifFrame, MAX_FRAME_DELAY_MS,
     ZERO_DELAY_REPLACEMENT_MS,
 };
+pub use media::{AudioPlayer, VideoClip, VideoFrame};
 pub use audio_resample::{RateResampler, MAX_RATE, MIN_RATE};
 pub use timeline::{effective_rate, scaled_offset, PlaybackTimeline};
 pub use transform::{

@@ -16,6 +16,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   var state = { now: 0, width: 1280, height: 720, startedAt: 0 };
   var byId = {};
   var canvases = {};
+  var mediaEls = {};
   var doc = null, htmlEl = null, headEl = null, bodyEl = null;
   var timers = {};
   var nextTimerId = 1;
@@ -414,6 +415,19 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     }
     if (this.__tag === 'img' && (name === 'width' || name === 'height') && this.__imgW) {
       // layout reads attributes directly
+    }
+    if (this.__tag === 'video' || this.__tag === 'audio') {
+      if (name === 'src' || name === 'poster') {
+        this.__mediaReload();
+      } else if (name === 'muted') {
+        ensureMedia(this).muted = this.hasAttribute('muted');
+        this.__mediaAudio('volume');
+      } else if (name === 'loop') {
+        ensureMedia(this).loop = this.hasAttribute('loop');
+      } else if (name === 'autoplay') {
+        ensureMedia(this).autoplay = this.hasAttribute('autoplay');
+        if (this.hasAttribute('autoplay') && ensureMedia(this).loaded) this.play();
+      }
     }
   };
   elProto.__loadSrc = function (src) {
@@ -969,16 +983,81 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   defProp(elProto, 'outerHTML', function () { return serializeNode(this); });
   defProp(elProto, 'currentSrc', function () { return this.__attrs.src || ''; });
   defProp(elProto, 'crossOrigin', function () { return null; }, function () {});
-  defProp(elProto, 'volume', function () { return 1; }, function () {});
-  defProp(elProto, 'currentTime', function () { return 0; }, function () {});
-  defProp(elProto, 'loop', function () { return this.hasAttribute('loop'); }, function (v) { if (v) this.setAttribute('loop', ''); else this.removeAttribute('loop'); });
-  defProp(elProto, 'autoplay', function () { return this.hasAttribute('autoplay'); }, function (v) { if (v) this.setAttribute('autoplay', ''); else this.removeAttribute('autoplay'); });
-  defProp(elProto, 'muted', function () { return this.hasAttribute('muted'); }, function (v) { if (v) this.setAttribute('muted', ''); else this.removeAttribute('muted'); });
-  defProp(elProto, 'paused', function () { return true; });
-  elProto.play = function () { return Promise.resolve(); };
-  elProto.pause = function () {};
-  elProto.load = function () {};
-  elProto.canPlayType = function () { return ''; };
+  defProp(elProto, 'volume', function () {
+    return isMediaEl(this) ? ensureMedia(this).volume : 1;
+  }, function (v) {
+    if (!isMediaEl(this)) return;
+    var st = ensureMedia(this);
+    var n = Number(v);
+    st.volume = isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    this.__mediaAudio('volume');
+  });
+  defProp(elProto, 'currentTime', function () {
+    return isMediaEl(this) ? ensureMedia(this).currentTime : 0;
+  }, function (v) {
+    if (!isMediaEl(this)) return;
+    var st = ensureMedia(this);
+    var n = Number(v);
+    if (!isFinite(n) || n < 0) n = 0;
+    if (st.duration > 0 && n > st.duration) n = st.duration;
+    st.currentTime = n;
+    st.ended = false;
+    st.lastTimeupdate = state.now;
+    mediaRequestFrame(this, n * 1000);
+    if (!st.paused) this.__mediaAudio('seek');
+  });
+  defProp(elProto, 'loop', function () { return this.hasAttribute('loop'); }, function (v) {
+    if (v) this.setAttribute('loop', '');
+    else { this.removeAttribute('loop'); if (isMediaEl(this)) ensureMedia(this).loop = false; }
+  });
+  defProp(elProto, 'autoplay', function () { return this.hasAttribute('autoplay'); }, function (v) {
+    if (v) this.setAttribute('autoplay', '');
+    else { this.removeAttribute('autoplay'); if (isMediaEl(this)) ensureMedia(this).autoplay = false; }
+  });
+  defProp(elProto, 'muted', function () { return isMediaEl(this) ? !!ensureMedia(this).muted : this.hasAttribute('muted'); }, function (v) {
+    if (v) {
+      this.setAttribute('muted', '');
+    } else {
+      this.removeAttribute('muted');
+      if (isMediaEl(this)) { ensureMedia(this).muted = false; this.__mediaAudio('volume'); }
+    }
+  });
+  defProp(elProto, 'paused', function () { return isMediaEl(this) ? ensureMedia(this).paused : true; });
+  defProp(elProto, 'ended', function () { return isMediaEl(this) ? ensureMedia(this).ended : false; });
+  defProp(elProto, 'duration', function () { return isMediaEl(this) ? ensureMedia(this).duration : NaN; });
+  defProp(elProto, 'readyState', function () { return isMediaEl(this) ? ensureMedia(this).readyState : 0; });
+  defProp(elProto, 'error', function () {
+    if (!isMediaEl(this)) return null;
+    return ensureMedia(this).error ? { code: 4, message: 'media could not be loaded' } : null;
+  });
+  elProto.play = function () {
+    if (!isMediaEl(this)) return Promise.resolve();
+    var st = ensureMedia(this);
+    if (!st.loaded && !st.error && (this.__attrs.src || '')) this.__mediaReload();
+    if (st.error || !st.loaded) return Promise.resolve();
+    if (!st.paused) return Promise.resolve();
+    st.paused = false;
+    st.ended = false;
+    st.lastNow = state.now;
+    this.__mediaAudio('play');
+    dispatchEventFull(this, new RPEvent('play', {}));
+    dispatchEventFull(this, new RPEvent('playing', {}));
+    return Promise.resolve();
+  };
+  elProto.pause = function () {
+    if (!isMediaEl(this)) return;
+    var st = ensureMedia(this);
+    if (st.paused) return;
+    st.paused = true;
+    this.__mediaAudio('pause');
+    dispatchEventFull(this, new RPEvent('pause', {}));
+  };
+  elProto.load = function () { if (isMediaEl(this)) this.__mediaReload(); };
+  elProto.canPlayType = function (type) {
+    var t = String(type || '').toLowerCase();
+    if (t.indexOf('video/') === 0 || t.indexOf('audio/') === 0) return 'maybe';
+    return '';
+  };
 
   // ---- text nodes ----
   function RPText(id, text) {
@@ -2157,21 +2236,123 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
   };
   G.XMLHttpRequest = XMLHttpRequest;
 
-  function RPAudio(src) {
-    this.__listeners = {};
-    this.src = src || '';
-    this.currentTime = 0; this.duration = 0; this.volume = 1; this.muted = false;
-    this.loop = false; this.autoplay = false; this.paused = true; this.ended = false; this.readyState = 0;
+  // ------------------------------------------------------------------
+  // Media elements (<video>, <audio>, new Audio())
+  // ------------------------------------------------------------------
+  function isMediaEl(el) {
+    return !!(el && el.nodeType === 1 && (el.__tag === 'video' || el.__tag === 'audio'));
   }
-  RPAudio.prototype.play = function () {
-    warnOnce('audio', 'HTMLAudioElement is not supported by the built-in engine');
-    return Promise.resolve();
+  function ensureMedia(el) {
+    if (el.__media) return el.__media;
+    var st = {
+      loaded: false, paused: true, ended: false, currentTime: 0, duration: 0,
+      volume: 1, muted: el.hasAttribute('muted'), loop: el.hasAttribute('loop'),
+      autoplay: el.hasAttribute('autoplay'), error: false, readyState: 0,
+      width: 0, height: 0, kind: '', src: '', lastNow: state.now, lastTimeupdate: 0
+    };
+    el.__media = st;
+    mediaEls[el.__id] = el;
+    return st;
+  }
+  function mediaRequestFrame(el, ms) {
+    var t = Math.round(ms);
+    if (!isFinite(t) || t < 0) t = 0;
+    if (el.__mediaFrameAt === t) return;
+    el.__mediaFrameAt = t;
+    rp({ op: 'mediaFrame', node: el.__id, t: t });
+  }
+  function mediaAdvance(now) {
+    for (var id in mediaEls) {
+      if (!Object.prototype.hasOwnProperty.call(mediaEls, id)) continue;
+      var el = mediaEls[id];
+      var st = el && el.__media;
+      if (!st || !st.loaded || st.error) continue;
+      if (st.paused) { st.lastNow = now; continue; }
+      var dt = (now - st.lastNow) / 1000;
+      if (!(dt > 0)) dt = 0;
+      st.lastNow = now;
+      if (st.duration <= 0) continue;
+      var t = st.currentTime + dt;
+      if (t >= st.duration) {
+        if (st.loop) {
+          t = t % st.duration;
+          st.currentTime = t;
+          st.lastTimeupdate = now;
+          if (el.__tag !== 'audio') mediaRequestFrame(el, t * 1000);
+          el.__mediaAudio('seek');
+          dispatchEventFull(el, new RPEvent('timeupdate', {}));
+          continue;
+        }
+        st.currentTime = st.duration;
+        st.paused = true;
+        st.ended = true;
+        if (el.__tag !== 'audio') mediaRequestFrame(el, st.duration * 1000);
+        el.__mediaAudio('stop');
+        dispatchEventFull(el, new RPEvent('timeupdate', {}));
+        dispatchEventFull(el, new RPEvent('ended', {}));
+        continue;
+      }
+      st.currentTime = t;
+      if (el.__tag !== 'audio') mediaRequestFrame(el, t * 1000);
+      if (now - st.lastTimeupdate >= 250) {
+        st.lastTimeupdate = now;
+        dispatchEventFull(el, new RPEvent('timeupdate', {}));
+      }
+    }
+  }
+  function preloadMedia(node) {
+    if (!node) return;
+    if (node.nodeType === 1 && (node.__tag === 'video' || node.__tag === 'audio') && node.__attrs.src) {
+      node.__mediaReload();
+    }
+    var kids = node.__children || [];
+    for (var i = 0; i < kids.length; i++) preloadMedia(kids[i]);
+  }
+  elProto.__mediaAudio = function (action) {
+    if (this.__tag !== 'video' && this.__tag !== 'audio') return;
+    var st = ensureMedia(this);
+    rp({
+      op: 'mediaAudio', node: this.__id, action: action, src: st.src || '',
+      volume: st.volume, muted: !!st.muted, t: Math.round((st.currentTime || 0) * 1000)
+    });
   };
-  RPAudio.prototype.pause = function () {};
-  RPAudio.prototype.load = function () {};
-  RPAudio.prototype.addEventListener = function () {};
-  RPAudio.prototype.removeEventListener = function () {};
-  RPAudio.prototype.cloneNode = function () { return new RPAudio(this.src); };
+  elProto.__mediaReload = function () {
+    var st = ensureMedia(this);
+    var src = this.__attrs.src || '';
+    var poster = this.__attrs.poster || '';
+    st.loaded = false; st.error = false; st.ended = false; st.paused = true;
+    st.currentTime = 0; st.duration = 0; st.readyState = 0; st.width = 0; st.height = 0;
+    st.kind = ''; st.src = String(src); st.lastNow = state.now; st.lastTimeupdate = state.now;
+    this.__mediaFrameAt = -1;
+    if (!src) return;
+    this.__mediaAudio('stop');
+    var res = rp({ op: 'mediaLoad', node: this.__id, src: String(src), poster: String(poster) });
+    if (res && res.ok) {
+      st.loaded = true;
+      st.width = res.w || 0; st.height = res.h || 0;
+      st.duration = (res.duration || 0) / 1000;
+      st.kind = res.kind || '';
+      st.readyState = 2;
+      st.lastNow = state.now;
+      this.__mediaFrameAt = 0;
+      if (st.autoplay) {
+        var self = this;
+        G.setTimeout(function () {
+          if (self.__media && self.__media.autoplay && self.__media.paused) self.play();
+        }, 0);
+      }
+    } else {
+      st.error = true;
+      st.readyState = 0;
+      var self2 = this;
+      G.setTimeout(function () { self2.dispatchEvent(new RPEvent('error', {})); }, 0);
+    }
+  };
+  function RPAudio(src) {
+    var el = doc.createElement('audio');
+    if (src !== undefined && src !== null && String(src) !== '') el.setAttribute('src', String(src));
+    return el;
+  }
   G.Audio = RPAudio;
 
   G.getComputedStyle = function (el, pseudo) {
@@ -2208,6 +2389,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     canvases = {};
     lastHover = null;
     timers = {};
+    mediaEls = {};
     rafQueue = [];
     var built = buildTree(data.html);
     var roots = [];
@@ -2243,8 +2425,9 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
     doc.__scratch = new RPElement(sid, 'div', {});
     doc.__scratch.ownerDocument = doc;
     byId[sid] = doc.__scratch;
-    // Preload images that are already in the document.
+    // Preload images and media that are already in the document.
     preloadImages(doc);
+    preloadMedia(doc);
   }
   function preloadImages(node) {
     if (!node) return;
@@ -2274,6 +2457,7 @@ pub const PRELUDE_JS: &str = r##"var __rpBoot = (function () {
       try { q[j].fn.call(G, state.now); }
       catch (e2) { logLine('error', 'requestAnimationFrame callback: ' + errText(e2)); }
     }
+    mediaAdvance(state.now);
     var nextTimer = null;
     for (var k2 in timers) {
       if (Object.prototype.hasOwnProperty.call(timers, k2)) {

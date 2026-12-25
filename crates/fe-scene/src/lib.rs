@@ -5,7 +5,8 @@
 //!   round-trips the same subset (used by the scene editor),
 //! - image, text (built-in 5x7 bitmap font) and particle layers,
 //! - layer effects: `pulse`, `tint`, `bloom`, `blur`, `twist`/`warp`,
-//!   `wave`/`water`, `shake`, applied by the CPU compositor,
+//!   `wave`/`water`, `shake`, applied by the CPU compositor and (as GPU
+//!   post-process passes with `naga`-validated WGSL shaders) by the wgpu runner,
 //! - layer timelines (`scale`, `alpha`, `rotation`), parallax, audio bands,
 //! - custom WGSL fragment shaders (validated, compiled by wgpu on the GPU with
 //!   fallback to the built-in pipeline),
@@ -15,6 +16,7 @@
 //! items never fail the whole scene; they are recorded in [`CompatibilityReport`].
 
 mod cpu;
+mod effects;
 mod model;
 mod wgpu_runner;
 pub mod audio;

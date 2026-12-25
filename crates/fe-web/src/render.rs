@@ -94,6 +94,14 @@ struct TextBox {
 enum ReplacedKind {
     Image,
     Canvas,
+    Video,
+}
+
+/// Key in `RenderCtx::resolved_images` that holds the current decoded frame of
+/// a `<video>` element (inserted by the engine's media ops). The control
+/// characters keep it from colliding with real normalized image URLs.
+pub(crate) fn media_frame_key(node: NodeId) -> String {
+    format!("\u{1}media-frame:{node}")
 }
 
 #[derive(Clone, Debug)]
@@ -420,7 +428,34 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
         match self.ctx.dom.tag(node) {
             Some("img") => Some(ReplacedKind::Image),
             Some("canvas") => Some(ReplacedKind::Canvas),
+            Some("video") => Some(ReplacedKind::Video),
             _ => None,
+        }
+    }
+
+    /// Intrinsic size of a `<video>` box: the current decoded frame, else the
+    /// poster/src image, else its `width`/`height` attributes, else 300x150.
+    fn video_intrinsic(&self, node: NodeId) -> (f32, f32) {
+        let frame_key = media_frame_key(node);
+        if let Some(id) = self.ctx.resolved_images.get(&frame_key) {
+            if let Some(img) = self.ctx.images.get(id) {
+                return (img.pixmap.width() as f32, img.pixmap.height() as f32);
+            }
+        }
+        for attr in ["poster", "src"] {
+            if let Some(url) = self.ctx.dom.attr(node, attr) {
+                if let Some(img) = self.ctx.image_for_url(url) {
+                    return (img.pixmap.width() as f32, img.pixmap.height() as f32);
+                }
+            }
+        }
+        let w = self.ctx.dom.attr(node, "width").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+        let h = self.ctx.dom.attr(node, "height").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+        match (w, h) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * 9.0 / 16.0),
+            (None, Some(h)) => (h * 16.0 / 9.0, h),
+            (None, None) => (300.0, 150.0),
         }
     }
 
@@ -450,6 +485,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
     fn replaced_size(&self, node: NodeId, style: &ComputedStyle, avail_w: f32, avail_h: Option<f32>) -> (f32, f32) {
         let (iw, ih) = match self.is_replaced(node) {
             Some(ReplacedKind::Canvas) => self.canvas_intrinsic(node),
+            Some(ReplacedKind::Video) => self.video_intrinsic(node),
             _ => self.image_intrinsic(node),
         };
         let fs = style.font_size;
@@ -896,6 +932,7 @@ impl<'a, 'b> LayoutEngine<'a, 'b> {
                 None => {
                     let (iw, ih) = match kind {
                         ReplacedKind::Canvas => self.canvas_intrinsic(node),
+                        ReplacedKind::Video => self.video_intrinsic(node),
                         ReplacedKind::Image => self.image_intrinsic(node),
                     };
                     let inner_w = (fw - padding[1] - padding[3] - border_w[1] - border_w[3]).max(0.0);
@@ -2797,6 +2834,31 @@ fn paint_replaced(pixmap: &mut Pixmap, ctx: &RenderCtx<'_>, box_layout: &BoxLayo
             let Some(id) = ctx.node_canvas.get(&box_layout.node) else { return };
             let Some(canvas) = ctx.canvases.get(id) else { return };
             (&canvas.pixmap, ObjectFit::Fill)
+        }
+        Some(ReplacedKind::Video) => {
+            let node = box_layout.node;
+            let frame_key = media_frame_key(node);
+            let looked_up = ctx
+                .resolved_images
+                .get(&frame_key)
+                .and_then(|id| ctx.images.get(id))
+                .or_else(|| {
+                    ctx.dom
+                        .attr(node, "poster")
+                        .and_then(|url| ctx.image_for_url(url))
+                        .or_else(|| ctx.dom.attr(node, "src").and_then(|url| ctx.image_for_url(url)))
+                });
+            match looked_up {
+                Some(asset) => (&asset.pixmap, style.object_fit),
+                None => {
+                    // No decodable frame yet: paint a dark placeholder so the
+                    // video box remains visible instead of vanishing.
+                    if let Some(paint) = solid_paint(Color { r: 0.05, g: 0.07, b: 0.12, a: 1.0 }, alpha, BlendMode::SourceOver) {
+                        pixmap.fill_rect(dst, &paint, box_layout.abs_transform, mask);
+                    }
+                    return;
+                }
+            }
         }
         None => return,
     };

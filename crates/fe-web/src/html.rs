@@ -9,6 +9,17 @@ use crate::css::{matches_selector, parse_selector, Selector};
 
 pub type NodeId = usize;
 
+/// One `<script>` element found in the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptTag {
+    /// True for inline script text, false when `content` is the `src` path.
+    pub inline: bool,
+    /// Inline script text, or the raw `src` attribute for external scripts.
+    pub content: String,
+    /// True when the element has `type="module"` (case-insensitive).
+    pub is_module: bool,
+}
+
 /// Upper bound on arena nodes. Detached nodes are never freed, so a page that
 /// creates and discards nodes in a loop would otherwise grow the arena without
 /// limit. When the cap is reached new nodes are refused (the script sees an
@@ -882,7 +893,8 @@ impl Dom {
         serde_json::Value::Object(obj)
     }
 
-    /// Collects scripts in document order: `(is_inline, text_or_src, attributes)`.
+    /// Collects scripts in document order: `(is_inline, text_or_src)`.
+    #[allow(dead_code)]
     pub fn collect_scripts(&self) -> Vec<(bool, String)> {
         let mut out = Vec::new();
         self.walk_elements(self.root, &mut |id| {
@@ -894,6 +906,36 @@ impl Dom {
                     }
                 }
                 out.push((true, self.text_content(id)));
+            }
+        });
+        out
+    }
+
+    /// Collects `<script>` elements in document order with their `type`
+    /// (module scripts are deferred; classic scripts run first).
+    pub fn collect_script_tags(&self) -> Vec<ScriptTag> {
+        let mut out = Vec::new();
+        self.walk_elements(self.root, &mut |id| {
+            if self.tag(id) == Some("script") {
+                let is_module = self
+                    .attr(id, "type")
+                    .map(|v| v.trim().eq_ignore_ascii_case("module"))
+                    .unwrap_or(false);
+                if let Some(src) = self.attr(id, "src") {
+                    if !src.trim().is_empty() {
+                        out.push(ScriptTag {
+                            inline: false,
+                            content: src.trim().to_string(),
+                            is_module,
+                        });
+                        return;
+                    }
+                }
+                out.push(ScriptTag {
+                    inline: true,
+                    content: self.text_content(id),
+                    is_module,
+                });
             }
         });
         out

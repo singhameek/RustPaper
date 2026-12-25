@@ -720,6 +720,102 @@ impl VideoReader {
     }
 }
 
+/// Clip wrapper behind [`crate::media::VideoClip`]: keeps COM/Media
+/// Foundation alive for the lifetime of the reader and steps frames forward
+/// with the existing [`VideoReader`].
+pub(crate) struct VideoClipInner {
+    _com: ComGuard,
+    _mf: MfGuard,
+    reader: VideoReader,
+    /// Media time (ms) at which the current reader stream starts.
+    base_ms: u64,
+    /// Look-ahead frame read from the reader but not yet consumed.
+    pending: Option<VideoFrame>,
+    /// Last consumed frame.
+    current: Option<VideoFrame>,
+    last_target_ms: Option<u64>,
+}
+
+impl VideoClipInner {
+    pub(crate) fn open(path: &Path) -> Result<Self, VideoError> {
+        if !path.is_file() {
+            return Err(VideoError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("video file not found: {}", path.display()),
+            )));
+        }
+        let com = ComGuard::new()?;
+        let mf = MfGuard::new()?;
+        let reader = VideoReader::open(path)?;
+        Ok(Self {
+            _com: com,
+            _mf: mf,
+            reader,
+            base_ms: 0,
+            pending: None,
+            current: None,
+            last_target_ms: None,
+        })
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        self.reader.dimensions()
+    }
+
+    /// Frame at `time_ms`; jumps seek, sequential reads step the reader.
+    pub(crate) fn frame_at(
+        &mut self,
+        time_ms: u64,
+    ) -> Result<Option<crate::media::VideoFrame>, VideoError> {
+        // First call or a backwards/far jump: seek. Media Foundation seeks to
+        // the keyframe before the target and the reader restarts media time at
+        // zero from there.
+        if self
+            .last_target_ms
+            .map_or(true, |last| time_ms < last || time_ms.saturating_sub(last) > 2_000)
+        {
+            self.reader.seek(time_ms)?;
+            self.base_ms = time_ms;
+            self.pending = None;
+            self.current = None;
+        }
+        self.last_target_ms = Some(time_ms);
+        loop {
+            if self.pending.is_none() {
+                match self.reader.read_next()? {
+                    ReadOutcome::Frame(frame) => self.pending = Some(frame),
+                    ReadOutcome::EndOfStream => break,
+                    ReadOutcome::Skipped => continue,
+                }
+            }
+            let Some(next) = self.pending.as_ref() else { break };
+            let next_ms = self
+                .base_ms
+                .saturating_add(next.media_time.as_millis().min(u64::MAX as u128) as u64);
+            if next_ms > time_ms && self.current.is_some() {
+                break;
+            }
+            let Some(frame) = self.pending.take() else { break };
+            self.current = Some(frame);
+            if next_ms > time_ms {
+                // Consumed the first frame at/after the target; read one frame
+                // ahead so later sequential calls advance without seeking.
+                match self.reader.read_next()? {
+                    ReadOutcome::Frame(frame) => self.pending = Some(frame),
+                    ReadOutcome::EndOfStream | ReadOutcome::Skipped => {}
+                }
+                break;
+            }
+        }
+        let (width, height) = self.reader.dimensions();
+        Ok(self.current.as_ref().map(|frame| crate::media::VideoFrame {
+            width,
+            height,
+            rgba: frame.rgba.clone(),
+        }))
+    }
+}
+
 /// Play a video file in a loop on the host window until `control` stops it.
 pub(crate) fn run_video(
     hwnd: isize,

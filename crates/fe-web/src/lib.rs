@@ -9,12 +9,15 @@
 //! `PlaybackControl::is_stopped()`. Other platforms get the pure bridge
 //! builders and an [`WebError::UnsupportedPlatform`] result.
 //!
-//! Network access and `<audio>`/`<video>` media elements are not supported.
-//! Canvas 2D, DOM manipulation, CSS layout (block, inline, basic flexbox,
-//! absolute/fixed positioning), CSS `calc()`, `@keyframes` animations,
-//! transitions, local `@font-face` fonts, local images, and a software WebGL 1
-//! subset (GLSL ES interpreter + CPU triangle rasteriser) are supported.
-//! `prefers-reduced-motion` follows the host's reduced-motion setting.
+//! Network access is not supported. Canvas 2D, DOM manipulation, CSS layout
+//! (block, inline, flexbox, CSS grid, absolute/fixed positioning), CSS `calc()`,
+//! `@keyframes` animations, transitions, local `@font-face` fonts (TTF/OTF and
+//! WOFF 1.0), local images, local ES modules (`<script type="module">`), local
+//! `<video>`/`<audio>` elements (animated GIF/stills everywhere; other video
+//! and audio files use the Media Foundation/WASAPI paths on Windows), and a
+//! software WebGL 1 subset (GLSL ES interpreter + CPU triangle rasteriser) are
+//! supported. `prefers-reduced-motion` follows the host's reduced-motion
+//! setting.
 
 use std::collections::BTreeMap;
 use std::path::Path;

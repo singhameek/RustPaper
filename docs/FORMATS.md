@@ -217,7 +217,8 @@ scene pixels with the origin at the top-left. Missing fields take defaults.
     Unknown effect names are kept in the compatibility report as unsupported.
     In the CPU reference renderer all seven canonical effects are applied; the
     wgpu runner applies pulse, tint, shake, timeline, brightness and audio band
-    scaling (see `docs/PLAN_DEVIATIONS.md`).
+    scaling plus GPU passes for bloom, blur, twist and wave (see
+    `docs/PLAN_DEVIATIONS.md`).
   - `shader`: path inside the scene to a WGSL fragment shader. Validated:
     at most 256 KiB, valid UTF-8 without NUL, must contain `@fragment` and
     `fn fs_main`, balanced braces. The wgpu runner builds a pipeline with it
@@ -498,6 +499,9 @@ All commands that take `--json` print one JSON value to standard output.
   images and fonts must resolve inside the wallpaper folder; symlinks that
   leave the folder are rejected or skipped.
 - Web wallpapers have no network APIs; the engine has no network code.
+  ES module imports and `<video>`/`<audio>` sources resolve only inside the
+  wallpaper folder with relative paths; absolute, network and escaping paths
+  are rejected.
 - Archives (`.pkg`, `.rpkg`) are unpacked only after every path is
   canonicalized, and with per-file and total size limits.
 - Config and `project.json` are size-capped and loaded with bounded readers.

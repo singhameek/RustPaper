@@ -381,3 +381,41 @@ signing, auto-update or CI.
 Landing: branch `freebuff/169ad3307ac74b6f39d433f8` pushed with `cloud_git` after
 this pass; PR **#3** auto-updates. `main` remains at `b2c6ca5` until the owner
 merges (branch protection: 1 approving review, admins enforced).
+
+### N3 — 2026-12-26 v1.1 pass (branch `v1.1/web-and-native-gaps`)
+
+Branch cut from `main` (`1628102`, v1.0.0). Version stays `1.0.0`; no release
+from this pass; PR opens into `main` for review.
+
+| Commit | What changed |
+| --- | --- |
+| `bb1f8e3` | **fe-cli**: Windows GUI-subsystem binary (`#![cfg_attr(windows, windows_subsystem = "windows")]`); one binary that attaches to the parent console for CLI subcommands/`--version`/`--help`/`--snapshot`/`--daemon`/`run` and takes `--console` (+ `AllocConsole` when needed); new `launch.rs`; new `logfile.rs` rotating session log at `<data folder>/logs/rustpaper.log` (1 MiB, `.1`/`.2` backups), file `log::Log` replacing `env_logger` (removed from workspace), GUI-mode stdout/stderr redirected to the log on Windows, `doctor` text/JSON log path. 30 tests (24 unit + 6 integration). |
+| `9423702` | **fe-scene**: GPU passes for `bloom`, `blur`, `twist`, `wave` in `wgpu_runner.rs` (offscreen target + post-process pipelines + composite); new `effects.rs` pure maths/WGSL; `cpu.rs` untouched; naga 0.20 dev-dep validates all 9 WGSL shader modules headlessly. 66 tests (+10). |
+| `3b91051` | **fe-web**: CSS grid (tracks with px/%/fr/auto/minmax/repeat, gaps, line placement/spans, auto-placement, item/track alignment) and WOFF 1.0 `@font-face` decoding (flate2); WOFF2 rejected with a warning. 129 tests (+8); proofs `web-grid.png`, `web-fonts.png`. |
+| `f2c6fd8` | **fe-web + fe-video**: ES modules via Boa module loader (relative local import/export, cache, cycles, rejection of network/absolute/escaping paths) and local `<video>`/`<audio>` elements (loop/pause/mute/volume/currentTime/events; GIF/still frames via fe-video's existing path everywhere; real video/audio via additive `fe_video::VideoClip`/`AudioPlayer` Media Foundation/WASAPI wrappers on Windows only). 136 web tests (+7), fe-video 43; proofs `web-modules.png`, `web-media.png`. |
+| docs | `README.md`, `docs/FORMATS.md`, `docs/PLAN_DEVIATIONS.md`, this log. |
+
+Gate results (workspace, on the tree with `f2c6fd8` + docs):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace --no-fail-fast` | **472 passed, 0 failed** (fe-audio 15, fe-cli 30 = 24 unit + 6 integration, fe-core 66, fe-host 39, fe-pkg 21, fe-scene 66, fe-ui 56, fe-video 43, fe-web 136) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **exit 0** (only Cargo `unused_dependencies` manifest warnings for Windows-only deps) |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` | **exit 0**, 0 errors |
+| `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` | **exit 0**, 0 errors |
+| Headless proofs viewed | `docs/screenshots/web-grid.png`, `web-fonts.png`, `web-modules.png`, `web-media.png` |
+| Disk | `target/` kept; 12 GB used / **4.0 GB free** of 16 GB |
+
+Decisions: single GUI-subsystem `rustpaper` binary + parent-console attach and
+`--console` (no second CLI binary; existing commands keep working from a
+terminal). WOFF2 skipped and rejected: no Brotli/WOFF2 crate in the offline
+cache, glyf/loca reconstruction needed, no real fixtures. `.tex` skipped as
+instructed. CPU scene compositor unchanged; GPU effect shaders validated with
+naga but not run on a real GPU here. Windows console attach/log redirect and
+web Media Foundation/WASAPI media paths remain compile-checked only.
+
+Remaining gaps after N3: Windows runtime behaviour still compile-checked only;
+GPU effect output not run on a GPU; WOFF2, `.tex`, grid `auto-fit`/named
+areas/`subgrid`/`order`, dynamic `import()`, top-level await; WebGL CPU subset;
+GDI `BitBlt` app capture; no installer, signing, auto-update or CI. Version
+bump and release are left for the owner.
